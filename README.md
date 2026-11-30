@@ -3,6 +3,7 @@
 > **// KYRGYZSTAN->BISHKEK**  
 > Interactive portfolio website featuring a C++/WebGL retro-cyberpunk background shader and an asynchronous text-scrambling engine.
 
+![site demo](assets/demo.gif)
 ---
 
 ## ⚡ Tech Stack
@@ -25,26 +26,26 @@
 ## 🛠️ Local Development
 
 1. Clone the repository:
+
    ```bash
    git clone [https://github.com/your-username/aDelete.git](https://github.com/your-username/aDelete.git)
    cd aDelete
+   ```
 
-```
+````
 
 2. Run a local HTTP server:
 ```bash
 python3 -m http.server 8080
 
-```
+````
 
+1. Open your browser and navigate to:
 
-3. Open your browser and navigate to:
 ```text
 http://localhost:8080/frontend/
 
 ```
-
-
 
 ---
 
