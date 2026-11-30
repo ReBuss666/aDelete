@@ -2,8 +2,8 @@
 
 > **// KYRGYZSTAN->BISHKEK**  
 > Interactive portfolio website featuring a C++/WebGL retro-cyberpunk background shader and an asynchronous text-scrambling engine.
+> ![site demo](assets/demo.gif)
 
-![site demo](assets/demo.gif)
 ---
 
 ## ⚡ Tech Stack
