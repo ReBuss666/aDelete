@@ -1,62 +1,107 @@
-# [aDELETE] // Portfolio System
+# aDelete
 
-> **// KYRGYZSTAN->BISHKEK**  
-> Interactive portfolio website featuring a C++/WebGL retro-cyberpunk background shader and an asynchronous text-scrambling engine.
-> ![site demo](assets/demo.gif)
+Personal portfolio powered by a custom **C++ / OpenGL ES 2.0 / WebAssembly** procedural shader engine and a zero-framework **TypeScript** frontend.
 
----
-
-## ⚡ Tech Stack
-
-- **Frontend & UI:** HTML5 Canvas, Vanilla JavaScript (ES6+), CSS3 (Custom Variables, Flexbox).
-- **Background Engine:** C++, OpenGL ES, compiled to WebAssembly (WASM) via **Emscripten**.
-- **Fonts & Aesthetics:** JetBrains Mono, CRT/VHS scanline overlay, dynamic matrix-style laser scanlines.
+![aDelete demo](assets/demo.gif)
 
 ---
 
-## 🚀 Features
+## Features
 
-- **Hybrid Layer Rendering:** Synchronized dual-canvas architecture (C++ WebGL background layer + 2D JS text grid layer).
-- **Interactive Laser Scanline:** Dynamic diagonal laser wave that reacts with real-time text corruption (`Delete` $\to$ `aDelete` $\to$ random ASCII glitch).
-- **FSM-based State Engine:** Per-character finite state machine handling freeze, color transitions, and asynchronous scrambling.
-- **Responsive Layout:** Dynamic grid calculations ensuring full-screen coverage across any display resolution.
+- **3-Pass Procedural WebGL Engine (`background_gl`)**
+  - **Pass 1 — Evolving Composition:** Randomly seeded procedural shapes (ellipses, diagonal bands, soft SDF triangles, and dark cutouts) that continuously morph into new scenes over time.
+  - **Pass 2 — Kawase Blur:** 4-pass ping-pong FBO blur (`256×256`) for smooth, organic gradients at high FPS.
+  - **Pass 3 — Domain Warping & Film Grain:** Silk-like domain warping, subtle 24 fps analog film grain, and seamless mirror-tiled coordinates.
+- **Dynamic Palettes & Themes:** Procedurally generated light (pearlescent) and dark themes with continuous hue drift and smooth C++-side color interpolation.
+- **Tactile Interactions:**
+  - Wide, soft liquid pull following cursor velocity.
+  - Lazy 2D scroll panning (`wheel`, trackpad, and mobile touch) across both axes.
+  - Vortex swirl impulse on UI theme switches.
+- **Minimal Editorial Frontend:** Strict TypeScript, custom CSS variables, responsive layout, and an async text-scramble effect — no heavy UI frameworks.
 
 ---
 
-## 🛠️ Local Development
+## Tech Stack
 
-1. Clone the repository:
+| Layer | Technologies |
+| --- | --- |
+| **Shader Engine** | C++, OpenGL ES 2.0, GLSL, GLFW3, Emscripten (WebAssembly) |
+| **Frontend** | TypeScript (strict), HTML5, CSS3 |
+| **Typography** | Bricolage Grotesque, Instrument Serif, JetBrains Mono |
 
-   ```bash
-   git clone [https://github.com/your-username/aDelete.git](https://github.com/your-username/aDelete.git)
-   cd aDelete
-   ```
+---
 
-````
-
-2. Run a local HTTP server:
-```bash
-python3 -m http.server 8080
-
-````
-
-1. Open your browser and navigate to:
+## Project Structure
 
 ```text
-http://localhost:8080/frontend/
-
+aDelete/
+├── assets/
+│   └── demo.gif              # Preview animation
+├── background_gl/
+│   ├── src/
+│   │   ├── main.cpp          # Emscripten/OpenGL ES 2.0 render loop & JS bridge
+│   │   └── shaders.h         # 3-pass GLSL shaders (shapes, Kawase blur, warp + grain)
+│   ├── dist/                 # Compiled bg_gl.js & bg_gl.wasm
+│   └── build.sh              # Emscripten build script
+├── frontend/
+│   ├── src/
+│   │   ├── app.ts            # Input handling, theme sync & animation loop
+│   │   ├── palette.ts        # Procedural light/dark palette generator & hue sync
+│   │   ├── scramble.ts       # Text scramble animation
+│   │   └── types.ts          # Global WASM bridge & app types
+│   ├── css/style.css         # Minimal responsive styles
+│   ├── dist/                 # Compiled ES modules
+│   ├── index.html            # Entry point & WASM cwrap bindings
+│   ├── package.json
+│   └── tsconfig.json
+├── LICENSE
+└── README.md
 ```
 
 ---
 
-## 👤 Author
+## Local Development
 
-**Adilet Shamzaev**
+### Prerequisites
 
-Software Engineering Student @ [Manas University](https://manas.edu.kg) // Backend & Graphics
+- [Emscripten SDK](https://emscripten.org/) (`em++`) — only needed if you modify `background_gl/`
+- [Node.js](https://nodejs.org/) (v18+) — only needed if you modify `frontend/src/`
+- Python 3 (or any static HTTP server)
+
+### 1. Clone
+
+```bash
+git clone https://github.com/ReBuss666/aDelete.git
+cd aDelete
+```
+
+### 2. Build (optional — prebuilt `dist/` artifacts are included)
+
+```bash
+# Build C++ / WebAssembly background engine
+cd background_gl && ./build.sh
+
+# Build TypeScript frontend
+cd ../frontend && npm install && npm run build
+```
+
+### 3. Run
+
+Start a local static server from the repository root:
+
+```bash
+python3 -m http.server 8080
+```
+
+Open `http://localhost:8080/frontend/` in your browser.
 
 ---
 
-## 📄 License
+## Author
 
-This project is open-source and available under the [MIT License](https://www.google.com/search?q=LICENSE).
+**Adilet Shamzaev** — Software Engineering @ [Manas University](https://manas.edu.kg), Bishkek.  
+[GitHub](https://github.com/ReBuss666)
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,88 @@
+const RAD_TO_DEG = 180 / Math.PI;
+let lastAppliedHue = Number.NaN;
+function hslToRgb(h, s, l) {
+    const hue = ((h % 360) + 360) % 360;
+    const sat = s / 100;
+    const light = l / 100;
+    const c = (1 - Math.abs(2 * light - 1)) * sat;
+    const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+    const m = light - c / 2;
+    let r = 0, g = 0, b = 0;
+    if (hue < 60) {
+        r = c;
+        g = x;
+    }
+    else if (hue < 120) {
+        r = x;
+        g = c;
+    }
+    else if (hue < 180) {
+        g = c;
+        b = x;
+    }
+    else if (hue < 240) {
+        g = x;
+        b = c;
+    }
+    else if (hue < 300) {
+        r = x;
+        b = c;
+    }
+    else {
+        r = c;
+        b = x;
+    }
+    return [r + m, g + m, b + m];
+}
+function getLuminance([r, g, b]) {
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+function rgbToCss([r, g, b]) {
+    return `rgb(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)})`;
+}
+export function generatePearlPalette(isDark = false) {
+    const baseHue = Math.random() * 360;
+    const raw = isDark
+        ? [
+            hslToRgb(baseHue, 18, 2.5 + Math.random() * 2.0), // почти чёрный провал
+            hslToRgb(baseHue, 68 + Math.random() * 14, 34 + Math.random() * 8), // глубокий основной цвет
+            hslToRgb(baseHue + 34, 62 + Math.random() * 14, 48 + Math.random() * 8), // яркая лента
+            hslToRgb(baseHue - 24, 35 + Math.random() * 15, 66 + Math.random() * 8), // светлый шёлковый блик
+        ]
+        : [
+            hslToRgb(baseHue, 10 + Math.random() * 8, 97.2 + Math.random() * 1.5),
+            hslToRgb(baseHue + 15, 58 + Math.random() * 16, 76 + Math.random() * 6),
+            hslToRgb(baseHue + 125, 60 + Math.random() * 16, 75 + Math.random() * 6),
+            hslToRgb(baseHue + 235, 55 + Math.random() * 16, 75 + Math.random() * 6),
+        ];
+    raw.sort((a, b) => (isDark ? getLuminance(a) - getLuminance(b) : getLuminance(b) - getLuminance(a)));
+    const colors = raw;
+    const accentHue = (baseHue + 15) % 360;
+    const accentLight = isDark ? 72 : 34;
+    return {
+        colors,
+        cssBg: rgbToCss(colors[0]),
+        cssAccent: `hsl(${Math.round(accentHue)}, 62%, ${accentLight}%)`,
+        accentHue,
+    };
+}
+export function applyPearlPalette(palette) {
+    lastAppliedHue = Number.NaN;
+    document.documentElement.style.setProperty('--bg-main', palette.cssBg);
+    document.documentElement.style.setProperty('--accent', palette.cssAccent);
+    const [c0, c1, c2, c3] = palette.colors;
+    window.setPalette?.(c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2], c3[0], c3[1], c3[2]);
+}
+export function updateAccentByPhase(baseAccentHue, phaseRad, isDark) {
+    const hue = (((baseAccentHue + phaseRad * RAD_TO_DEG) % 360) + 360) % 360;
+    const quantizedHue = Math.round(hue * 2) / 2;
+    if (quantizedHue === lastAppliedHue)
+        return;
+    lastAppliedHue = quantizedHue;
+    const light = isDark ? 72 : 34;
+    document.documentElement.style.setProperty('--accent', `hsl(${quantizedHue}, 62%, ${light}%)`);
+    const glitchLight = isDark ? 64 : 52;
+    document.documentElement.style.setProperty('--glitch-a', `hsl(${(quantizedHue + 25) % 360}, 85%, ${glitchLight}%)`);
+    document.documentElement.style.setProperty('--glitch-b', `hsl(${(quantizedHue + 205) % 360}, 85%, ${glitchLight}%)`);
+}
+//# sourceMappingURL=palette.js.map

@@ -2,78 +2,79 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>aDelete</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="darkreader-lock">
+  <title>Adilet Shamzaev — aDelete</title>
 
-  <!-- Подключаем шрифт JetBrains Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,700&family=Instrument+Serif:ital@1&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
 
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
 
-  <!-- Canvas для текста (нижний слой) -->
-  <canvas id="text-canvas"></canvas>
-  <!-- Canvas для WebGL/OpenGL фона (верхний слой с лазером) -->
-  <canvas id="bg-canvas"></canvas> 
+  <canvas id="bg-canvas"></canvas>
+
   <script>
     const glCanvas = document.getElementById('bg-canvas');
-    
+
     function resizeGLCanvas() {
-      glCanvas.width = window.innerWidth;
-      glCanvas.height = window.innerHeight;
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      glCanvas.width = Math.floor(window.innerWidth * dpr);
+      glCanvas.height = Math.floor(window.innerHeight * dpr);
     }
     window.addEventListener('resize', resizeGLCanvas);
+    window.addEventListener('orientationchange', () => setTimeout(resizeGLCanvas, 120));
     resizeGLCanvas();
 
     var Module = {
       canvas: glCanvas,
-
       onRuntimeInitialized() {
         window.setDistortion = Module.cwrap('setDistortion', null, ['number']);
+        window.setMouse = Module.cwrap('setMouse', null, ['number', 'number']);
+        window.setHuePhase = Module.cwrap('setHuePhase', null, ['number']);
+        window.setDarkMode = Module.cwrap('setDarkMode', null, ['number']);
+        window.triggerSwirl = Module.cwrap('triggerSwirl', null, ['number']);
+        window.addScroll = Module.cwrap('addScroll', null, ['number', 'number']);
+        window.setPalette = Module.cwrap('setPalette', null, [
+          'number', 'number', 'number',
+          'number', 'number', 'number',
+          'number', 'number', 'number',
+          'number', 'number', 'number',
+        ]);
         window.dispatchEvent(new Event('wasm-ready'));
       }
     };
   </script>
   <script src="../background_gl/dist/bg_gl.js"></script>
-  <div class="vhs-overlay"></div>
 
-  <!-- Header -->
   <header class="header">
-    <div class="logo">[aDELETE]</div>
-    <nav class="nav">
-      <a href="#about" class="nav-link">01. ABOUT</a>
-      <a href="#projects" class="nav-link">02. PROJECTS</a>
-      <a href="#contact" class="nav-link">03. CONTACT</a>
-    </nav>
-    <div class="status-indicator">
-      <span class="dot"></span> SYSTEM: ONLINE
-    </div>
+    <a href="#top" class="logo">aDelete</a>
+    <button id="theme-btn" class="theme-btn" type="button">dark</button>
   </header>
 
-  <!-- Main Content -->
-  <main class="hero">
-    <div class="hero-content">
-      <div class="terminal-tag">// KYRGYZSTAN-&gt;BISHKEK</div>
-      <h1 class="scramble-title" data-value="ADILET SHAMZAEV">ADILET SHAMZAEV</h1>
+  <main id="top" class="hero">
+    <div class="hero-center">
+      <h1 class="hero-name">
+        <span class="scramble-title" data-value="Adilet">Adilet</span>
+        <span class="scramble-title" data-value="Shamzaev">Shamzaev</span>
+      </h1>
 
-      <p class="hero-subtitle">
-        <span class="scramble-sub" data-value="SOFTWARE ENGINEERING STUDENT ">SOFTWARE ENGINEERING STUDENT @ </span>
-        <a href="https://manas.edu.kg" target="_blank" rel="noopener noreferrer" class="accent-link scramble-sub" data-value="MANAS UNIVERSITY">MANAS UNIVERSITY</a>
+      <p class="hero-sub">
+        <span class="scramble-sub" data-value="Software Engineer">Software Engineer</span>
+        <span class="sep">—</span>
+        <em>graphics, engines &amp; low-level web</em>
       </p>
-
-      <div class="hero-actions">
-        <a href="#projects" class="btn btn-primary">VIEW_PROJECTS()</a>
-        <a href="#contact" class="btn btn-outline">CONTACT_ME()</a>
-      </div>
     </div>
+
+    <footer class="hero-foot">
+      <span>Manas University · Bishkek</span>
+      <span>C++ / OpenGL / WASM</span>
+    </footer>
   </main>
 
-  <!-- Подключаем фронтенд-скрипты -->
-  <script src="js/text_bg.js"></script>
-  <script src="js/scramble.js"></script>
-  <script src="js/app.js"></script>
+  <script type="module" src="dist/app.js"></script>
 </body>
 </html>
