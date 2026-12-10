@@ -37,6 +37,7 @@
         window.setHuePhase = Module.cwrap('setHuePhase', null, ['number']);
         window.setDarkMode = Module.cwrap('setDarkMode', null, ['number']);
         window.triggerSwirl = Module.cwrap('triggerSwirl', null, ['number']);
+        window.setPageOffset = Module.cwrap('setPageOffset', null, ['number']);
         window.addScroll = Module.cwrap('addScroll', null, ['number', 'number']);
         window.setPalette = Module.cwrap('setPalette', null, [
           'number', 'number', 'number',
@@ -51,29 +52,73 @@
   <script src="../background_gl/dist/bg_gl.js"></script>
 
   <header class="header">
+    <span class="header-glitch" aria-hidden="true"></span>
     <a href="#top" class="logo">aDelete</a>
-    <button id="theme-btn" class="theme-btn" type="button">dark</button>
+    <nav class="nav" aria-label="Main navigation">
+      <button class="nav-btn" type="button" data-page="0" aria-current="page">Home</button>
+      <button class="nav-btn" type="button" data-page="1">Me</button>
+      <button class="nav-btn" type="button" data-page="2">Dev</button>
+      <button class="nav-btn" type="button" data-page="3">Music</button>
+    </nav>
+    <div class="header-actions">
+      <button id="theme-btn" class="theme-btn" type="button">Dark</button>
+      <button id="menu-btn" class="menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="mobile-menu">
+        <span></span>
+        <span></span>
+        <span></span>
+      </button>
+    </div>
   </header>
 
-  <main id="top" class="hero">
-    <div class="hero-center">
-      <h1 class="hero-name">
-        <span class="scramble-title" data-value="Adilet">Adilet</span>
-        <span class="scramble-title" data-value="Shamzaev">Shamzaev</span>
-      </h1>
+  <nav id="mobile-menu" class="mobile-menu" aria-label="Mobile navigation" hidden>
+    <button class="nav-btn" type="button" data-page="0" aria-current="page">Home</button>
+    <button class="nav-btn" type="button" data-page="1">Me</button>
+    <button class="nav-btn" type="button" data-page="2">Dev</button>
+    <button class="nav-btn" type="button" data-page="3">Music</button>
+  </nav>
 
-      <p class="hero-sub">
-        <span class="scramble-sub" data-value="Software Engineer">Software Engineer</span>
-        <span class="sep">—</span>
-        <em>graphics, engines &amp; low-level web</em>
-      </p>
-    </div>
+    <main id="deck" class="deck">
+      <section class="panel panel-home" data-page="0">
+        <div class="hero-center">
+          <h1 class="hero-name">
+            <span class="scramble-title" data-value="Adilet">Adilet</span>
+            <span class="scramble-title" data-value="Shamzaev">Shamzaev</span>
+          </h1>
 
-    <footer class="hero-foot">
-      <span>Manas University · Bishkek</span>
-      <span>C++ / OpenGL / WASM</span>
-    </footer>
-  </main>
+          <p class="hero-sub">
+            <span class="scramble-sub" data-value="Software Engineer">Software Engineer</span>
+            <span class="sep">—</span>
+            <em>graphics, engines &amp; low-level web</em>
+          </p>
+        </div>
+
+        <footer class="hero-foot">
+          <span>Manas University · Bishkek</span>
+          <span>C++ / OpenGL / WASM</span>
+        </footer>
+      </section>
+
+      <section class="panel" data-page="1">
+        <div class="panel-placeholder">
+          <span class="panel-label">01 // me</span>
+          <h2 class="panel-title">About</h2>
+        </div>
+      </section>
+
+      <section class="panel" data-page="2">
+        <div class="panel-placeholder">
+          <span class="panel-label">02 // dev</span>
+          <h2 class="panel-title">Projects</h2>
+        </div>
+      </section>
+
+      <section class="panel" data-page="3">
+        <div class="panel-placeholder">
+          <span class="panel-label">03 // music</span>
+          <h2 class="panel-title">Sound</h2>
+        </div>
+      </section>
+    </main>
 
   <script type="module" src="dist/app.js"></script>
 </body>

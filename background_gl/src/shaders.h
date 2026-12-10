@@ -148,7 +148,7 @@ void main() {
 }
 )glsl";
 
-// PASS 3: Domain Warping + Вихрь + Мягкая волна курсора + 2D-скролл + Film Grain
+// PASS 3:
 const char *WARP_FINAL_FRAG_SRC = R"glsl(
 precision highp float;
 varying vec2 v_uv;
@@ -163,6 +163,7 @@ uniform vec2 u_scrollPos;
 uniform float u_distortion;
 uniform float u_swirl;
 uniform float u_darkMode;
+uniform float u_pageOffset;
 
 // Чистый безполосный шум (Dave Hoskins hash) для тонкого film grain
 float filmNoise(vec2 p, float t) {
@@ -189,6 +190,7 @@ void main() {
     // 2. Лёгкая линза от скролла и параллакс мыши
     centered *= 1.0 + u_distortion * dot(centered, centered) * 0.24;
     centered -= u_mouse * 0.015;
+    centered.x += u_pageOffset * 0.28;
 
     // 3. Живой Domain Warping + ленивый 2D-скролл (X и Y, остаётся на месте)
     float t = u_flow * 0.95;

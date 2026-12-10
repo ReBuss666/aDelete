@@ -23,6 +23,7 @@ declare global {
     setMouse?: (x: number, y: number) => void;
     setHuePhase?: (phase: number) => void;
     setDarkMode?: (dark: number) => void;
+    setPageOffset?: (offset: number) => void;
     triggerSwirl?: (strength: number) => void;
     addScroll?: (dx: number, dy: number) => void;
     setPalette?: (

@@ -6,28 +6,13 @@ Personal portfolio powered by a custom **C++ / OpenGL ES 2.0 / WebAssembly** pro
 
 ---
 
-## Features
-
-- **3-Pass Procedural WebGL Engine (`background_gl`)**
-  - **Pass 1 — Evolving Composition:** Randomly seeded procedural shapes (ellipses, diagonal bands, soft SDF triangles, and dark cutouts) that continuously morph into new scenes over time.
-  - **Pass 2 — Kawase Blur:** 4-pass ping-pong FBO blur (`256×256`) for smooth, organic gradients at high FPS.
-  - **Pass 3 — Domain Warping & Film Grain:** Silk-like domain warping, subtle 24 fps analog film grain, and seamless mirror-tiled coordinates.
-- **Dynamic Palettes & Themes:** Procedurally generated light (pearlescent) and dark themes with continuous hue drift and smooth C++-side color interpolation.
-- **Tactile Interactions:**
-  - Wide, soft liquid pull following cursor velocity.
-  - Lazy 2D scroll panning (`wheel`, trackpad, and mobile touch) across both axes.
-  - Vortex swirl impulse on UI theme switches.
-- **Minimal Editorial Frontend:** Strict TypeScript, custom CSS variables, responsive layout, and an async text-scramble effect — no heavy UI frameworks.
-
----
-
 ## Tech Stack
 
-| Layer | Technologies |
-| --- | --- |
+| Layer             | Technologies                                              |
+| ----------------- | --------------------------------------------------------- |
 | **Shader Engine** | C++, OpenGL ES 2.0, GLSL, GLFW3, Emscripten (WebAssembly) |
-| **Frontend** | TypeScript (strict), HTML5, CSS3 |
-| **Typography** | Bricolage Grotesque, Instrument Serif, JetBrains Mono |
+| **Frontend**      | TypeScript (strict), HTML5, CSS3                          |
+| **Typography**    | Bricolage Grotesque, Instrument Serif, JetBrains Mono     |
 
 ---
 

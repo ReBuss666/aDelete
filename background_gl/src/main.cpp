@@ -24,8 +24,8 @@ struct {
 } uBlur;
 
 struct {
-  GLint tex, flow, time, res, mouse, mouseVel, scrollPos, distortion, swirl,
-      darkMode;
+  GLint tex, flow, time, res, mouse, mouseVel, pageOffset, scrollPos,
+      distortion, swirl, darkMode;
 } uFinal;
 
 // Состояние анимации
@@ -37,6 +37,7 @@ float mouseVelX = 0.0f, mouseVelY = 0.0f;
 float huePhase = 0.0f;
 float sceneSeed = 0.0f;
 float targetDarkMode = 0.0f, currentDarkMode = 0.0f;
+float targetPageOffset = 0.0f, currentPageOffset = 0.0f;
 
 // Ленивый тягучий 2D-скролл (остаётся на месте, работает по X и Y)
 float targetScrollX = 0.0f, targetScrollY = 0.0f;
@@ -163,6 +164,9 @@ void setPalette(float r0, float g0, float b0, float r1, float g1, float b1,
   targetPalette[3][1] = g3;
   targetPalette[3][2] = b3;
 }
+
+EMSCRIPTEN_KEEPALIVE
+void setPageOffset(float offset) { targetPageOffset = offset; }
 }
 
 void renderFrame() {
@@ -182,6 +186,8 @@ void renderFrame() {
   swirlVelocity *= std::exp(-3.2f * dt);
   currentSwirl += swirlVelocity * dt;
   currentSwirl *= std::exp(-2.4f * dt);
+  currentPageOffset +=
+      (targetPageOffset - currentPageOffset) * (1.0f - std::exp(-2.0f * dt));
 
   flowTime += (organicSpeed + swirlVelocity * 0.35f) * dt;
 
@@ -271,6 +277,7 @@ void renderFrame() {
   glUniform1f(uFinal.distortion, currentDistortion);
   glUniform1f(uFinal.swirl, currentSwirl);
   glUniform1f(uFinal.darkMode, currentDarkMode);
+  glUniform1f(uFinal.pageOffset, currentPageOffset);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
   glfwSwapBuffers(window);
@@ -319,6 +326,7 @@ int main() {
   uFinal.distortion = glGetUniformLocation(finalProg, "u_distortion");
   uFinal.swirl = glGetUniformLocation(finalProg, "u_swirl");
   uFinal.darkMode = glGetUniformLocation(finalProg, "u_darkMode");
+  uFinal.pageOffset = glGetUniformLocation(finalProg, "u_pageOffset");
 
   GLfloat vertices[] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};
   glGenBuffers(1, &quadVbo);
