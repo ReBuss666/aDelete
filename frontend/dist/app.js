@@ -1142,6 +1142,7 @@ function bootstrap() {
         const bands = audio.getAudioBands();
         window.setAudio?.(bands.bass, bands.mid, bands.high, bands.pulse);
         cassetteScene?.setAudioBands(bands);
+        photosScene?.setAudioBands(bands.bass, bands.mid, bands.high, bands.pulse);
         if (bands.mid > 0.01 || bands.pulse > 0.01) {
             targetHuePhase += (bands.mid * 0.48 + bands.pulse * 0.95) * dt;
         }

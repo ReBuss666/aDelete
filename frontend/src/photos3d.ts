@@ -111,7 +111,7 @@ export const PHOTOS_DATA: readonly PhotoItem[] = [
     camera: 'Redmi Note',
     date: '2026.02',
     location: 'Bishkek',
-    note: ' Brutalist concrete stairwell & winter sun',
+    note: 'Brutalist concrete stairwell & winter sun',
     aspect: 0.8,
   },
   {
@@ -153,11 +153,9 @@ export interface PhotosSceneOptions {
 }
 
 interface HeroSeed {
-  angle: number;
-  radiusX: number;
-  radiusY: number;
-  depth: number;
-  orbitSpeed: number;
+  anchorX: number;
+  anchorY: number;
+  depthLayer: number;
   bobFreq: number;
   bobPhase: number;
   rx: number;
@@ -254,11 +252,11 @@ const CARD_VERTEX_SHADER = /* glsl */ `
     float nx = position.x * 2.0;
     float archZ = -uArchBend * (nx * nx - 0.333) * halfW * 0.55;
 
-    // Упругий прогиб краёв листа от сопротивления воздуха при ускорении/перелёте
+    // Упругий прогиб краёв листа от сопротивления воздуха при ускорении/перелёте и басах
     float edgeR2 = dot(position.xy, position.xy) * 4.0;
     float dragZ = -clamp(uVelLocal.z, -1.6, 1.6) * edgeR2 * 0.22
-                  - clamp(uVelLocal.y, -1.4, 1.4) * position.y * 0.28
-                  - clamp(uVelLocal.x, -1.4, 1.4) * position.x * 0.24;
+      - clamp(uVelLocal.y, -1.4, 1.4) * position.y * 0.28
+      - clamp(uVelLocal.x, -1.4, 1.4) * position.x * 0.24;
 
     // Живая реакция бумаги под курсором (мягкая вмятина + бегущая волна)
     float minSide = min(uCardSize.x, uCardSize.y);
@@ -439,8 +437,7 @@ function computeCardDims(aspect: number): { w: number; h: number } {
 }
 
 /**
- * Генерирует редакционную текстуру-заглушку плотной фотобумаги
- * (контрастную в обеих темах, чтобы mix-blend-mode: difference чётко инвертировал заголовок по силуэту).
+ * Генерирует редакционную текстуру-заглушку плотной фотобумаги.
  */
 function drawPlaceholderPhoto(
   canvas: HTMLCanvasElement,
@@ -461,13 +458,11 @@ function drawPlaceholderPhoto(
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
-  // В тёмной теме — светлая тёплая фотобумага, в светлой — глубокий графитовый отпечаток в паспарту:
-  // так силуэт карточки максимально контрастирует с фоном и эффектно инвертирует буквы Hero-заголовка!
-  const paperStock = isDark ? '#ece9e1' : '#17181d';
-  const innerField = isDark ? '#dedad0' : '#22242c';
-  const primaryInk = isDark ? '#141519' : '#f3f1eb';
-  const secondaryInk = isDark ? 'rgba(20, 21, 25, 0.54)' : 'rgba(243, 241, 235, 0.56)';
-  const ruleInk = isDark ? 'rgba(20, 21, 25, 0.16)' : 'rgba(243, 241, 235, 0.16)';
+  const paperStock = isDark ? '#0f1116' : '#141519';
+  const innerField = isDark ? '#171a22' : '#1f2128';
+  const primaryInk = '#f3f1eb';
+  const secondaryInk = 'rgba(243, 241, 235, 0.56)';
+  const ruleInk = isDark ? 'rgba(243, 241, 235, 0.24)' : 'rgba(243, 241, 235, 0.16)';
 
   ctx.fillStyle = paperStock;
   ctx.fillRect(0, 0, w, h);
@@ -481,16 +476,11 @@ function drawPlaceholderPhoto(
   ctx.fillStyle = innerField;
   ctx.fillRect(pad, pad, frameW, frameH);
 
-  // Деликатная тональная композиция внутри кадра (абстрактный горизонт / контактный отпечаток)
+  // Деликатная тональная композиция внутри кадра
   const rnd = mulberry32((index + 1) * 977);
   const grad = ctx.createLinearGradient(pad, pad, pad + frameW, pad + frameH);
-  if (isDark) {
-    grad.addColorStop(0, 'rgba(255, 255, 255, 0.42)');
-    grad.addColorStop(1, 'rgba(0, 0, 0, 0.09)');
-  } else {
-    grad.addColorStop(0, 'rgba(255, 255, 255, 0.09)');
-    grad.addColorStop(1, 'rgba(0, 0, 0, 0.34)');
-  }
+  grad.addColorStop(0, 'rgba(255, 255, 255, 0.09)');
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0.38)');
   ctx.fillStyle = grad;
   ctx.fillRect(pad, pad, frameW, frameH);
 
@@ -539,7 +529,10 @@ function drawPlaceholderPhoto(
   ctx.strokeStyle = ruleInk;
   ctx.lineWidth = 1.5;
   ctx.strokeRect(pad, pad, frameW, frameH);
-  ctx.strokeRect(6, 6, w - 12, h - 12);
+
+  ctx.strokeStyle = isDark ? 'rgba(255, 255, 255, 0.28)' : ruleInk;
+  ctx.lineWidth = isDark ? 2 : 1.5;
+  ctx.strokeRect(5, 5, w - 10, h - 10);
 
   // Редакционная типографика по центру отпечатка
   const idxStr = String(index + 1).padStart(2, '0');
@@ -617,6 +610,17 @@ export class PhotosScene {
   private lastFrameMs = 0;
   private time = 0;
 
+  // Аудио-реактивность (синхронизируется из app.ts)
+  private rawBass = 0;
+  private rawMid = 0;
+  private rawHigh = 0;
+  private rawPulse = 0;
+  private smoothBass = 0;
+  private smoothMid = 0;
+  private smoothHigh = 0;
+  private bassKick = 0;
+  private audioTime = 0;
+
   // Курсор и гироскоп
   private pointerNX = 0;
   private pointerNY = 0;
@@ -661,7 +665,7 @@ export class PhotosScene {
   private readonly tmpVec = new THREE.Vector3();
   private readonly tmpVec2 = new THREE.Vector3();
   private readonly invQuat = new THREE.Quaternion();
-  private readonly backColor = new THREE.Color(0x1f2026);
+  private readonly backColor = new THREE.Color(0x1a1c23);
   private readonly backInk = new THREE.Color(0xf2f0ea);
 
   constructor(options: PhotosSceneOptions) {
@@ -730,8 +734,8 @@ export class PhotosScene {
 
   public setTheme(isDark: boolean): void {
     this.isDark = isDark;
-    this.backColor.set(isDark ? 0xdad6cc : 0x20222a);
-    this.backInk.set(isDark ? 0x16171c : 0xf2f0ea);
+    this.backColor.set(isDark ? 0x12141a : 0x1a1c23);
+    this.backInk.set(0xf2f0ea);
 
     for (const card of this.cards) {
       card.uniforms.uBackColor.value.copy(this.backColor);
@@ -754,6 +758,14 @@ export class PhotosScene {
     this.gyroX = clamp(x, -1, 1);
     this.gyroY = clamp(y, -1, 1);
     this.gyroAt = performance.now();
+  }
+
+  /** Передаёт частотные полосы из AudioController для живой качки и отклика листов на музыку. */
+  public setAudioBands(bass: number, mid: number, high: number, pulse = 0): void {
+    this.rawBass = clamp(bass, 0, 1);
+    this.rawMid = clamp(mid, 0, 1);
+    this.rawHigh = clamp(high, 0, 1);
+    this.rawPulse = clamp(pulse, 0, 1);
   }
 
   public isViewerOpen(): boolean {
@@ -805,6 +817,17 @@ export class PhotosScene {
   private initCards(): void {
     const total = PHOTOS_DATA.length;
 
+    const heroCols = Math.max(1, Math.ceil(Math.sqrt(total * 1.33)));
+    const heroRows = Math.max(1, Math.ceil(total / heroCols));
+    const zOrder = Array.from({ length: total }, (_, idx) => idx);
+    const shuffleRnd = mulberry32(1337);
+    for (let k = total - 1; k > 0; k--) {
+      const j = Math.floor(shuffleRnd() * (k + 1));
+      const tmp = zOrder[k]!;
+      zOrder[k] = zOrder[j]!;
+      zOrder[j] = tmp;
+    }
+
     PHOTOS_DATA.forEach((item, index) => {
       const aspect = clamp(item.aspect ?? 0.8, 0.55, 1.85);
       const dims = computeCardDims(aspect);
@@ -847,23 +870,22 @@ export class PhotosScene {
       mesh.frustumCulled = false;
       this.scene.add(mesh);
 
-      // Золотой угол даёт равномерное облако вокруг и позади центрального текста Hero
       const rnd = mulberry32((index + 1) * 4099);
-      const goldenAngle = index * 2.3999632 + rnd() * 0.35;
-      const ringBand = 0.24 + (index % 4) * 0.19 + rnd() * 0.12;
+      const col = index % heroCols;
+      const row = Math.floor(index / heroCols);
+      const zRank = zOrder[index] ?? index;
+
       const seed: HeroSeed = {
-        angle: goldenAngle,
-        radiusX: ringBand,
-        radiusY: 0.22 + ((index + 2) % 3) * 0.21 + rnd() * 0.14,
-        depth: -0.34 + rnd() * 0.48,
-        orbitSpeed: (0.11 + rnd() * 0.09) * (index % 2 === 0 ? 1 : -1),
-        bobFreq: 0.45 + rnd() * 0.4,
+        anchorX: ((col + 0.5) / heroCols) * 2 - 1 + (rnd() - 0.5) * 0.22,
+        anchorY: ((row + 0.5) / heroRows) * 2 - 1 + (rnd() - 0.5) * 0.22,
+        depthLayer: total > 1 ? zRank / (total - 1) : 0.5,
+        bobFreq: 0.42 + rnd() * 0.35,
         bobPhase: rnd() * Math.PI * 2,
-        rx: (rnd() - 0.5) * 0.62,
-        ry: (rnd() - 0.5) * 0.85,
-        rz: (rnd() - 0.5) * 0.52,
-        rotSpeedX: (rnd() - 0.5) * 0.22,
-        rotSpeedY: (rnd() - 0.5) * 0.26,
+        rx: (rnd() - 0.5) * 0.42,
+        ry: (rnd() - 0.5) * 0.48,
+        rz: (rnd() - 0.5) * 0.46,
+        rotSpeedX: (rnd() - 0.5) * 0.18,
+        rotSpeedY: (rnd() - 0.5) * 0.2,
       };
 
       const card: PhotoCard = {
@@ -1134,6 +1156,7 @@ export class PhotosScene {
     const i = card.index;
     const amp = this.reducedMotion ? 0.25 : 1;
     const hasOverflow = this.grid.overflowWorld > 0.05;
+    const at = time > 0 ? this.audioTime : 0;
 
     // Индивидуальный лёгкий стаггер карточки для живой хореографии перелёта
     const stagger = (i / n) * 0.065;
@@ -1145,30 +1168,47 @@ export class PhotosScene {
     const wRing = smootherstep(ringStart, ringFull, t);
     const wGrid = smootherstep(gridStart, Math.min(0.985, gridFull), t);
 
-    // ── Фаза 1: Hero (свободный орбитальный полёт позади инвертирующего текста) ──
+    // ── Фаза 1: Hero (живой полёт и качка под музыку по выделенным Z-слоям без пересечений) ──
     const s = card.seed;
     const halfVisW = this.viewW * this.worldPerPx * 0.5;
     const halfVisH = this.viewH * this.worldPerPx * 0.5;
-    const orbitA = s.angle + time * s.orbitSpeed * amp + t * 1.45;
+
+    const beatBoost = 1 + this.smoothBass * 1.15 + this.bassKick * 0.95;
+    const driftX = Math.sin(at * s.bobFreq + s.bobPhase) * 0.13 * beatBoost * amp;
+    const driftY = Math.cos(at * s.bobFreq * 0.83 + s.bobPhase) * 0.16 * beatBoost * amp;
+    const radialPulse = 1 + (this.smoothBass * 0.12 + this.bassKick * 0.08) * amp;
+
+    const zBase = THREE.MathUtils.lerp(-0.36, 0.18, s.depthLayer) * this.camDist;
+    // Сдвиг к камере пропорционален Z-слою, чтобы соседние карточки не протыкали друг друга
+    const zKick = (this.bassKick * 1.15 + this.smoothBass * 0.55) * (0.65 + s.depthLayer * 0.55) * amp;
 
     this.posHero.set(
-      Math.cos(orbitA) * halfVisW * s.radiusX * 1.04,
-      Math.sin(orbitA * 0.92 + s.bobPhase) * halfVisH * s.radiusY * 0.88 +
-        Math.sin(time * s.bobFreq + s.bobPhase) * 0.32 * amp,
-      s.depth * this.camDist * 0.52 + Math.cos(time * s.bobFreq * 0.8 + i) * 0.65 * amp
+      (s.anchorX * radialPulse + driftX) * halfVisW * 0.88,
+      (s.anchorY * radialPulse + driftY) * halfVisH * 0.8,
+      zBase + zKick + Math.cos(at * s.bobFreq * 0.8 + i) * 0.08 * amp
     );
+
+    const dir = i % 2 === 0 ? 1 : -1;
+    const kickTiltX = this.bassKick * 0.24 * dir * amp;
+    const kickTiltY = (this.smoothMid * 0.22 + this.bassKick * 0.16) * (i % 3 === 0 ? 1 : -1) * amp;
+    const kickTiltZ = (this.smoothBass * 0.18 + this.smoothHigh * 0.12) * dir * amp;
+
     this.tmpEuler.set(
-      s.rx + Math.sin(time * 0.45 + s.bobPhase) * 0.16 * amp + time * s.rotSpeedX * 0.15 * amp,
-      s.ry + Math.cos(time * 0.38 + i) * 0.22 * amp + t * 0.8,
-      s.rz + Math.sin(time * 0.32 + i * 0.7) * 0.12 * amp,
+      s.rx + Math.sin(at * 0.55 + s.bobPhase) * 0.16 * amp + Math.sin(at * s.rotSpeedX) * 0.08 * amp + kickTiltX,
+      s.ry + Math.cos(at * 0.48 + i) * 0.2 * amp + Math.sin(at * s.rotSpeedY) * 0.08 * amp + kickTiltY,
+      s.rz + Math.sin(at * 0.42 + i * 0.7) * 0.14 * amp + kickTiltZ,
       'XYZ'
     );
     this.quatHero.setFromEuler(this.tmpEuler);
-    const scaleHero = clamp(Math.min(halfVisW, halfVisH) * 0.155, 0.52, 0.96);
+    const scaleHero =
+      clamp(Math.min(halfVisW, halfVisH) * 0.155, 0.52, 0.96) *
+      (1 + this.bassKick * 0.065 * amp);
 
     // ── Фаза 2: 3D-Кольцо (вращающийся цилиндр из изогнутых листов бумаги) ──
-    const ringRadius = clamp(Math.min(halfVisW * 0.64, halfVisH * 0.82), 3.6, 8.6);
-    const ringSpin = (t - 0.24) * Math.PI * 2.65 + Math.sin(time * 0.42) * 0.035 * amp;
+    const ringRadius =
+      clamp(Math.min(halfVisW * 0.64, halfVisH * 0.82), 3.6, 8.6) +
+      (this.smoothBass * 0.55 + this.bassKick * 0.35) * amp;
+    const ringSpin = (t - 0.24) * Math.PI * 2.65 + Math.sin(at * 0.42) * 0.035 * amp;
     const theta = (i / n) * Math.PI * 2 + ringSpin;
 
     const ringTiltX = THREE.MathUtils.degToRad(11) + Math.sin(t * Math.PI * 2) * 0.06 + -this.smoothNY * 0.05;
@@ -1176,7 +1216,7 @@ export class PhotosScene {
     this.tmpEuler.set(ringTiltX, 0, ringTiltZ, 'XYZ');
     this.ringAxisQuat.setFromEuler(this.tmpEuler);
 
-    const localWaveY = Math.sin(theta * 2 + time * 0.7) * 0.22 * amp;
+    const localWaveY = Math.sin(theta * 2 + at * 0.7) * (0.22 + this.smoothBass * 0.18) * amp;
     this.posRing.set(Math.sin(theta) * ringRadius, localWaveY, Math.cos(theta) * ringRadius);
     this.posRing.applyQuaternion(this.ringAxisQuat);
     this.posRing.z -= ringRadius * 0.38;
@@ -1186,24 +1226,31 @@ export class PhotosScene {
 
     const circumferenceSlot = (2 * Math.PI * ringRadius) / n;
     const scaleRing = clamp((circumferenceSlot * 0.82) / BASE_CARD_LONG_EDGE, 0.44, 0.88);
-    const ringBend = 0.62 + clamp(this.scrollSpeed * 0.45, 0, 0.42);
+    const ringBend = 0.62 + clamp(this.scrollSpeed * 0.45 + this.bassKick * 0.32 * amp, 0, 0.55);
 
-    // ── Фаза 3: Ровная ортогональная сетка (строго горизонтальные ряды и вертикальные колонки) ──
+    // ── Фаза 3: Ровная ортогональная сетка (едва заметное покачивание под музыку) ──
     const slot = this.grid.slots[i];
     const gridPanT = hasOverflow ? smootherstep(0.83, 0.995, t) : 0;
     const gridScrollY = gridPanT * this.grid.overflowWorld;
 
-    const idleFloatY = Math.sin(time * 0.85 + i * 0.9) * 0.035 * amp;
-    const hoverLiftZ = card.hoverStrength * 0.55 * this.grid.cardScale;
+    const gridAudio = (this.smoothBass * 0.65 + this.bassKick * 0.35) * amp;
+    const idleFloatY = Math.sin(time * 0.85 + i * 0.9) * (0.035 + gridAudio * 0.055) * amp;
+    const hoverLiftZ =
+      card.hoverStrength * 0.55 * this.grid.cardScale +
+      gridAudio * 0.08 * this.grid.cardScale;
     this.posGrid.set(slot?.x ?? 0, (slot?.y ?? 0) + gridScrollY + idleFloatY, hoverLiftZ);
 
-    // Деликатный микро-наклон плоскости сетки ±1.15° + лёгкий отклик карточки под курсором
+    // Деликатный микро-наклон плоскости сетки ±1.15° + очень мягкое покачивание в такт
     const hoverTiltX = -(card.hoverUV.y - 0.5) * 0.14 * card.hoverStrength;
     const hoverTiltY = (card.hoverUV.x - 0.5) * 0.14 * card.hoverStrength;
+    const gridRockX = Math.cos(time * 0.9 + i * 1.1) * gridAudio * 0.022;
+    const gridRockY = Math.sin(time * 0.75 + i * 1.7) * gridAudio * 0.022;
+    const gridRockZ = Math.sin(time * 0.65 + i * 1.3) * (0.005 + gridAudio * 0.016) * amp;
+
     this.tmpEuler.set(
-      -this.smoothNY * GRID_MICRO_TILT + hoverTiltX,
-      this.smoothNX * GRID_MICRO_TILT + hoverTiltY,
-      Math.sin(time * 0.6 + i * 1.3) * 0.005 * amp,
+      -this.smoothNY * GRID_MICRO_TILT + hoverTiltX + gridRockX,
+      this.smoothNX * GRID_MICRO_TILT + hoverTiltY + gridRockY,
+      gridRockZ,
       'XYZ'
     );
     this.quatGrid.setFromEuler(this.tmpEuler);
@@ -1228,6 +1275,19 @@ export class PhotosScene {
     const dt = clamp((nowMs - this.lastFrameMs) / 1000, 0.001, 0.05);
     this.lastFrameMs = nowMs;
     this.time += dt;
+
+    // Сглаживание аудио-полос и выделение удара бочки
+    const prevBass = this.smoothBass;
+    this.smoothBass = damp(this.smoothBass, this.rawBass, 14, dt);
+    this.smoothMid = damp(this.smoothMid, this.rawMid, 10, dt);
+    this.smoothHigh = damp(this.smoothHigh, this.rawHigh, 12, dt);
+
+    const kickDelta = Math.max(0, this.rawBass - prevBass) * 4.2;
+    const kickTarget = clamp(Math.max(kickDelta, this.rawPulse * 0.85), 0, 1);
+    this.bassKick = damp(this.bassKick, kickTarget, 15, dt);
+
+    // Под бит полёт ускоряется, на паузе/в тишине плывёт спокойно
+    this.audioTime += dt * (1 + this.smoothBass * 2.4 + this.smoothMid * 1.1);
 
     // Демпфированный прогресс скролла (одинаково плавный вперёд и назад)
     const prevT = this.smoothT;
@@ -1316,8 +1376,13 @@ export class PhotosScene {
       const worldCardW = Math.max(0.1, card.baseW * card.scale);
       const worldCardH = Math.max(0.1, card.baseH * card.scale);
 
+      // В полёте листы гнутся от звуковой волны и ловят лёгкий призматический всплеск на бите
+      const flightWeight = (1 - morph.gridWeight) * (1 - clamp(card.focusProgress, 0, 1));
+      const kickDir = card.index % 2 === 0 ? 1 : -1;
+      const kickPrism = this.bassKick > 0.18 ? this.bassKick * 0.011 * flightWeight * kickDir : 0;
+
       // Вектор призматического motion-blur в UV; при остановке строго обнуляется в 0.0
-      const uvVx = clamp((this.tmpVec.x / worldCardW) * 0.022, -0.028, 0.028);
+      const uvVx = clamp((this.tmpVec.x / worldCardW) * 0.022 + kickPrism, -0.028, 0.028);
       const uvVy = clamp((this.tmpVec.y / worldCardH) * 0.022, -0.028, 0.028);
       const uvSpeed = Math.hypot(uvVx, uvVy);
       if (uvSpeed < 0.00045) {
@@ -1326,10 +1391,11 @@ export class PhotosScene {
         card.uniforms.uMotionVec.value.set(uvVx, uvVy);
       }
 
+      const audioFlexZ = (this.bassKick * 1.15 + this.smoothBass * 0.45) * flightWeight * kickDir;
       card.uniforms.uVelLocal.value.set(
         clamp(this.tmpVec.x * 0.045, -1.4, 1.4),
         clamp(this.tmpVec.y * 0.045, -1.4, 1.4),
-        clamp(this.tmpVec.z * 0.045 + (this.rawScrollT - this.smoothT) * 2.2, -1.6, 1.6)
+        clamp(this.tmpVec.z * 0.045 + (this.rawScrollT - this.smoothT) * 2.2 + audioFlexZ, -1.6, 1.6)
       );
 
       // Плавная реакция бумаги на курсор
