@@ -69,3 +69,12 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
+
+# ==========================================
+# 6. Локальное аудио (не пушим коммерческую музыку)
+# ==========================================
+assets/music/*.mp3
+assets/music/*.ogg
+assets/music/*.flac
+assets/music/tracks.json
+assets/music/covers/

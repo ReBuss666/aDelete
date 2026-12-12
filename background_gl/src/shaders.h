@@ -21,6 +21,10 @@ uniform float u_time;
 uniform float u_seed;
 uniform float u_huePhase;
 uniform float u_darkMode;
+uniform float u_audioBass;
+uniform float u_audioMid;
+uniform float u_audioPulse;
+uniform float u_audioRot;
 uniform vec3 u_c0;
 uniform vec3 u_c1;
 uniform vec3 u_c2;
@@ -64,7 +68,7 @@ vec3 hueShift(vec3 color, float angle) {
 
 vec3 evalScene(vec2 uv, float s, float t, vec3 c0, vec3 c1, vec3 c2, vec3 c3) {
         vec3 col = c0;
-	float strength = mix(0.58, 0.96, u_darkMode);
+	float strength = clamp(mix(0.58, 0.96, u_darkMode) + u_audioBass * 0.08, 0.0, 1.0);
 
         for (int i = 0; i < 4; i++) {
 	    // Уникальный «ключ» рандома для каждой фигуры в этой сцене
@@ -78,24 +82,30 @@ vec3 evalScene(vec2 uv, float s, float t, vec3 c0, vec3 c1, vec3 c2, vec3 c3) {
                 4.0)) + id)
             );
 
-            // Случайный угол + медленное вращение
+            // Случайный угол + медленное вращение + встречное вращение от музыки
+            float rotDir = (i == 0 || i == 2) ? 1.0 : -0.85;
             float angle = rand(id + 5.0) * 6.2831 + t * (rand(id + 6.0) - 0.5) *
-            0.25;
+            0.25 + u_audioRot * rotDir;
             vec2 p = rot2d(angle) * (uv - pos);
+
+            // Эластичное растяжение и пульс-увеличение фигур под музыку
+            float stretch = 1.0 + u_audioMid * 0.42 + u_audioPulse * 0.24;
+            vec2 sp = (i == 0 || i == 2) ? vec2(p.x / stretch, p.y * stretch) : vec2(p.x * stretch, p.y / stretch);
+            float sizeBoost = 1.0 + u_audioBass * 0.40 + u_audioPulse * 0.30;
     
             // Случайно выбираем тип фигуры: овал, полоса или треугольник
             float kind = rand(id + 7.0);
             float mask = 0.0;
             if (kind < 0.34) {
                 vec2 sc = vec2(0.18 + 0.32 * rand(id + 8.0), 0.10 + 0.24 * rand(id +
-                9.0));
-                mask = shapeEllipse(p, sc);
+                9.0)) * sizeBoost;
+                mask = shapeEllipse(sp, sc);
             } else if (kind < 0.68) {
-                float w = 0.09 + 0.14 * rand(id + 8.0);
-                mask = shapeStripe(p, w);
+                float w = (0.09 + 0.14 * rand(id + 8.0)) * sizeBoost;
+                mask = shapeStripe(sp, w);
             } else {
-                float sz = 0.18 + 0.24 * rand(id + 8.0);
-                mask = shapeTriangle(p, sz);
+                float sz = (0.18 + 0.24 * rand(id + 8.0)) * sizeBoost;
+                mask = shapeTriangle(sp, sz);
             }
 
             // Слои 0,1,2 — цвета палитры; слой 3 — тёмный вырез (провал)
@@ -164,6 +174,12 @@ uniform float u_distortion;
 uniform float u_swirl;
 uniform float u_darkMode;
 uniform float u_pageOffset;
+uniform float u_audioBass;
+uniform float u_audioMid;
+uniform float u_audioHigh;
+uniform float u_audioPulse;
+uniform float u_audioRot;
+uniform vec2 u_audioStretch;
 
 // Чистый безполосный шум (Dave Hoskins hash) для тонкого film grain
 float filmNoise(vec2 p, float t) {
@@ -182,10 +198,20 @@ void main() {
     float aspect = u_resolution.x / max(u_resolution.y, 1.0);
     vec2 centered = (uv - 0.5) * vec2(aspect, 1.0);
 
-    // 1. Завихрение (vortex)
+    // 1. Завихрение (vortex) + живое вращение, увеличение и растяжение от музыки
     float dist = length(centered);
     float swirlAngle = u_swirl * exp(-dist * 1.45) * 2.6;
-    centered = rot2d(swirlAngle) * centered;
+    float audioSpin = u_audioRot * 0.55 + (u_audioPulse * 0.46 + u_audioMid * 0.20) * exp(-dist * 1.15);
+    centered = rot2d(swirlAngle + audioSpin) * centered;
+
+    float audioZoom = 1.0 + u_audioBass * 0.26 + u_audioPulse * 0.24;
+    centered /= audioZoom;
+    centered *= 1.0 - u_audioPulse * exp(-dist * 1.7) * 0.15;
+
+    float sAmt = 1.0 + u_audioStretch.x;
+    vec2 sCoord = rot2d(u_audioStretch.y) * centered;
+    sCoord = vec2(sCoord.x / sAmt, sCoord.y * sAmt);
+    centered = rot2d(-u_audioStretch.y) * sCoord;
 
     // 2. Лёгкая линза от скролла и параллакс мыши
     centered *= 1.0 + u_distortion * dot(centered, centered) * 0.24;
@@ -199,13 +225,13 @@ void main() {
     vec2 warp1 = vec2(
         sin(q.y * 2.2 + t) + cos(q.x * 1.7 - t * 0.85),
         cos(q.x * 2.1 + t * 0.95) - sin(q.y * 1.8 + t * 0.75)
-    ) * 0.22;
+    ) * (0.22 * (1.0 + u_audioBass * 0.58 + u_audioMid * 0.48));
 
     vec2 r = q + warp1;
     vec2 warp2 = vec2(
         sin(r.x * 2.8 - r.y * 2.1 + t * 1.25),
         cos(r.x * 2.0 + r.y * 2.7 - t * 1.05)
-    ) * 0.13;
+    ) * (0.13 * (1.0 + u_audioHigh * 0.85 + u_audioPulse * 0.58));
 
     vec2 sampleUv = (centered + warp1 * 0.9 + warp2) / vec2(aspect, 1.0) + 0.5 + u_scrollPos;
     sampleUv = abs(fract(sampleUv * 0.5 + 0.5) * 2.0 - 1.0);
@@ -218,14 +244,14 @@ void main() {
     vec2 baseUv = sampleUv - u_mouseVel * waveMask * 0.24;
     vec3 color = texture2D(u_tex, baseUv).rgb;
 
-    // Светлая тема: воздушный перламутр
+    // Светлая тема: воздушный перламутр (на басах чуть глубже и живее цвет)
     float sheen = smoothstep(-0.15, 0.85, warp2.x + warp2.y + 0.25);
-    vec3 lightCol = mix(color, vec3(0.992, 0.990, 0.998), sheen * 0.34);
+    vec3 lightCol = mix(color, vec3(0.992, 0.990, 0.998), sheen * max(0.16, 0.34 - u_audioBass * 0.14));
 
-    // Тёмная тема: глубокие провалы + яркие шёлковые ленты
+    // Тёмная тема: глубокие провалы + яркие шёлковые ленты с откликом на бит
     float vig = smoothstep(1.45, 0.15, dist);
-    vec3 darkCol = pow(max(color, 0.0), vec3(1.38)) * (0.55 + 0.75 * vig);
-    float ribbonGlow = smoothstep(0.10, 0.32, warp2.x - warp2.y) * 0.10;
+    vec3 darkCol = pow(max(color, 0.0), vec3(1.38)) * (0.55 + 0.75 * vig + u_audioPulse * 0.18 + u_audioBass * 0.08);
+    float ribbonGlow = smoothstep(0.10, 0.32, warp2.x - warp2.y) * (0.10 + u_audioHigh * 0.14 + u_audioPulse * 0.10);
     darkCol += vec3(ribbonGlow) * (0.4 + color);
 
     vec3 finalColor = mix(lightCol, darkCol, u_darkMode);

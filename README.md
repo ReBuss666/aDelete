@@ -12,7 +12,7 @@ Personal portfolio powered by a custom **C++ / OpenGL ES 2.0 / WebAssembly** pro
 | ----------------- | --------------------------------------------------------- |
 | **Shader Engine** | C++, OpenGL ES 2.0, GLSL, GLFW3, Emscripten (WebAssembly) |
 | **Frontend**      | TypeScript (strict), HTML5, CSS3                          |
-| **Typography**    | Bricolage Grotesque, Instrument Serif, JetBrains Mono     |
+| **Typography**    | Bricolage Grotesque, JetBrains Mono                       |
 
 ---
 
@@ -21,22 +21,27 @@ Personal portfolio powered by a custom **C++ / OpenGL ES 2.0 / WebAssembly** pro
 ```text
 aDelete/
 ├── assets/
-│   └── demo.gif              # Preview animation
+│   ├── demo.gif                    # Preview animation
+│   ├── logo.svg                    # Theme-adaptive vector monogram
+│   └── music/
+│       └── tracks.example.json     # Track manifest template (local audio is gitignored)
 ├── background_gl/
 │   ├── src/
-│   │   ├── main.cpp          # Emscripten/OpenGL ES 2.0 render loop & JS bridge
-│   │   └── shaders.h         # 3-pass GLSL shaders (shapes, Kawase blur, warp + grain)
-│   ├── dist/                 # Compiled bg_gl.js & bg_gl.wasm
-│   └── build.sh              # Emscripten build script
+│   │   ├── main.cpp                # Emscripten/OpenGL ES 2.0 loop, physics & JS bridge
+│   │   └── shaders.h               # 3-pass audio-reactive GLSL shaders (SDF, Kawase blur, warp)
+│   ├── dist/                       # Compiled bg_gl.js & bg_gl.wasm
+│   └── build.sh                    # Emscripten build script
 ├── frontend/
 │   ├── src/
-│   │   ├── app.ts            # Input handling, theme sync & animation loop
-│   │   ├── palette.ts        # Procedural light/dark palette generator & hue sync
-│   │   ├── scramble.ts       # Text scramble animation
-│   │   └── types.ts          # Global WASM bridge & app types
-│   ├── css/style.css         # Minimal responsive styles
-│   ├── dist/                 # Compiled ES modules
-│   ├── index.html            # Entry point & WASM cwrap bindings
+│   │   ├── app.ts                  # Deck navigation, scrubber, gestures & animation loop
+│   │   ├── audio.ts                # Global Web Audio controller + FFT band/beat analyzer
+│   │   ├── i18n.ts                 # EN / RU / TR translations
+│   │   ├── palette.ts              # Procedural light/dark palette generator & hue sync
+│   │   ├── scramble.ts             # Text scramble animation
+│   │   └── types.ts                # Global WASM bridge & app types
+│   ├── css/style.css               # Editorial glass styles & responsive layout
+│   ├── dist/                       # Compiled ES modules
+│   ├── index.html                  # Entry point & WASM cwrap bindings
 │   ├── package.json
 │   └── tsconfig.json
 ├── LICENSE

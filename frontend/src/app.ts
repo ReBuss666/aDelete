@@ -1,5 +1,11 @@
+import { AudioController, type AudioState } from './audio.js';
+import { CassetteScene, type CassetteCaption } from './cassette3d.js';
+import { applyTranslations, getInitialLang, getNextLang, t, type Lang } from './i18n.js';
 import { applyPearlPalette, generatePearlPalette, updateAccentByPhase } from './palette.js';
+import { PhotosScene, type PhotoViewerHUD } from './photos3d.js';
+import { Playlist } from './playlist.js';
 import { TextScramble } from './scramble.js';
+import './types.js';
 
 const VELOCITY_SCALE = 0.00018;
 const MAX_DISTORTION = 0.24;
@@ -15,33 +21,42 @@ function initScrambleElements(isDeckScrolling: () => boolean): void {
 
   elements.forEach((el) => {
     const fx = new TextScramble(el);
-    const targetText = el.dataset.value ?? el.textContent ?? '';
 
     window.setTimeout(() => {
+      const targetText = el.dataset.value ?? el.textContent ?? '';
       void fx.setText(targetText);
     }, 220);
 
     el.addEventListener('mouseenter', () => {
       if (isDeckScrolling()) return;
+      const targetText = el.dataset.value ?? el.textContent ?? '';
       void fx.setText(targetText);
     });
   });
 }
 
 function bootstrap(): void {
+  let currentLang: Lang = getInitialLang();
+  let langSwirlDir = 1;
   let isDark = localStorage.getItem('theme') === 'dark';
   let activePalette = generatePearlPalette(isDark);
+  let cassetteScene: CassetteScene | null = null;
+  let photosScene: PhotosScene | null = null;
+  let isModalFocused = false;
 
   function syncTheme(withSwirl = false): void {
     document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
     applyPearlPalette(activePalette);
     window.setDarkMode?.(isDark ? 1 : 0);
     if (withSwirl) window.triggerSwirl?.(isDark ? 1.35 : -1.35);
+    cassetteScene?.setTheme(isDark, activePalette.cssBg);
+    photosScene?.setTheme(isDark);
 
     const btn = document.getElementById('theme-btn');
-    if (btn) btn.textContent = isDark ? 'Light' : 'Dark';
+    if (btn) btn.textContent = t(currentLang, isDark ? 'theme.light' : 'theme.dark');
   }
 
+  applyTranslations(currentLang);
   syncTheme(false);
   window.addEventListener('wasm-ready', () => syncTheme(false));
 
@@ -52,44 +67,444 @@ function bootstrap(): void {
     syncTheme(true);
   });
 
+  const PAGE_KEYS = [
+    'nav.home',
+    'nav.music',
+    'nav.me',
+    'nav.dev',
+    'nav.photos',
+    'nav.contact',
+  ] as const;
+  const HOME_PAGE_INDEX = 0;
+  const MUSIC_PAGE_INDEX = 1;
+  const PHOTOS_PAGE_INDEX = 4;
+
   const deck = document.getElementById('deck');
+  const panels = deck ? Array.from(deck.querySelectorAll<HTMLElement>('.panel')) : [];
   const header = document.querySelector<HTMLElement>('.header');
-  const menuBtn = document.getElementById('menu-btn');
+  const homeFoot = document.getElementById('home-foot');
+  const pullCue = document.getElementById('pull-cue');
+  const pullCueLabel = pullCue?.querySelector<HTMLElement>('.pull-cue-label');
+  const currentTabEl = document.getElementById('current-tab');
+  const currentTabLabel = currentTabEl?.querySelector<HTMLElement>('.current-tab-label');
   const mobileMenu = document.getElementById('mobile-menu');
   const navButtons = document.querySelectorAll<HTMLButtonElement>('.nav-btn');
+  const backHomeBtn = document.getElementById('back-home-btn');
+  const langBtn = document.getElementById('lang-btn');
+
+  const headerAudio = document.querySelector<HTMLElement>('.header-audio');
+  const headerSep = document.querySelector<HTMLElement>('.header-sep');
+  const audioPrevBtn = document.getElementById('audio-prev-btn') as HTMLButtonElement | null;
+  const audioNextBtn = document.getElementById('audio-next-btn') as HTMLButtonElement | null;
+  const audioPlayBtn = document.getElementById('audio-play-btn') as HTMLButtonElement | null;
+
+  const musicBottomBar = document.getElementById('music-bottom-bar');
+  const musicPrevBtn = document.getElementById('music-prev-btn') as HTMLButtonElement | null;
+  const musicNextBtn = document.getElementById('music-next-btn') as HTMLButtonElement | null;
+
   let pageProgress = 0;
+  let lastPageProgress = 0;
   let isDeckScrolling = false;
+  let isProgrammaticScroll = false;
   let deckScrollTimer = 0;
+
+  function getActivePageIndex(): number {
+    return Math.max(0, Math.min(PAGE_KEYS.length - 1, Math.round(pageProgress)));
+  }
+
+  function syncDynamicLabels(): void {
+    const active = getActivePageIndex();
+    if (currentTabLabel) {
+      currentTabLabel.textContent = t(currentLang, PAGE_KEYS[active] ?? 'nav.home');
+    }
+    if (pullCueLabel) {
+      const nextKey = PAGE_KEYS[active + 1];
+      pullCueLabel.textContent = nextKey ? t(currentLang, nextKey) : '';
+    }
+    const themeBtn = document.getElementById('theme-btn');
+    if (themeBtn) {
+      themeBtn.textContent = t(currentLang, isDark ? 'theme.light' : 'theme.dark');
+    }
+    const viewerCloseBtn = document.getElementById('photo-viewer-close');
+    if (viewerCloseBtn) {
+      const closeLabel = t(currentLang, 'photos.closeAria');
+      viewerCloseBtn.setAttribute('aria-label', closeLabel);
+      viewerCloseBtn.title = closeLabel;
+    }
+  }
+
+  // Глобальный аудио-контроллер + плейлист с нативным ID3v2 парсером + 3D-сцена кассет
+  const audio = new AudioController();
+  const playlist = new Playlist();
+
+  let headerScrollHidden = false;
+  let headerCursorNearTop = false;
+  let lastHeaderPage = 0;
+  let isCassetteStowed = false;
+  const panelLastScrollTop = new WeakMap<HTMLElement, number>();
+
+  function syncHeaderVisibility(): void {
+    if (!header) return;
+    if (isModalFocused) {
+      header.classList.add('is-auto-hidden');
+      return;
+    }
+    const active = getActivePageIndex();
+    const shouldHide =
+      active !== MUSIC_PAGE_INDEX && headerScrollHidden && !headerCursorNearTop;
+    header.classList.toggle('is-auto-hidden', shouldHide);
+  }
+
+  function setModalFocus(active: boolean): void {
+    isModalFocused = active;
+    document.documentElement.classList.toggle('is-modal-open', active);
+    if (!active) {
+      document.documentElement.classList.remove('is-photo-viewer-open');
+    }
+    audio.setModalFocus(active);
+    syncHeaderVisibility();
+  }
+  window.setModalFocus = setModalFocus;
+
+  const musicStage = document.getElementById('music-stage');
+  const musicHint = document.getElementById('music-hint');
+  const musicEmpty = document.getElementById('music-empty');
+  const captionRoot = document.getElementById('music-caption');
+  const captionTitle = document.getElementById('music-caption-title');
+  const captionArtist = document.getElementById('music-caption-artist');
+  const captionTime = document.getElementById('music-caption-time');
+
+  const caption: CassetteCaption | null =
+    captionRoot && captionTitle && captionArtist && captionTime
+      ? {
+        root: captionRoot,
+        title: captionTitle,
+        artist: captionArtist,
+        time: captionTime,
+      }
+      : null;
+
+  if (musicStage) {
+    try {
+      cassetteScene = new CassetteScene({
+        host: musicStage,
+        audio,
+        caption,
+        hint: musicHint,
+        onStateChange: (sceneState) => {
+          isCassetteStowed = sceneState === 'GRID';
+          syncHeaderAudioUI(audio.getState());
+        },
+      });
+      cassetteScene.setTheme(isDark, activePalette.cssBg);
+    } catch {
+      cassetteScene = null;
+    }
+  }
+
+  const photosPanel = document.getElementById('panel-photos');
+  const photosTrack = document.getElementById('photos-scroll-track');
+  const photosStage = document.getElementById('photos-stage');
+  const photosHeroTitle = document.getElementById('photos-hero-title');
+  const viewerHudRoot = document.getElementById('photo-viewer-hud');
+  const viewerCloseBtn = document.getElementById('photo-viewer-close') as HTMLButtonElement | null;
+  const viewerMetaWrap = document.getElementById('photo-viewer-meta');
+  const viewerMetaLine = document.getElementById('photo-viewer-line');
+  const viewerMetaNote = document.getElementById('photo-viewer-note');
+
+  const viewerHud: PhotoViewerHUD | null =
+    viewerHudRoot && viewerCloseBtn && viewerMetaWrap && viewerMetaLine && viewerMetaNote
+      ? {
+        root: viewerHudRoot,
+        closeBtn: viewerCloseBtn,
+        metaWrap: viewerMetaWrap,
+        metaLine: viewerMetaLine,
+        metaNote: viewerMetaNote,
+      }
+      : null;
+
+  if (photosPanel && photosTrack && photosStage) {
+    try {
+      photosScene = new PhotosScene({
+        panel: photosPanel,
+        track: photosTrack,
+        stage: photosStage,
+        heroTitle: photosHeroTitle,
+        viewerHud,
+        onViewerChange: (open) => {
+          document.documentElement.classList.toggle('is-photo-viewer-open', open);
+          setModalFocus(open);
+        },
+      });
+      photosScene.setTheme(isDark);
+    } catch {
+      photosScene = null;
+    }
+  }
+
+  let lastMuffled: boolean | null = null;
+  let lastMusicVisible: boolean | null = null;
+  let lastPhotosVisible: boolean | null = null;
+
+  function syncMusicPageLifecycle(): void {
+    const active = getActivePageIndex();
+    if (active !== lastHeaderPage) {
+      lastHeaderPage = active;
+      headerScrollHidden = false;
+      syncHeaderVisibility();
+    }
+
+    // Эффект «соседней комнаты» работает только на 00 // Home (и при модальном фокусе внутри audio.ts)
+    const shouldMuffle = active === HOME_PAGE_INDEX;
+    if (shouldMuffle !== lastMuffled) {
+      const initial = lastMuffled === null;
+      lastMuffled = shouldMuffle;
+      audio.setMuffle(shouldMuffle, initial ? 0 : shouldMuffle ? 0.68 : 0.52);
+    }
+
+    const musicVisible = Math.abs(pageProgress - MUSIC_PAGE_INDEX) < 0.96;
+    if (musicVisible !== lastMusicVisible) {
+      lastMusicVisible = musicVisible;
+      cassetteScene?.setVisible(musicVisible);
+    }
+
+    photosScene?.setPageDelta(PHOTOS_PAGE_INDEX - pageProgress);
+    const photosVisible = Math.abs(pageProgress - PHOTOS_PAGE_INDEX) < 0.96;
+    if (photosVisible !== lastPhotosVisible) {
+      lastPhotosVisible = photosVisible;
+      photosScene?.setVisible(photosVisible);
+    }
+  }
+
+  function syncHeaderAudioUI(state: AudioState): void {
+    const hasTracks = state.tracks.length > 0;
+    const prevLabel = t(currentLang, 'audio.prevAria');
+    const nextLabel = t(currentLang, 'audio.nextAria');
+
+    headerAudio?.classList.toggle('is-disabled', !hasTracks);
+    headerAudio?.classList.toggle('is-stowed', isCassetteStowed);
+    headerSep?.classList.toggle('is-stowed', isCassetteStowed);
+
+    musicBottomBar?.classList.toggle('is-empty', !hasTracks);
+    musicBottomBar?.classList.toggle('is-stowed', isCassetteStowed);
+
+    if (audioPrevBtn) {
+      audioPrevBtn.disabled = !hasTracks || isCassetteStowed;
+      audioPrevBtn.setAttribute('aria-label', prevLabel);
+      audioPrevBtn.title = prevLabel;
+    }
+
+    if (audioNextBtn) {
+      audioNextBtn.disabled = !hasTracks || isCassetteStowed;
+      audioNextBtn.setAttribute('aria-label', nextLabel);
+      audioNextBtn.title = nextLabel;
+    }
+
+    if (audioPlayBtn) {
+      audioPlayBtn.disabled = !hasTracks || isCassetteStowed;
+      audioPlayBtn.classList.toggle('is-playing', state.isPlaying);
+      const aria = t(currentLang, state.isPlaying ? 'audio.pauseAria' : 'audio.playAria');
+      audioPlayBtn.setAttribute('aria-label', aria);
+      audioPlayBtn.title = aria;
+    }
+
+    if (musicPrevBtn) {
+      musicPrevBtn.disabled = !hasTracks || isCassetteStowed;
+      musicPrevBtn.setAttribute('aria-label', prevLabel);
+      musicPrevBtn.title = prevLabel;
+    }
+
+    if (musicNextBtn) {
+      musicNextBtn.disabled = !hasTracks || isCassetteStowed;
+      musicNextBtn.setAttribute('aria-label', nextLabel);
+      musicNextBtn.title = nextLabel;
+    }
+  }
+
+  audioPrevBtn?.addEventListener('click', () => {
+    audio.unlock(false);
+    audio.prev();
+  });
+
+  audioNextBtn?.addEventListener('click', () => {
+    audio.unlock(false);
+    audio.next();
+  });
+
+  audioPlayBtn?.addEventListener('click', () => {
+    audio.unlock(false);
+    audio.togglePlayPause();
+  });
+
+  function bindMusicSkipBtn(btn: HTMLButtonElement | null, action: () => void): void {
+    if (!btn) return;
+    const stop = (ev: Event): void => {
+      ev.stopPropagation();
+    };
+    btn.addEventListener('pointerdown', stop);
+    btn.addEventListener('pointerup', stop);
+    btn.addEventListener('touchstart', stop, { passive: true });
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      audio.unlock(false);
+      action();
+    });
+  }
+
+  bindMusicSkipBtn(musicPrevBtn, () => audio.prev());
+  bindMusicSkipBtn(musicNextBtn, () => audio.next());
+
+  audio.subscribe(syncHeaderAudioUI);
+
+  playlist.subscribe((tracks, changed) => {
+    if (musicEmpty) {
+      musicEmpty.hidden = !playlist.loaded || tracks.length > 0;
+    }
+    if (changed === null) {
+      audio.setTracks(tracks);
+      cassetteScene?.setTracks(tracks);
+    } else {
+      audio.refreshTracks();
+      cassetteScene?.updateTrack(changed);
+    }
+  });
+  void playlist.load();
+
+  // Резиновый pull-down у нижнего края экрана -> переход на следующую вкладку
+  const PULL_THRESHOLD = 72;
+  const PULL_MAX_VISUAL = 62;
+  let rawPull = 0;
+  let pullProgress = 0;
+  let pullingPanel: HTMLElement | null = null;
+  let wheelReleaseTimer = 0;
+
+  function syncHomeFoot(): void {
+    if (!homeFoot) return;
+    const pageFade = Math.max(0, Math.min(1, 1 - pageProgress * 2.1));
+    const pullFade = 1 - Math.min(1, pullProgress * 1.15);
+    homeFoot.style.setProperty('--home-fade', (pageFade * pullFade).toFixed(3));
+  }
+
+  function applyPullVisual(activePage: number, isDragging: boolean): void {
+    const panel = panels[activePage] ?? null;
+    if (pullingPanel && pullingPanel !== panel) {
+      pullingPanel.classList.remove('is-pulling');
+      pullingPanel.style.setProperty('--panel-pull', '0px');
+    }
+    pullingPanel = panel;
+
+    const visualY = rawPull > 0 ? PULL_MAX_VISUAL * (1 - Math.exp(-rawPull / 120)) : 0;
+    pullProgress = Math.max(0, Math.min(1, rawPull / PULL_THRESHOLD));
+
+    if (panel) {
+      panel.classList.toggle('is-pulling', isDragging && rawPull > 0);
+      panel.style.setProperty('--panel-pull', `${(-visualY).toFixed(1)}px`);
+    }
+
+    if (pullCue) {
+      pullCue.style.setProperty('--pull-p', pullProgress.toFixed(3));
+      pullCue.classList.toggle('ready', pullProgress >= 1);
+      if (pullCueLabel) {
+        const nextKey = PAGE_KEYS[activePage + 1];
+        pullCueLabel.textContent = nextKey ? t(currentLang, nextKey) : '';
+      }
+    }
+
+    syncHomeFoot();
+  }
+
+  function releasePull(cancel = false): void {
+    window.clearTimeout(wheelReleaseTimer);
+    if (rawPull <= 0 && !pullingPanel) return;
+
+    const current = deck ? Math.round(deck.scrollLeft / Math.max(1, window.innerWidth)) : 0;
+    const shouldAdvance = !cancel && pullProgress >= 1 && current < PAGE_KEYS.length - 1;
+
+    rawPull = 0;
+    pullProgress = 0;
+    if (pullingPanel) {
+      pullingPanel.classList.remove('is-pulling');
+      pullingPanel.style.setProperty('--panel-pull', '0px');
+      pullingPanel = null;
+    }
+    if (pullCue) {
+      pullCue.style.setProperty('--pull-p', '0');
+      pullCue.classList.remove('ready');
+    }
+    syncHomeFoot();
+
+    if (shouldAdvance) {
+      goToPage(current + 1);
+    }
+  }
+
+  function isPanelAtBottom(panel: HTMLElement | undefined): boolean {
+    if (!panel) return false;
+    return panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 2;
+  }
+
+  // Одна плавная вспышка глитча вдоль бара за один переход/свайп (без повторов)
+  let barSweepActive = false;
+  let barSweepT = 0;
+  let barSweepDir: 1 | -1 = 1;
+  let lastSwipeSweepMs = 0;
+
+  let headerGlitchDirty = false;
+
+  function startBarSweep(dir: 1 | -1): void {
+    barSweepActive = true;
+    barSweepT = 0;
+    barSweepDir = dir;
+    lastSwipeSweepMs = performance.now();
+  }
 
   function markDeckScrolling(): void {
     isDeckScrolling = true;
     window.clearTimeout(deckScrollTimer);
     deckScrollTimer = window.setTimeout(() => {
       isDeckScrolling = false;
+      isProgrammaticScroll = false;
     }, 260);
   }
 
   function setMenuOpen(open: boolean): void {
-    if (!menuBtn || !mobileMenu) return;
-    menuBtn.setAttribute('aria-expanded', String(open));
+    if (!currentTabEl || !mobileMenu) return;
+    currentTabEl.setAttribute('aria-expanded', String(open));
     mobileMenu.hidden = !open;
   }
 
-  menuBtn?.addEventListener('click', () => {
-    const isOpen = menuBtn.getAttribute('aria-expanded') === 'true';
+  function toggleMenu(): void {
+    if (!currentTabEl || !mobileMenu) return;
+    const isOpen = currentTabEl.getAttribute('aria-expanded') === 'true';
     setMenuOpen(!isOpen);
     window.triggerSwirl?.(isOpen ? -0.95 : 0.95);
+  }
+
+  currentTabEl?.addEventListener('click', toggleMenu);
+
+  window.addEventListener('click', (e: MouseEvent) => {
+    if (!mobileMenu || mobileMenu.hidden) return;
+    const target = e.target as Node | null;
+    if (!target) return;
+    if (!mobileMenu.contains(target) && !currentTabEl?.contains(target)) {
+      setMenuOpen(false);
+    }
   });
 
   function goToPage(index: number): void {
     if (!deck) return;
-    const maxPage = 3;
+    const maxPage = PAGE_KEYS.length - 1;
     const clamped = Math.max(0, Math.min(maxPage, index));
+    const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
     setMenuOpen(false);
-    markDeckScrolling();
+    if (clamped !== current) {
+      isProgrammaticScroll = true;
+      markDeckScrolling();
+      startBarSweep(clamped > current ? 1 : -1);
+    }
     deck.scrollTo({
       left: clamped * window.innerWidth,
-      behavior: 'smooth'
+      behavior: 'smooth',
     });
   }
 
@@ -104,61 +519,55 @@ function bootstrap(): void {
     goToPage(0);
   });
 
+  backHomeBtn?.addEventListener('click', () => {
+    goToPage(0);
+  });
+
   window.addEventListener('keydown', (e: KeyboardEvent): void => {
     if (e.key === 'Escape') {
       setMenuOpen(false);
+      if (photosScene?.isViewerOpen()) {
+        photosScene.closeViewer();
+      } else if (isModalFocused) {
+        setModalFocus(false);
+      }
       return;
     }
-    const tag = (document.activeElement as HTMLElement | null)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || !deck) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-    const current = Math.round(deck.scrollLeft / window.innerWidth);
+    const activeEl = document.activeElement as HTMLElement | null;
+    const tag = activeEl?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl?.isContentEditable) {
+      return;
+    }
+
+    if (e.code === 'KeyM') {
+      e.preventDefault();
+      audio.toggleMute();
+      if (!audio.isMuted()) audio.unlock(true);
+      return;
+    }
+
+    if (e.code === 'Space') {
+      const keyboardFocusedControl =
+        (tag === 'BUTTON' || tag === 'A') && (activeEl?.matches(':focus-visible') ?? false);
+      if (!keyboardFocusedControl) {
+        e.preventDefault();
+        audio.togglePlay();
+      }
+      return;
+    }
+
+    if (!deck || photosScene?.isViewerOpen()) return;
+    const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
     if (e.key === 'ArrowRight') goToPage(current + 1);
     if (e.key === 'ArrowLeft') goToPage(current - 1);
   });
 
-  // Событие прокрутки колоды: обновляем прогресс и активную кнопку
-  deck?.addEventListener('scroll', () => {
-    markDeckScrolling();
-    pageProgress = deck.scrollLeft / window.innerWidth;
-    window.setPageOffset?.(pageProgress);
-
-    const active = Math.round(pageProgress);
-    navButtons.forEach((btn) => {
-      if (Number(btn.dataset.page) === active) {
-        btn.setAttribute('aria-current', 'page');
-      } else {
-        btn.removeAttribute('aria-current');
-      }
-    });
-  }, { passive: true });
-
-  window.addEventListener('wheel', (e: WheelEvent) => {
-    window.addScroll?.(0, -e.deltaY * 0.00028);
-  }, { passive: true });
-
-  let lastTouchX = 0;
-  let lastTouchY = 0;
-  window.addEventListener('touchstart', (e: TouchEvent) => {
-    const touch = e.touches[0];
-    if (e.touches.length !== 1 || !touch) return;
-    lastTouchX = touch.clientX;
-    lastTouchY = touch.clientY;
-  }, { passive: true });
-
-  window.addEventListener('touchmove', (e: TouchEvent) => {
-    const touch = e.touches[0];
-    if (e.touches.length !== 1 || !touch) return;
-    const dx = lastTouchX - touch.clientX;
-    const dy = lastTouchY - touch.clientY;
-    lastTouchX = touch.clientX;
-    lastTouchY = touch.clientY;
-    window.addScroll?.(0, -dy * 0.00055);
-  }, { passive: true });
-
-  initScrambleElements(() => isDeckScrolling);
-
   const HEADER_WAVE_RADIUS = 100;
+  const TOUCH_DEADZONE_PX = 10;
+  type TouchGesture = 'idle' | 'vertical' | 'horizontal';
+
   let hasMouse = false;
   let lastMouseX = 0;
   let lastMouseY = 0;
@@ -174,13 +583,444 @@ function bootstrap(): void {
   let waveDirY = 0;
   let waveActive = false;
 
+  let isTouchActive = false;
+  let lastTouchEndTime = 0;
+  let isPointerDown = false;
+
+  // Боковая тактильная шкала-скраббер справа (32 риски с гауссианой)
+  const TICK_COUNT = 32;
+  const TICK_MAX_PX = 34;
+  const scrubberEl = document.getElementById('edge-scrubber');
+  const scrubTicks: HTMLElement[] = [];
+  if (scrubberEl) {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < TICK_COUNT; i++) {
+      const tickEl = document.createElement('span');
+      tickEl.className = 'scrub-tick';
+      frag.appendChild(tickEl);
+      scrubTicks.push(tickEl);
+    }
+    scrubberEl.appendChild(frag);
+  }
+
+  let isScrubbing = false;
+  let scrubPointerId = -1;
+  let scrubActivePage = 0;
+  let scrubHasScroll = false;
+  let scrubStartY = 0;
+  let scrubBottomAnchorY: number | null = null;
+  let scrubIsCompact = true;
+  let scrubCompactMix = 1;
+  let scrubExpand = 0;
+  let scrubTargetExpand = 0;
+  let scrubPointerNorm = 0;
+  let scrubTargetPointerNorm = 0;
+  let scrubPosNorm = 0;
+  let scrubberDirty = true;
+  const cavaRaw = new Float32Array(TICK_COUNT);
+  const cavaBars = new Float32Array(TICK_COUNT);
+
+  function getActivePanelMaxScroll(panel: HTMLElement | undefined): number {
+    return panel ? Math.max(0, panel.scrollHeight - panel.clientHeight) : 0;
+  }
+
+  function isPanelScrollable(panel: HTMLElement | undefined): boolean {
+    return Boolean(panel && panel.scrollHeight > panel.clientHeight + 2);
+  }
+
+  function syncScrubberMode(): void {
+    const active = getActivePageIndex();
+    const compact = !isPanelScrollable(panels[active]);
+    scrubberEl?.classList.toggle('is-compact', compact);
+    if (compact !== scrubIsCompact) {
+      scrubIsCompact = compact;
+      scrubberDirty = true;
+    }
+  }
+
+  function getIdleScrubNorm(): number {
+    const active = getActivePageIndex();
+    const panel = panels[active];
+    const maxScroll = getActivePanelMaxScroll(panel);
+    if (panel && maxScroll > 2) {
+      return Math.max(0, Math.min(1, panel.scrollTop / maxScroll));
+    }
+    return 0;
+  }
+
+  function applyScrubAt(clientY: number, isInitialDown: boolean): void {
+    if (!scrubberEl) return;
+    const rect = scrubberEl.getBoundingClientRect();
+    const norm = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(rect.height, 1)));
+    scrubTargetPointerNorm = norm;
+    scrubberDirty = true;
+
+    const canPullNext = scrubActivePage < PAGE_KEYS.length - 1;
+
+    if (scrubHasScroll) {
+      const panel = panels[scrubActivePage];
+      const maxScroll = getActivePanelMaxScroll(panel);
+      if (panel && maxScroll > 2) {
+        panel.scrollTop = norm * maxScroll;
+      }
+
+      if (norm >= 0.985 || clientY >= rect.bottom - 2) {
+        if (scrubBottomAnchorY === null) {
+          scrubBottomAnchorY = clientY;
+        }
+        const overPx = !isInitialDown && canPullNext ? Math.max(0, clientY - scrubBottomAnchorY) : 0;
+        const pull = overPx > 2 ? Math.min(260, (overPx - 2) * 1.05) : 0;
+        if (pull > 0 || rawPull > 0) {
+          rawPull = pull;
+          applyPullVisual(scrubActivePage, pull > 0);
+        }
+      } else {
+        scrubBottomAnchorY = null;
+        if (rawPull > 0) {
+          rawPull = 0;
+          applyPullVisual(scrubActivePage, false);
+        }
+      }
+    } else {
+      // На вкладке без вертикального скролла потягивание скраббера вниз тянет #pull-cue (без скролла #deck)
+      const dy = !isInitialDown && canPullNext ? clientY - scrubStartY : 0;
+      const pull = dy > 4 ? Math.min(260, (dy - 4) * 1.05) : 0;
+      if (pull > 0 || rawPull > 0) {
+        rawPull = pull;
+        applyPullVisual(scrubActivePage, pull > 0);
+      }
+    }
+  }
+
+  if (scrubberEl) {
+    scrubberEl.addEventListener('touchstart', (e: TouchEvent) => {
+      e.stopPropagation();
+    }, { passive: true });
+
+    scrubberEl.addEventListener('pointerdown', (e: PointerEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      isScrubbing = true;
+      isPointerDown = true;
+      scrubPointerId = e.pointerId;
+      scrubberEl.setPointerCapture(e.pointerId);
+      resetMouseTracking(true);
+
+      scrubActivePage = getActivePageIndex();
+      scrubHasScroll = isPanelScrollable(panels[scrubActivePage]);
+      scrubStartY = e.clientY;
+      scrubBottomAnchorY = null;
+
+      const rect = scrubberEl.getBoundingClientRect();
+      const initialNorm = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(rect.height, 1)));
+      scrubPointerNorm = initialNorm;
+      scrubTargetPointerNorm = initialNorm;
+      scrubTargetExpand = 1;
+      scrubberDirty = true;
+      applyScrubAt(e.clientY, true);
+    });
+
+    scrubberEl.addEventListener('pointermove', (e: PointerEvent) => {
+      if (!isScrubbing || e.pointerId !== scrubPointerId) return;
+      e.stopPropagation();
+      applyScrubAt(e.clientY, false);
+    });
+
+    const finishScrub = (e: PointerEvent): void => {
+      if (!isScrubbing || e.pointerId !== scrubPointerId) return;
+      isScrubbing = false;
+      isPointerDown = false;
+      scrubPointerId = -1;
+      scrubBottomAnchorY = null;
+      scrubTargetExpand = 0;
+      scrubberDirty = true;
+
+      if (scrubberEl.hasPointerCapture(e.pointerId)) {
+        scrubberEl.releasePointerCapture(e.pointerId);
+      }
+
+      if (rawPull > 0 || pullingPanel) {
+        releasePull(e.type === 'pointercancel');
+      }
+    };
+
+    scrubberEl.addEventListener('pointerup', finishScrub);
+    scrubberEl.addEventListener('pointercancel', finishScrub);
+  }
+
+  const panelResizeObserver =
+    typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => {
+        syncScrubberMode();
+      })
+      : null;
+
+  panels.forEach((panel, panelIdx) => {
+    panel.addEventListener('scroll', () => {
+      scrubberDirty = true;
+
+      const active = getActivePageIndex();
+      if (panelIdx !== active || active === MUSIC_PAGE_INDEX) return;
+
+      if (!isPanelScrollable(panel)) {
+        if (headerScrollHidden) {
+          headerScrollHidden = false;
+          syncHeaderVisibility();
+        }
+        panelLastScrollTop.set(panel, 0);
+        return;
+      }
+
+      const top = panel.scrollTop;
+      const prev = panelLastScrollTop.get(panel) ?? top;
+      const delta = top - prev;
+      panelLastScrollTop.set(panel, top);
+
+      if (top <= 24) {
+        if (headerScrollHidden) {
+          headerScrollHidden = false;
+          syncHeaderVisibility();
+        }
+      } else if (delta > 5 && top > 32) {
+        if (!headerScrollHidden) {
+          headerScrollHidden = true;
+          setMenuOpen(false);
+          syncHeaderVisibility();
+        }
+      } else if (delta < -5) {
+        if (headerScrollHidden) {
+          headerScrollHidden = false;
+          syncHeaderVisibility();
+        }
+      }
+    }, { passive: true });
+    panelResizeObserver?.observe(panel);
+  });
+
+  function resetMouseTracking(clearWave = true): void {
+    hasMouse = false;
+    lastMouseX = 0;
+    lastMouseY = 0;
+    lastClientX = 0;
+    lastClientY = 0;
+    lastMoveTime = performance.now();
+    if (clearWave) {
+      wavePulse = 0;
+      waveActive = false;
+    }
+    window.resetMouseVelocity?.();
+  }
+
+  function syncPanelReveals(): void {
+    panels.forEach((panel, idx) => {
+      const dist = Math.abs(pageProgress - idx);
+      if (dist < 0.62) {
+        panel.classList.add('is-revealed');
+      } else if (dist > 1.25) {
+        panel.classList.remove('is-revealed');
+      }
+    });
+  }
+
+  syncPanelReveals();
+  syncMusicPageLifecycle();
+  syncScrubberMode();
+
+  // Событие прокрутки колоды: обновляем прогресс, muffle звука, lifecycle 3D-сцены и 1 свайп-вспышку
+  deck?.addEventListener('scroll', () => {
+    markDeckScrolling();
+    pageProgress = deck.scrollLeft / Math.max(1, window.innerWidth);
+    window.setPageOffset?.(pageProgress);
+    syncHomeFoot();
+    syncPanelReveals();
+    syncMusicPageLifecycle();
+    syncScrubberMode();
+    scrubberDirty = true;
+
+    const delta = pageProgress - lastPageProgress;
+    lastPageProgress = pageProgress;
+
+    if (!isProgrammaticScroll && !isScrubbing && Math.abs(delta) > 0.025) {
+      const now = performance.now();
+      if (!barSweepActive && now - lastSwipeSweepMs > 340) {
+        resetMouseTracking(true);
+        startBarSweep(delta > 0 ? 1 : -1);
+      }
+    }
+
+    const active = getActivePageIndex();
+    if (currentTabLabel) {
+      currentTabLabel.textContent = t(currentLang, PAGE_KEYS[active] ?? 'nav.home');
+    }
+    navButtons.forEach((btn) => {
+      if (Number(btn.dataset.page) === active) {
+        btn.setAttribute('aria-current', 'page');
+      } else {
+        btn.removeAttribute('aria-current');
+      }
+    });
+  }, { passive: true });
+
+  window.addEventListener('resize', () => {
+    if (!deck) return;
+    pageProgress = deck.scrollLeft / Math.max(1, window.innerWidth);
+    lastPageProgress = pageProgress;
+    syncMusicPageLifecycle();
+    syncScrubberMode();
+    scrubberDirty = true;
+  }, { passive: true });
+
+  window.addEventListener('wheel', (e: WheelEvent) => {
+    if (e.defaultPrevented || photosScene?.isViewerOpen()) return;
+    window.addScroll?.(0, -e.deltaY * 0.00028);
+
+    // Резиновый pull-down колёсиком/трекпадом на нижнем крае раздела
+    if (!deck || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
+    const panel = panels[current];
+    if (current >= PAGE_KEYS.length - 1 || !isPanelAtBottom(panel)) return;
+
+    if (e.deltaY > 0) {
+      rawPull = Math.min(260, rawPull + e.deltaY * 0.42);
+      applyPullVisual(current, true);
+      window.clearTimeout(wheelReleaseTimer);
+      wheelReleaseTimer = window.setTimeout(releasePull, 180);
+    } else if (rawPull > 0) {
+      rawPull = Math.max(0, rawPull + e.deltaY * 0.6);
+      applyPullVisual(current, true);
+      if (rawPull <= 0) releasePull();
+    }
+  }, { passive: true });
+
+  let lastTouchX = 0;
+  let lastTouchY = 0;
+  let lastTouchTime = performance.now();
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchPullLocked = false;
+  let touchGesture: TouchGesture = 'idle';
+
+  window.addEventListener('touchstart', (e: TouchEvent) => {
+    if (e.defaultPrevented) return;
+    const touch = e.touches[0];
+    if (e.touches.length !== 1 || !touch) return;
+    isTouchActive = true;
+    isPointerDown = true;
+    touchGesture = 'idle';
+    touchPullLocked = false;
+    lastTouchX = touch.clientX;
+    lastTouchY = touch.clientY;
+    lastTouchTime = performance.now();
+    touchStartX = touch.clientX;
+    touchStartY = touch.clientY;
+
+    resetMouseTracking(true);
+  }, { passive: true });
+
+  window.addEventListener('touchmove', (e: TouchEvent) => {
+    if (isScrubbing || e.defaultPrevented || !isTouchActive || photosScene?.isViewerOpen()) return;
+    const touch = e.touches[0];
+    if (e.touches.length !== 1 || !touch) return;
+    const now = performance.now();
+    const totalDx = touchStartX - touch.clientX;
+    const totalDy = touchStartY - touch.clientY;
+    const totalDist = Math.hypot(totalDx, totalDy);
+
+    if (touchGesture === 'idle') {
+      if (totalDist < TOUCH_DEADZONE_PX) {
+        lastTouchX = touch.clientX;
+        lastTouchY = touch.clientY;
+        lastTouchTime = now;
+        return;
+      }
+
+      if (Math.abs(totalDx) > Math.abs(totalDy) * 1.15) {
+        touchGesture = 'horizontal';
+        resetMouseTracking(true);
+      } else {
+        touchGesture = 'vertical';
+      }
+
+      lastTouchX = touch.clientX;
+      lastTouchY = touch.clientY;
+      lastTouchTime = now;
+      return;
+    }
+
+    if (touchGesture === 'horizontal') {
+      lastTouchX = touch.clientX;
+      lastTouchY = touch.clientY;
+      lastTouchTime = now;
+      return;
+    }
+
+    const dyMove = touch.clientY - lastTouchY;
+    lastTouchX = touch.clientX;
+    lastTouchY = touch.clientY;
+    lastTouchTime = now;
+
+    window.addScroll?.(0, dyMove * 0.00055);
+
+    if (!deck) return;
+    const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
+    const panel = panels[current];
+    if (current >= PAGE_KEYS.length - 1 || !isPanelAtBottom(panel)) return;
+
+    if (totalDy > TOUCH_DEADZONE_PX) {
+      touchPullLocked = true;
+      rawPull = Math.max(0, Math.min(260, (totalDy - TOUCH_DEADZONE_PX) * 0.78));
+      applyPullVisual(current, true);
+    }
+  }, { passive: true });
+
+  window.addEventListener('touchend', () => {
+    isTouchActive = false;
+    isPointerDown = false;
+    touchGesture = 'idle';
+    lastTouchEndTime = performance.now();
+    resetMouseTracking(false);
+    if (touchPullLocked || rawPull > 0) {
+      touchPullLocked = false;
+      releasePull();
+    }
+  }, { passive: true });
+
+  window.addEventListener('touchcancel', () => {
+    isTouchActive = false;
+    isPointerDown = false;
+    touchGesture = 'idle';
+    lastTouchEndTime = performance.now();
+    resetMouseTracking(false);
+    touchPullLocked = false;
+    releasePull(true);
+  }, { passive: true });
+
+  initScrambleElements(() => isDeckScrolling);
+  syncDynamicLabels();
+
+  langBtn?.addEventListener('click', () => {
+    currentLang = getNextLang(currentLang);
+    applyTranslations(currentLang);
+    syncDynamicLabels();
+    syncHeaderAudioUI(audio.getState());
+    langSwirlDir = -langSwirlDir;
+    window.triggerSwirl?.(langSwirlDir * 1.15);
+  });
+
   let targetHuePhase = 0;
   let currentHuePhase = 0;
 
   let targetDistortion = 0;
   let lastScrollY = window.scrollY;
   let lastTime = performance.now();
-  const floatCards = document.querySelectorAll<HTMLElement>('.float-card');
+
+  // Лёгкий отклик WebGL-фона при наведении на интерактивные строки списка (только мышь)
+  document.querySelectorAll<HTMLElement>('.ed-link').forEach((row) => {
+    row.addEventListener('pointerenter', (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse') return;
+      targetHuePhase += 0.1;
+    });
+  });
 
   function getDistToRect(x: number, y: number, rect: DOMRect): number {
     const nearestX = Math.max(rect.left, Math.min(rect.right, x));
@@ -188,43 +1028,92 @@ function bootstrap(): void {
     return Math.hypot(x - nearestX, y - nearestY);
   }
 
+  function stimulateHeaderGlitch(
+    clientX: number,
+    clientY: number,
+    dxPx: number,
+    dyPx: number,
+    dtMove: number,
+    isTap: boolean
+  ): void {
+    if (!header) return;
+    const movePx = Math.hypot(dxPx, dyPx);
+    const speedPx = movePx / Math.max(dtMove, 0.008);
+
+    const rect = header.getBoundingClientRect();
+    const distToHeader = getDistToRect(clientX, clientY, rect);
+    if (distToHeader <= HEADER_WAVE_RADIUS && (isTap || movePx > 1)) {
+      const impulse = isTap ? 0.65 : Math.min(1, 0.42 + speedPx / 950);
+      wavePulse = Math.min(1, Math.max(wavePulse, impulse));
+      waveX = clientX;
+      waveY = clientY;
+      if (movePx > 0.5) {
+        waveDirX = dxPx / movePx;
+        waveDirY = dyPx / movePx;
+      } else {
+        waveDirX = clientX < rect.left + rect.width * 0.5 ? -1 : 1;
+        waveDirY = 0;
+      }
+      waveActive = true;
+    }
+  }
+
+  window.addEventListener('pointerdown', (e: PointerEvent) => {
+    isPointerDown = true;
+    if (e.pointerType !== 'mouse' || isTouchActive) {
+      resetMouseTracking(true);
+      return;
+    }
+
+    const mouseX = (e.clientX / window.innerWidth) * 2 - 1;
+    const mouseY = -(e.clientY / window.innerHeight) * 2 + 1;
+    resetMouseTracking(false);
+    hasMouse = true;
+    lastMouseX = mouseX;
+    lastMouseY = mouseY;
+    lastClientX = e.clientX;
+    lastClientY = e.clientY;
+    lastMoveTime = performance.now();
+    stimulateHeaderGlitch(e.clientX, e.clientY, 0, 0, 0.016, true);
+  });
+
+  window.addEventListener('pointerup', () => {
+    isPointerDown = false;
+  });
+
+  window.addEventListener('pointercancel', () => {
+    isPointerDown = false;
+  });
+
   window.addEventListener('pointermove', (e: PointerEvent) => {
+    if (e.pointerType === 'mouse' && !isTouchActive) {
+      if (!isModalFocused) {
+        if (!headerCursorNearTop && e.clientY <= 72) {
+          headerCursorNearTop = true;
+          syncHeaderVisibility();
+        } else if (headerCursorNearTop && e.clientY > 110) {
+          headerCursorNearTop = false;
+          syncHeaderVisibility();
+        }
+      } else if (headerCursorNearTop) {
+        headerCursorNearTop = false;
+      }
+    }
+
+    if (isScrubbing || e.pointerType !== 'mouse' || isTouchActive || performance.now() - lastTouchEndTime < 500) {
+      return;
+    }
+
     const mouseX = (e.clientX / window.innerWidth) * 2 - 1;
     const mouseY = -(e.clientY / window.innerHeight) * 2 + 1;
     const now = performance.now();
-
-    floatCards.forEach((card) => {
-      const depth = Number(card.dataset.depth ?? 16);
-      card.style.setProperty('--px', `${(-mouseX * depth).toFixed(1)}px`);
-      card.style.setProperty('--py', `${(mouseY * depth).toFixed(1)}px`);
-    });
 
     if (hasMouse) {
       const dist = Math.hypot(mouseX - lastMouseX, mouseY - lastMouseY);
       targetHuePhase += Math.min(dist, 0.35) * HUE_STIR_SENSITIVITY;
 
-      // Локальный глитч-отклик по стеклу, когда курсор в пределах 100px от .header
-      if (header) {
-        const rect = header.getBoundingClientRect();
-        const distToHeader = getDistToRect(e.clientX, e.clientY, rect);
-        if (distToHeader <= HEADER_WAVE_RADIUS) {
-          const dtMove = Math.max((now - lastMoveTime) / 1000, 0.008);
-          const dxPx = e.clientX - lastClientX;
-          const dyPx = e.clientY - lastClientY;
-          const movePx = Math.hypot(dxPx, dyPx);
-          const speedPx = movePx / dtMove;
-
-          if (movePx > 1) {
-            const impulse = Math.min(1, 0.42 + speedPx / 950);
-            wavePulse = Math.min(1, Math.max(wavePulse, impulse));
-            waveX = e.clientX;
-            waveY = e.clientY;
-            waveDirX = dxPx / movePx;
-            waveDirY = dyPx / movePx;
-            waveActive = true;
-          }
-        }
-      }
+      const dtMove = Math.max((now - lastMoveTime) / 1000, 0.008);
+      stimulateHeaderGlitch(e.clientX, e.clientY, e.clientX - lastClientX, e.clientY - lastClientY, dtMove, false);
     } else {
       hasMouse = true;
     }
@@ -237,45 +1126,241 @@ function bootstrap(): void {
     window.setMouse?.(mouseX, mouseY);
   });
 
+  // Очень мягкий гироскоп для телефонов и планшетов (фон WASM + параллакс и наклон 3D-кассет)
+  function initGyroscope(): void {
+    if (typeof DeviceOrientationEvent === 'undefined') return;
+
+    const GYRO_MAX_ANGLE = 35;
+    const GYRO_STRENGTH = 0.22;
+    const GYRO_BASE_DRIFT = 0.008;
+
+    let hasBase = false;
+    let baseBeta = 0;
+    let baseGamma = 0;
+
+    function onOrientation(e: DeviceOrientationEvent): void {
+      if (isScrubbing || isPointerDown || isTouchActive || e.beta === null || e.gamma === null) return;
+
+      if (!hasBase) {
+        baseBeta = e.beta;
+        baseGamma = e.gamma;
+        hasBase = true;
+        return;
+      }
+
+      const dBeta = e.beta - baseBeta;
+      const dGamma = e.gamma - baseGamma;
+      baseBeta += dBeta * GYRO_BASE_DRIFT;
+      baseGamma += dGamma * GYRO_BASE_DRIFT;
+
+      const angle = window.screen.orientation?.angle ?? 0;
+      let dx = dGamma;
+      let dy = dBeta;
+      if (angle === 90) {
+        dx = dBeta;
+        dy = -dGamma;
+      } else if (angle === 270) {
+        dx = -dBeta;
+        dy = dGamma;
+      } else if (angle === 180) {
+        dx = -dGamma;
+        dy = -dBeta;
+      }
+
+      const rawNx = Math.max(-1, Math.min(1, dx / GYRO_MAX_ANGLE));
+      const rawNy = Math.max(-1, Math.min(1, -dy / GYRO_MAX_ANGLE));
+      window.setMouse?.(rawNx * GYRO_STRENGTH, rawNy * GYRO_STRENGTH);
+      cassetteScene?.setTilt(rawNx, rawNy);
+      photosScene?.setTilt(rawNx, rawNy);
+    }
+
+    const DeviceOrientationWithPerm = DeviceOrientationEvent as unknown as {
+      requestPermission?: () => Promise<string>;
+    };
+
+    if (typeof DeviceOrientationWithPerm.requestPermission === 'function') {
+      window.addEventListener('pointerdown', () => {
+        DeviceOrientationWithPerm.requestPermission?.()
+          .then((res) => {
+            if (res === 'granted') {
+              window.addEventListener('deviceorientation', onOrientation, { passive: true });
+            }
+          })
+          .catch(() => { /* пользователь отклонил или нет HTTPS */ });
+      }, { once: true, passive: true });
+    } else {
+      window.addEventListener('deviceorientation', onOrientation, { passive: true });
+    }
+  }
+
+  initGyroscope();
+
   function tick(now: number): void {
     const dt = Math.min(Math.max((now - lastTime) / 1000, 0), 0.1);
     lastTime = now;
 
-    // Затухание и проекция глитч-волны в радиусе 100px от .header
-    if (header && waveActive) {
-      wavePulse *= Math.exp(-4.8 * dt);
-      waveX += waveDirX * 85 * dt * wavePulse;
-      waveY += waveDirY * 85 * dt * wavePulse;
+    if (header) {
+      let sweepPulse = 0;
+      let sweepNorm = 0.5;
+      if (barSweepActive) {
+        barSweepT += dt / 0.44;
+        if (barSweepT >= 1) {
+          barSweepActive = false;
+          barSweepT = 0;
+        } else {
+          const eased = barSweepT * barSweepT * (3 - 2 * barSweepT);
+          sweepNorm = barSweepDir > 0 ? eased : 1 - eased;
+          sweepPulse = Math.sin(barSweepT * Math.PI);
+        }
+      }
 
-      const rect = header.getBoundingClientRect();
-      const distToHeader = getDistToRect(waveX, waveY, rect);
-      const proximity = Math.max(0, 1 - distToHeader / HEADER_WAVE_RADIUS);
-      const intensity = wavePulse * proximity;
+      let mouseIntensity = 0;
+      let mouseGx = 0;
+      let mouseGy = 0;
+      let rect: DOMRect | null = null;
 
-      if (wavePulse < 0.006 || intensity < 0.005) {
-        wavePulse = 0;
-        waveActive = false;
+      if (waveActive) {
+        wavePulse *= Math.exp(-4.8 * dt);
+        waveX += waveDirX * 85 * dt * wavePulse;
+        waveY += waveDirY * 85 * dt * wavePulse;
+
+        rect = header.getBoundingClientRect();
+        const distToHeader = getDistToRect(waveX, waveY, rect);
+        const proximity = Math.max(0, 1 - distToHeader / HEADER_WAVE_RADIUS);
+        mouseIntensity = wavePulse * proximity;
+
+        if (wavePulse < 0.006 || mouseIntensity < 0.005) {
+          wavePulse = 0;
+          waveActive = false;
+          mouseIntensity = 0;
+        } else {
+          mouseGx = Math.max(0, Math.min(rect.width, waveX - rect.left));
+          mouseGy = Math.max(0, Math.min(rect.height, waveY - rect.top));
+        }
+      }
+
+      if (barSweepActive && sweepPulse > 0) {
+        rect ??= header.getBoundingClientRect();
+        header.style.setProperty('--gx', `${(sweepNorm * rect.width).toFixed(1)}px`);
+        header.style.setProperty('--gy', `${(rect.height * 0.5).toFixed(1)}px`);
+        header.style.setProperty('--g-dx', `${(barSweepDir * 18 * sweepPulse).toFixed(2)}px`);
+        header.style.setProperty('--g-dy', '0px');
+        header.style.setProperty('--g-pulse', sweepPulse.toFixed(3));
+        headerGlitchDirty = true;
+      } else if (mouseIntensity > 0) {
+        header.style.setProperty('--gx', `${mouseGx.toFixed(1)}px`);
+        header.style.setProperty('--gy', `${mouseGy.toFixed(1)}px`);
+        header.style.setProperty('--g-dx', `${(waveDirX * 12 * mouseIntensity).toFixed(2)}px`);
+        header.style.setProperty('--g-dy', `${(waveDirY * 12 * mouseIntensity).toFixed(2)}px`);
+        header.style.setProperty('--g-pulse', mouseIntensity.toFixed(3));
+        headerGlitchDirty = true;
+      } else if (headerGlitchDirty) {
         header.style.setProperty('--g-pulse', '0');
         header.style.setProperty('--g-dx', '0px');
         header.style.setProperty('--g-dy', '0px');
-      } else {
-        const gx = Math.max(0, Math.min(rect.width, waveX - rect.left));
-        const gy = Math.max(0, Math.min(rect.height, waveY - rect.top));
-        header.style.setProperty('--gx', `${gx.toFixed(1)}px`);
-        header.style.setProperty('--gy', `${gy.toFixed(1)}px`);
-        header.style.setProperty('--g-dx', `${(waveDirX * 16 * intensity).toFixed(2)}px`);
-        header.style.setProperty('--g-dy', `${(waveDirY * 7 * intensity).toFixed(2)}px`);
-        header.style.setProperty('--g-pulse', intensity.toFixed(3));
+        headerGlitchDirty = false;
+      }
+    }
+
+    const bands = audio.getAudioBands();
+    window.setAudio?.(bands.bass, bands.mid, bands.high, bands.pulse);
+    cassetteScene?.setAudioBands(bands);
+    if (bands.mid > 0.01 || bands.pulse > 0.01) {
+      targetHuePhase += (bands.mid * 0.48 + bands.pulse * 0.95) * dt;
+    }
+
+    const hasAudioSpectrum = audio.fillSpectrumBars(cavaRaw);
+    let maxCava = 0;
+    for (let i = 0; i < TICK_COUNT; i++) {
+      const target = hasAudioSpectrum ? (cavaRaw[i] ?? 0) : 0;
+      const prev = cavaBars[i] ?? 0;
+      const rate = target > prev ? 42 : 13.5;
+      const next = prev + (target - prev) * (1 - Math.exp(-rate * dt));
+      const clean = !hasAudioSpectrum && next < 0.003 ? 0 : next;
+      cavaBars[i] = clean;
+      if (clean > maxCava) maxCava = clean;
+    }
+    const cavaActive = hasAudioSpectrum || maxCava > 0.003;
+    if (cavaActive) scrubberDirty = true;
+
+    if (scrubberEl && scrubberDirty) {
+      const expandRate = scrubTargetExpand > scrubExpand ? 14 : 7.5;
+      scrubExpand += (scrubTargetExpand - scrubExpand) * (1 - Math.exp(-expandRate * dt));
+      scrubPointerNorm += (scrubTargetPointerNorm - scrubPointerNorm) * (1 - Math.exp(-22 * dt));
+
+      const targetCompact = scrubIsCompact ? 1 : 0;
+      scrubCompactMix += (targetCompact - scrubCompactMix) * (1 - Math.exp(-11 * dt));
+
+      const targetPos = getIdleScrubNorm();
+      scrubPosNorm += (targetPos - scrubPosNorm) * (1 - Math.exp(-12 * dt));
+
+      const settling =
+        !isScrubbing &&
+        !cavaActive &&
+        scrubExpand < 0.004 &&
+        Math.abs(targetCompact - scrubCompactMix) < 0.002 &&
+        Math.abs(targetPos - scrubPosNorm) < 0.001;
+      if (settling) {
+        scrubExpand = 0;
+        scrubCompactMix = targetCompact;
+        scrubPosNorm = targetPos;
+      }
+
+      const denom = Math.max(1, TICK_COUNT - 1);
+      for (let i = 0; i < scrubTicks.length; i++) {
+        const tickEl = scrubTicks[i];
+        if (!tickEl) continue;
+
+        const normT = i / denom;
+        const dIdle = normT - scrubPosNorm;
+        const idleBell = Math.exp(-(dIdle * dIdle) / (0.075 * 0.075));
+
+        const dPtr = normT - scrubPointerNorm;
+        const ptrPeak = Math.exp(-(dPtr * dPtr) / (0.052 * 0.052));
+
+        const bar = cavaBars[i] ?? 0;
+
+        // Полный размер на скроллящихся вкладках vs укороченный аккуратный режим .is-compact
+        const fullIdlePx = 6 + idleBell * 11 + bar * 11;
+        const compactIdlePx = 3.2 + bar * 5.8;
+        const idlePx = fullIdlePx + (compactIdlePx - fullIdlePx) * scrubCompactMix;
+
+        const fullExpandedPx = 16 + ptrPeak * 17 + idleBell * 3 + bar * 3;
+        const compactExpandedPx = 5.5 + ptrPeak * 6.5 + bar * 3.5;
+        const expandedPx = fullExpandedPx + (compactExpandedPx - fullExpandedPx) * scrubCompactMix;
+
+        const px = idlePx + (expandedPx - idlePx) * scrubExpand;
+        const scaleX = Math.min(1, px / TICK_MAX_PX);
+
+        const fullIdleAlpha = Math.min(0.95, 0.2 + idleBell * 0.58 + bar * 0.48);
+        const compactIdleAlpha = Math.min(0.82, 0.16 + bar * 0.42);
+        const idleAlpha = fullIdleAlpha + (compactIdleAlpha - fullIdleAlpha) * scrubCompactMix;
+
+        const fullExpandedAlpha = Math.min(1, 0.38 + ptrPeak * 0.62 + bar * 0.12);
+        const compactExpandedAlpha = Math.min(0.92, 0.26 + ptrPeak * 0.54 + bar * 0.14);
+        const expandedAlpha = fullExpandedAlpha + (compactExpandedAlpha - fullExpandedAlpha) * scrubCompactMix;
+
+        const alpha = idleAlpha + (expandedAlpha - idleAlpha) * scrubExpand;
+
+        tickEl.style.transform = `scaleX(${scaleX.toFixed(3)})`;
+        tickEl.style.opacity = alpha.toFixed(3);
+        tickEl.classList.toggle(
+          'is-accent',
+          (scrubExpand > 0.15 && ptrPeak > 0.35) || (scrubExpand <= 0.15 && bar > 0.52)
+        );
+      }
+
+      if (settling) {
+        scrubberDirty = false;
       }
     }
 
     targetHuePhase += dt * HUE_IDLE_DRIFT;
     currentHuePhase += (targetHuePhase - currentHuePhase) * (1 - Math.exp(-HUE_SMOOTH * dt));
 
-    const totalHue = currentHuePhase + pageProgress * 0.85;
+    const totalHue = currentHuePhase + pageProgress * 0.72;
     window.setHuePhase?.(totalHue);
-    updateAccentByPhase(activePalette.accentHue,
-      totalHue, isDark);
+    updateAccentByPhase(activePalette.accentHue, totalHue, isDark);
 
     const deltaY = Math.abs(window.scrollY - lastScrollY);
     lastScrollY = window.scrollY;

@@ -1,0 +1,331 @@
+import { fetchId3, parseFileName } from './id3.js';
+export const DEFAULT_MANIFEST_URL = '../assets/music/tracks.json';
+const METADATA_CONCURRENCY = 3;
+function encodePathSegments(path) {
+    return path
+        .split('/')
+        .map((seg) => (seg === '' || seg === '.' || seg === '..' ? seg : encodeURIComponent(seg)))
+        .join('/');
+}
+export function resolveAssetPath(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed)
+        return '';
+    if (/^(https?:|blob:|data:)/.test(trimmed))
+        return trimmed;
+    if (/^(\/|\.\.\/)/.test(trimmed))
+        return encodePathSegments(trimmed);
+    if (trimmed.startsWith('assets/'))
+        return encodePathSegments(`../${trimmed}`);
+    return encodePathSegments(`../assets/music/${trimmed}`);
+}
+function isRecord(value) {
+    return typeof value === 'object' && value !== null;
+}
+function optString(value) {
+    return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+/** Поддерживает `["a.mp3", ...]`, `[{ src, title?, artist?, cover? }, ...]` и `{ tracks: [...] }`. */
+function normalizeManifest(raw) {
+    const list = Array.isArray(raw)
+        ? raw
+        : isRecord(raw) && Array.isArray(raw.tracks)
+            ? raw.tracks
+            : [];
+    const out = [];
+    for (const item of list) {
+        if (typeof item === 'string') {
+            if (item.trim())
+                out.push({ src: item.trim() });
+            continue;
+        }
+        if (!isRecord(item))
+            continue;
+        const src = optString(item.src);
+        if (!src)
+            continue;
+        out.push({
+            src,
+            title: optString(item.title),
+            artist: optString(item.artist),
+            cover: optString(item.cover),
+        });
+    }
+    return out;
+}
+/** FNV-1a 32-bit. */
+export function hashString(text) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) {
+        h ^= text.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+    }
+    return h >>> 0;
+}
+export function mulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+        a = (a + 0x6d2b79f5) >>> 0;
+        let t = a;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+function fitText(ctx, text, maxWidth) {
+    if (ctx.measureText(text).width <= maxWidth)
+        return text;
+    let lo = 0;
+    let hi = text.length;
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (ctx.measureText(`${text.slice(0, mid)}…`).width <= maxWidth)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    return `${text.slice(0, lo).trimEnd()}…`;
+}
+/**
+ * Минималистичная процедурная обложка альбома по хэшу названия:
+ * один из 4 мотивов (кольца, диагональные полосы, точечная сетка, баухаус) + мелкая типографика.
+ */
+export function drawProceduralCover(ctx, x, y, size, title, artist) {
+    const seed = hashString(`${artist}\u2014${title}`);
+    const rnd = mulberry32(seed);
+    const hue = seed % 360;
+    const dark = rnd() > 0.42;
+    const bg = dark ? `hsl(${hue}, 16%, 10%)` : `hsl(${hue}, 22%, 90%)`;
+    const ink = dark ? 'rgba(244, 243, 238, 0.9)' : 'rgba(14, 14, 18, 0.88)';
+    const accent = `hsl(${Math.round((hue + 140 + rnd() * 80) % 360)}, 74%, ${dark ? 60 : 50}%)`;
+    const u = size / 100;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, size, size);
+    ctx.clip();
+    ctx.fillStyle = bg;
+    ctx.fillRect(x, y, size, size);
+    const variant = (seed >>> 3) % 4;
+    ctx.lineCap = 'round';
+    if (variant === 0) {
+        const cx = x + (28 + rnd() * 44) * u;
+        const cy = y + (24 + rnd() * 40) * u;
+        ctx.strokeStyle = ink;
+        for (let i = 0; i < 11; i++) {
+            ctx.globalAlpha = 0.85 - i * 0.065;
+            ctx.lineWidth = 1.1 * u;
+            ctx.beginPath();
+            ctx.arc(cx, cy, (7 + i * 6.5) * u, 0, Math.PI * 2);
+            ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 6 * u, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    else if (variant === 1) {
+        ctx.save();
+        ctx.translate(x + size / 2, y + size / 2);
+        ctx.rotate(rnd() > 0.5 ? Math.PI / 4 : -Math.PI / 4);
+        const accentIdx = Math.floor(rnd() * 9);
+        for (let i = -9; i <= 9; i++) {
+            ctx.fillStyle = i === accentIdx ? accent : ink;
+            ctx.globalAlpha = i === accentIdx ? 1 : 0.82;
+            ctx.fillRect(i * 11 * u, -80 * u, 5 * u, 160 * u);
+        }
+        ctx.restore();
+        ctx.globalAlpha = 1;
+    }
+    else if (variant === 2) {
+        const n = 8;
+        const step = 76 / (n - 1);
+        for (let row = 0; row < n; row++) {
+            for (let col = 0; col < n; col++) {
+                const lit = rnd() < 0.16;
+                ctx.fillStyle = lit ? accent : ink;
+                ctx.globalAlpha = lit ? 1 : 0.7;
+                ctx.beginPath();
+                ctx.arc(x + (12 + col * step) * u, y + (10 + row * step) * u, (lit ? 2.8 : 1.4) * u, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+        ctx.globalAlpha = 1;
+    }
+    else {
+        const corner = Math.floor(rnd() * 4);
+        const cx = x + (corner % 2 === 0 ? 30 : 70) * u;
+        const cy = y + (corner < 2 ? 32 : 62) * u;
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 26 * u, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = ink;
+        ctx.fillRect(x + 10 * u, y + (corner < 2 ? 66 : 18) * u, 80 * u, 5 * u);
+        ctx.beginPath();
+        ctx.arc(x + (corner % 2 === 0 ? 74 : 26) * u, cy, 12 * u, Math.PI * 0.5, Math.PI * 1.5);
+        ctx.fill();
+    }
+    ctx.fillStyle = ink;
+    ctx.globalAlpha = 0.9;
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = `600 ${7 * u}px "Bricolage Grotesque", system-ui, sans-serif`;
+    ctx.fillText(fitText(ctx, title, 84 * u), x + 8 * u, y + 90 * u);
+    ctx.font = `400 ${3.6 * u}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.globalAlpha = 0.6;
+    ctx.fillText(fitText(ctx, (artist || 'aDelete').toUpperCase(), 84 * u), x + 8 * u, y + 95.5 * u);
+    ctx.restore();
+}
+function canvasToObjectUrl(canvas) {
+    return new Promise((resolve) => {
+        if (typeof canvas.toBlob !== 'function') {
+            resolve(canvas.toDataURL('image/png'));
+            return;
+        }
+        canvas.toBlob((blob) => {
+            resolve(blob ? URL.createObjectURL(blob) : canvas.toDataURL('image/png'));
+        }, 'image/png');
+    });
+}
+export class Playlist {
+    tracks = [];
+    listeners = new Set();
+    objectUrls = new Set();
+    abort = null;
+    loadedFlag = false;
+    get loaded() {
+        return this.loadedFlag;
+    }
+    getTracks() {
+        return this.tracks;
+    }
+    subscribe(listener) {
+        this.listeners.add(listener);
+        if (this.loadedFlag)
+            listener(this.tracks, null);
+        return () => {
+            this.listeners.delete(listener);
+        };
+    }
+    async load(manifestUrl = DEFAULT_MANIFEST_URL) {
+        this.releaseResources();
+        const abort = new AbortController();
+        this.abort = abort;
+        let entries = [];
+        try {
+            const sep = manifestUrl.includes('?') ? '&' : '?';
+            const res = await fetch(`${manifestUrl}${sep}t=${Date.now()}`, { cache: 'no-store', signal: abort.signal });
+            if (res.ok)
+                entries = normalizeManifest(await res.json());
+        }
+        catch {
+            entries = [];
+        }
+        if (abort.signal.aborted)
+            return this.tracks;
+        this.tracks = entries
+            .map((entry, index) => this.createTrack(entry, index))
+            .filter((t) => t.src.length > 0);
+        this.loadedFlag = true;
+        this.emit(null);
+        void this.resolveAll(abort.signal);
+        return this.tracks;
+    }
+    dispose() {
+        this.releaseResources();
+        this.listeners.clear();
+        this.tracks = [];
+        this.loadedFlag = false;
+    }
+    releaseResources() {
+        this.abort?.abort();
+        this.abort = null;
+        this.objectUrls.forEach((url) => URL.revokeObjectURL(url));
+        this.objectUrls.clear();
+    }
+    createTrack(entry, index) {
+        const fromName = parseFileName(entry.src);
+        const title = entry.title ?? fromName.title;
+        const artist = entry.artist ?? fromName.artist;
+        const cover = entry.cover ? resolveAssetPath(entry.cover) : '';
+        return {
+            index,
+            src: resolveAssetPath(entry.src),
+            title,
+            artist,
+            album: '',
+            cover,
+            coverSource: cover ? 'manifest' : 'pending',
+            hue: hashString(`${artist}\u2014${title}`) % 360,
+            metaReady: false,
+            lockedTitle: entry.title !== undefined,
+            lockedArtist: entry.artist !== undefined,
+        };
+    }
+    async resolveAll(signal) {
+        const queue = [...this.tracks];
+        const workers = Array.from({ length: Math.min(METADATA_CONCURRENCY, queue.length) }, async () => {
+            while (queue.length > 0 && !signal.aborted) {
+                const track = queue.shift();
+                if (track)
+                    await this.resolveTrack(track, signal);
+            }
+        });
+        await Promise.all(workers);
+    }
+    async resolveTrack(track, signal) {
+        let tags = null;
+        try {
+            tags = await fetchId3(track.src, signal);
+        }
+        catch {
+            tags = null;
+        }
+        if (signal.aborted)
+            return;
+        if (tags) {
+            if (!track.lockedTitle && tags.title)
+                track.title = tags.title;
+            const artist = tags.artist ?? tags.albumArtist;
+            if (!track.lockedArtist && artist)
+                track.artist = artist;
+            if (tags.album)
+                track.album = tags.album;
+        }
+        if (!track.cover && tags?.picture) {
+            const url = URL.createObjectURL(new Blob([tags.picture.data], { type: tags.picture.mime }));
+            this.objectUrls.add(url);
+            track.cover = url;
+            track.coverSource = 'id3';
+        }
+        if (!track.cover) {
+            const url = await this.generateCover(track);
+            if (signal.aborted) {
+                if (url.startsWith('blob:'))
+                    URL.revokeObjectURL(url);
+                return;
+            }
+            if (url.startsWith('blob:'))
+                this.objectUrls.add(url);
+            track.cover = url;
+            track.coverSource = 'generated';
+        }
+        track.hue = hashString(`${track.artist}\u2014${track.title}`) % 360;
+        track.metaReady = true;
+        this.emit(track);
+    }
+    async generateCover(track) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 512;
+        canvas.height = 512;
+        const ctx = canvas.getContext('2d');
+        if (!ctx)
+            return '';
+        drawProceduralCover(ctx, 0, 0, 512, track.title, track.artist);
+        return canvasToObjectUrl(canvas);
+    }
+    emit(changed) {
+        this.listeners.forEach((fn) => fn(this.tracks, changed));
+    }
+}
+//# sourceMappingURL=playlist.js.map
