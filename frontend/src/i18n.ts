@@ -51,6 +51,7 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     'contact.telegram': 'Telegram',
     'contact.phone': 'Phone',
     'contact.backHome': '← Back to Home',
+    'contact.copied': 'Copied!',
   },
 
   ru: {
@@ -101,6 +102,7 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     'contact.telegram': 'Telegram',
     'contact.phone': 'Телефон',
     'contact.backHome': '← На главную',
+    'contact.copied': 'Скопировано!',
   },
 
   tr: {
@@ -151,6 +153,7 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     'contact.telegram': 'Telegram',
     'contact.phone': 'Telefon',
     'contact.backHome': '← Ana Sayfaya Dön',
+    'contact.copied': 'Kopyalandı!',
   },
 };
 

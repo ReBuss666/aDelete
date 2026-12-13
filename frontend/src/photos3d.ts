@@ -2,8 +2,10 @@ import * as THREE from 'three';
 
 /**
  * Данные фотографий секции 04 // Photos.
- * Чтобы подключить реальные снимки, достаточно указать путь в `src`
- * (например, '../assets/photos/01.jpg') — пропорции подстроятся автоматически.
+ * Встроенный fallback-набор: 12 редакционных заглушек. Используется, если
+ * `assets/photos/photos.json` отсутствует (404), невалиден или содержит пустой массив.
+ * Чтобы подключить реальные снимки, укажите путь в `src`
+ * (например, '../assets/photos/01.webp') — пропорции подстроятся автоматически.
  */
 export interface PhotoItem {
   readonly id: string;
@@ -135,6 +137,81 @@ export const PHOTOS_DATA: readonly PhotoItem[] = [
   },
 ];
 
+/** Манифест кадров. В .gitignore: если файла нет (GitHub Pages) — работает fallback `PHOTOS_DATA`. */
+export const PHOTOS_MANIFEST_URL = '../assets/photos/photos.json';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function encodePathSegments(path: string): string {
+  return path
+    .split('/')
+    .map((seg) => (seg === '' || seg === '.' || seg === '..' ? seg : encodeURIComponent(seg)))
+    .join('/');
+}
+
+/** `null`/пусто → заглушка; `../`, `/`, `http(s)://` → как есть; имя файла → `../assets/photos/…`. */
+export function resolvePhotoSrc(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^(https?:|data:|blob:)/.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('/') || trimmed.startsWith('../')) return encodePathSegments(trimmed);
+  return encodePathSegments(`../assets/photos/${trimmed.replace(/^\.\//, '')}`);
+}
+
+function readString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function readPositiveNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * Поддерживает `[ { … }, … ]` и `{ "photos": [ … ] }`.
+ * Строка вида `"photo-01.webp"` тоже валидна и даёт кадр без подписи.
+ */
+export function normalizePhotoManifest(raw: unknown): PhotoItem[] {
+  const list: unknown[] = Array.isArray(raw)
+    ? raw
+    : isPlainRecord(raw) && Array.isArray(raw.photos)
+      ? (raw.photos as unknown[])
+      : [];
+
+  const out: PhotoItem[] = [];
+  for (const entry of list) {
+    const index = out.length;
+    const num = String(index + 1).padStart(2, '0');
+    const fallbackId = `photo-${num}`;
+    const fallbackTitle = `Photo №${num}`;
+
+    if (typeof entry === 'string') {
+      const src = resolvePhotoSrc(entry);
+      if (!src) continue;
+      out.push({ id: fallbackId, title: fallbackTitle, src, camera: '', date: '', location: '' });
+      continue;
+    }
+
+    if (!isPlainRecord(entry)) continue;
+
+    const note = readString(entry.note);
+    const aspect = readPositiveNumber(entry.aspect);
+    out.push({
+      id: readString(entry.id) ?? fallbackId,
+      title: readString(entry.title) ?? fallbackTitle,
+      src: resolvePhotoSrc(entry.src),
+      camera: readString(entry.camera) ?? '',
+      date: readString(entry.date) ?? '',
+      location: readString(entry.location) ?? '',
+      ...(note !== undefined ? { note } : {}),
+      ...(aspect !== undefined ? { aspect } : {}),
+    });
+  }
+  return out;
+}
+
 export interface PhotoViewerHUD {
   root: HTMLElement;
   closeBtn: HTMLButtonElement;
@@ -193,7 +270,9 @@ interface PhotoCard {
   readonly uniforms: CardUniforms;
   placeholderCanvas: HTMLCanvasElement;
   placeholderTex: THREE.CanvasTexture;
-  loadedTex: THREE.Texture | null;
+  loadedImage: HTMLImageElement | null;
+  loadedCanvas: HTMLCanvasElement | null;
+  loadedTex: THREE.CanvasTexture | null;
   aspect: number;
   baseW: number;
   baseH: number;
@@ -370,6 +449,15 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
       float defocus = uViewerDim * 0.012;
       color = samplePhoto(vUv, uMotionVec, defocus);
 
+      // В полёте и сетке (uFocus = 0) слегка высветляем тени и средние тона,
+      // а при открытии в лайтбоксе (uFocus -> 1) плавно возвращаем 100% оригинал
+      float previewAmt = 1.0 - clamp(uFocus, 0.0, 1.0);
+      if (previewAmt > 0.001) {
+        vec3 lifted = pow(max(color, vec3(0.0)), vec3(0.86)) * 1.18;
+        lifted = lifted / (1.0 + max(lifted - 0.85, vec3(0.0)) * 0.65);
+        color = mix(color, lifted, previewAmt);
+      }
+
       // Сатиновый блик баритовой фотобумаги (живо движется от мыши / гироскопа)
       vec3 lightDir = normalize(vec3(0.32 + uSheen.x * 0.85, 0.44 + uSheen.y * 0.85, 1.0));
       vec3 halfVec = normalize(lightDir + v);
@@ -396,8 +484,16 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
     if (uViewerDim > 0.001) {
       float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
       color = mix(color, vec3(luma), uViewerDim * 0.45);
-      color *= mix(1.0, 0.32, uViewerDim);
+      color *= mix(1.0, 0.18, uViewerDim);
     }
+
+    // Линейный RGB -> sRGB (фиксит провал теней у ShaderMaterial)
+    color = clamp(color, 0.0, 1.0);
+    color = mix(
+      color * 12.92,
+      1.055 * pow(max(color, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055,
+      step(vec3(0.0031308), color)
+    );
 
     float alpha = mask * uOpacity * mix(1.0, 0.22, uViewerDim);
     gl_FragColor = vec4(color, alpha);
@@ -458,11 +554,11 @@ function drawPlaceholderPhoto(
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
-  const paperStock = isDark ? '#0f1116' : '#141519';
-  const innerField = isDark ? '#171a22' : '#1f2128';
-  const primaryInk = '#f3f1eb';
-  const secondaryInk = 'rgba(243, 241, 235, 0.56)';
-  const ruleInk = isDark ? 'rgba(243, 241, 235, 0.24)' : 'rgba(243, 241, 235, 0.16)';
+  const paperStock = isDark ? '#f2f3f6' : '#141519';
+  const innerField = isDark ? '#e6e8ee' : '#1f2128';
+  const primaryInk = isDark ? '#111318' : '#f3f1eb';
+  const secondaryInk = isDark ? 'rgba(17, 19, 24, 0.58)' : 'rgba(243, 241, 235, 0.56)';
+  const ruleInk = isDark ? 'rgba(17, 19, 24, 0.15)' : 'rgba(243, 241, 235, 0.16)';
 
   ctx.fillStyle = paperStock;
   ctx.fillRect(0, 0, w, h);
@@ -529,9 +625,6 @@ function drawPlaceholderPhoto(
   ctx.strokeStyle = ruleInk;
   ctx.lineWidth = 1.5;
   ctx.strokeRect(pad, pad, frameW, frameH);
-
-  ctx.strokeStyle = isDark ? 'rgba(255, 255, 255, 0.28)' : ruleInk;
-  ctx.lineWidth = isDark ? 2 : 1.5;
   ctx.strokeRect(5, 5, w - 10, h - 10);
 
   // Редакционная типографика по центру отпечатка
@@ -560,6 +653,85 @@ function drawPlaceholderPhoto(
   ctx.fillText(`${item.camera.toUpperCase()} · ${item.date}`, w - pad, footY);
 }
 
+function drawFramedPhoto(
+  canvas: HTMLCanvasElement,
+  img: HTMLImageElement,
+  item: PhotoItem,
+  index: number,
+  total: number,
+  isDark: boolean
+): number {
+  const iw = img.naturalWidth || img.width || 1;
+  const ih = img.naturalHeight || img.height || 1;
+  const imgAspect = clamp(iw / ih, 0.55, 1.85);
+
+  const longEdge = 1280;
+  const frameW = imgAspect >= 1 ? longEdge : Math.round(longEdge * imgAspect);
+  const frameH = imgAspect >= 1 ? Math.round(longEdge / imgAspect) : longEdge;
+
+  const minSide = Math.min(frameW, frameH);
+  const pad = Math.round(minSide * 0.055);
+  const footerH = Math.round(minSide * 0.115);
+
+  const w = frameW + pad * 2;
+  const h = frameH + pad * 2 + footerH;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return w / h;
+
+  const paperStock = isDark ? '#f2f3f6' : '#141519';
+  const secondaryInk = isDark ? 'rgba(17, 19, 24, 0.58)' : 'rgba(243, 241, 235, 0.56)';
+  const ruleInk = isDark ? 'rgba(17, 19, 24, 0.15)' : 'rgba(243, 241, 235, 0.16)';
+
+  ctx.fillStyle = paperStock;
+  ctx.fillRect(0, 0, w, h);
+
+  // Мягкий center-crop только если кадр сильно вытянут (> 1.85 или < 0.55)
+  const srcRatio = iw / ih;
+  let sx = 0;
+  let sy = 0;
+  let sw = iw;
+  let sh = ih;
+  if (srcRatio > imgAspect + 0.01) {
+    sw = ih * imgAspect;
+    sx = (iw - sw) * 0.5;
+  } else if (srcRatio < imgAspect - 0.01) {
+    sh = iw / imgAspect;
+    sy = (ih - sh) * 0.5;
+  }
+  ctx.drawImage(img, sx, sy, sw, sh, pad, pad, frameW, frameH);
+
+  // Внутренняя и внешняя тонкие рамки
+  ctx.strokeStyle = ruleInk;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(pad, pad, frameW, frameH);
+  ctx.strokeRect(8, 8, w - 16, h - 16);
+
+  // Подпись на нижней полосе карточки
+  const footY = h - pad - Math.round(footerH * 0.28);
+  const fontSize = Math.round(minSide * 0.025);
+  ctx.fillStyle = secondaryInk;
+  ctx.font = `400 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
+  ctx.textBaseline = 'alphabetic';
+
+  const idxStr = String(index + 1).padStart(2, '0');
+  const totalStr = String(total).padStart(2, '0');
+  ctx.textAlign = 'left';
+  ctx.fillText((item.location || `№${idxStr} / ${totalStr}`).toUpperCase(), pad, footY);
+
+  const rightLabel = [item.camera, item.date].filter(Boolean).join(' · ').toUpperCase();
+  if (rightLabel) {
+    ctx.textAlign = 'right';
+    ctx.fillText(rightLabel, w - pad, footY);
+  }
+
+  return w / h;
+}
+
 export class PhotosScene {
   private readonly panel: HTMLElement;
   private readonly track: HTMLElement;
@@ -573,7 +745,6 @@ export class PhotosScene {
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.PerspectiveCamera(34, 1, 0.1, 300);
   private readonly sharedGeo: THREE.PlaneGeometry;
-  private readonly textureLoader = new THREE.TextureLoader();
   private readonly anisotropy: number;
   private readonly reducedMotion: boolean;
 
@@ -693,7 +864,8 @@ export class PhotosScene {
     this.stage.prepend(this.canvas);
 
     this.sharedGeo = new THREE.PlaneGeometry(1, 1, 16, 16);
-    this.initCards();
+    this.initCards(PHOTOS_DATA);
+    void this.loadManifest();
 
     this.panel.addEventListener('scroll', this.onPanelScroll, { passive: true });
     this.canvas.addEventListener('pointerdown', this.onPointerDown);
@@ -734,19 +906,30 @@ export class PhotosScene {
 
   public setTheme(isDark: boolean): void {
     this.isDark = isDark;
-    this.backColor.set(isDark ? 0x12141a : 0x1a1c23);
-    this.backInk.set(0xf2f0ea);
+    this.backColor.set(isDark ? 0xe7e9ef : 0x1a1c23);
+    this.backInk.set(isDark ? 0x16181f : 0xf2f0ea);
 
     for (const card of this.cards) {
       card.uniforms.uBackColor.value.copy(this.backColor);
       card.uniforms.uBackInk.value.copy(this.backInk);
-      if (!card.loadedTex) {
+
+      if (card.loadedImage && card.loadedCanvas && card.loadedTex) {
+        drawFramedPhoto(
+          card.loadedCanvas,
+          card.loadedImage,
+          card.item,
+          card.index,
+          this.cards.length,
+          this.isDark
+        );
+        card.loadedTex.needsUpdate = true;
+      } else {
         drawPlaceholderPhoto(
           card.placeholderCanvas,
           card.item,
           card.index,
           this.cards.length,
-          isDark,
+          this.isDark,
           card.aspect
         );
         card.placeholderTex.needsUpdate = true;
@@ -814,8 +997,8 @@ export class PhotosScene {
 
   // ───────────────────────────── инициализация карточек ─────────────────────────────
 
-  private initCards(): void {
-    const total = PHOTOS_DATA.length;
+  private initCards(items: readonly PhotoItem[] = PHOTOS_DATA): void {
+    const total = items.length;
 
     const heroCols = Math.max(1, Math.ceil(Math.sqrt(total * 1.33)));
     const heroRows = Math.max(1, Math.ceil(total / heroCols));
@@ -828,7 +1011,7 @@ export class PhotosScene {
       zOrder[j] = tmp;
     }
 
-    PHOTOS_DATA.forEach((item, index) => {
+    items.forEach((item, index) => {
       const aspect = clamp(item.aspect ?? 0.8, 0.55, 1.85);
       const dims = computeCardDims(aspect);
 
@@ -897,6 +1080,7 @@ export class PhotosScene {
         placeholderCanvas,
         placeholderTex,
         loadedTex: null,
+        loadedImage: null, loadedCanvas: null,
         aspect,
         baseW: dims.w,
         baseH: dims.h,
@@ -927,7 +1111,17 @@ export class PhotosScene {
     void document.fonts?.ready.then(() => {
       if (this.disposed) return;
       for (const card of this.cards) {
-        if (!card.loadedTex) {
+        if (card.loadedImage && card.loadedCanvas && card.loadedTex) {
+          drawFramedPhoto(
+            card.loadedCanvas,
+            card.loadedImage,
+            card.item,
+            card.index,
+            this.cards.length,
+            this.isDark
+          );
+          card.loadedTex.needsUpdate = true;
+        } else {
           drawPlaceholderPhoto(
             card.placeholderCanvas,
             card.item,
@@ -943,33 +1137,86 @@ export class PhotosScene {
   }
 
   private loadRealTexture(card: PhotoCard, src: string): void {
-    this.textureLoader.load(
-      src,
-      (tex) => {
-        if (this.disposed) {
-          tex.dispose();
-          return;
-        }
-        tex.colorSpace = THREE.SRGBColorSpace;
-        tex.anisotropy = this.anisotropy;
-        const img = tex.image as { naturalWidth?: number; naturalHeight?: number; width?: number; height?: number } | undefined;
-        const iw = img?.naturalWidth ?? img?.width ?? 0;
-        const ih = img?.naturalHeight ?? img?.height ?? 0;
-        if (iw > 0 && ih > 0) {
-          card.aspect = clamp(iw / ih, 0.55, 1.85);
-          const dims = computeCardDims(card.aspect);
-          card.baseW = dims.w;
-          card.baseH = dims.h;
-          card.uniforms.uCardSize.value.set(dims.w, dims.h);
-        }
-        card.loadedTex = tex;
-        card.uniforms.uMap.value = tex;
-      },
-      undefined,
-      () => {
-        /* остаёмся на редакционной заглушке */
-      }
-    );
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    img.onload = () => {
+      if (this.disposed || !this.cards.includes(card)) return;
+      const canvas = document.createElement('canvas');
+      const totalAspect = drawFramedPhoto(
+        canvas,
+        img,
+        card.item,
+        card.index,
+        this.cards.length,
+        this.isDark
+      );
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = this.anisotropy;
+
+      card.aspect = clamp(totalAspect, 0.55, 1.85);
+      const dims = computeCardDims(card.aspect);
+      card.baseW = dims.w;
+      card.baseH = dims.h;
+      card.uniforms.uCardSize.value.set(dims.w, dims.h);
+
+      card.loadedImage = img;
+      card.loadedCanvas = canvas;
+      card.loadedTex?.dispose();
+      card.loadedTex = tex;
+      card.uniforms.uMap.value = tex;
+    };
+    img.src = src;
+  }
+
+  // ───────────────────────────── манифест кадров ─────────────────────────────
+
+  /** Подтягивает `assets/photos/photos.json`; при 404/битом JSON/пустом массиве остаётся fallback. */
+  private async loadManifest(): Promise<void> {
+    let items: PhotoItem[] = [];
+    try {
+      const sep = PHOTOS_MANIFEST_URL.includes('?') ? '&' : '?';
+      const res = await fetch(`${PHOTOS_MANIFEST_URL}${sep}t=${Date.now()}`, { cache: 'no-store' });
+      if (!res.ok) return;
+      items = normalizePhotoManifest(await res.json());
+    } catch {
+      return;
+    }
+    if (this.disposed || items.length === 0) return;
+    this.rebuildCards(items);
+  }
+
+  /** Пересобирает карточки под манифест: синхронные заглушки уже отрисованы, здесь — замена. */
+  private rebuildCards(items: readonly PhotoItem[]): void {
+    if (this.selectedIndex >= 0) this.closeViewer();
+    this.hoveredIndex = -1;
+    this.hoverDirty = false;
+
+    for (const card of this.cards) {
+      this.scene.remove(card.mesh);
+      card.placeholderTex.dispose();
+      card.loadedTex?.dispose();
+      card.mat.dispose();
+    }
+    this.cards.length = 0;
+    this.cardMeshes.length = 0;
+    this.meshToCard.clear();
+
+    this.initCards(items);
+    this.snapInitialized = false;
+    this.layoutPending = true;
+
+    if (this.running) {
+      this.layout();
+      this.readScrollProgress();
+    } else if (this.viewW > 1 && this.viewH > 1) {
+      this.computeGridMetrics(this.viewW, this.viewH);
+      this.snapInitialPositions();
+    }
+
+    this.setTheme(this.isDark);
+    this.syncHeroTitleDOM();
   }
 
   // ───────────────────────────── адаптивная раскладка ─────────────────────────────
@@ -1168,23 +1415,29 @@ export class PhotosScene {
     const wRing = smootherstep(ringStart, ringFull, t);
     const wGrid = smootherstep(gridStart, Math.min(0.985, gridFull), t);
 
-    // ── Фаза 1: Hero (живой полёт и качка под музыку по выделенным Z-слоям без пересечений) ──
+    // ── Фаза 1: Hero 
     const s = card.seed;
     const halfVisW = this.viewW * this.worldPerPx * 0.5;
     const halfVisH = this.viewH * this.worldPerPx * 0.5;
 
+    // Сдвигаем центр облака вниз от шапки и считаем безопасную высоту
+    const heroCenterY = -((this.topReservePx - this.bottomReservePx) * 0.5) * this.worldPerPx;
+    const safeHalfH = Math.max(
+      2,
+      (this.viewH - this.topReservePx - this.bottomReservePx) * this.worldPerPx * 0.5
+    );
+
     const beatBoost = 1 + this.smoothBass * 1.15 + this.bassKick * 0.95;
     const driftX = Math.sin(at * s.bobFreq + s.bobPhase) * 0.13 * beatBoost * amp;
-    const driftY = Math.cos(at * s.bobFreq * 0.83 + s.bobPhase) * 0.16 * beatBoost * amp;
+    const driftY = Math.cos(at * s.bobFreq * 0.83 + s.bobPhase) * 0.13 * beatBoost * amp;
     const radialPulse = 1 + (this.smoothBass * 0.12 + this.bassKick * 0.08) * amp;
 
     const zBase = THREE.MathUtils.lerp(-0.36, 0.18, s.depthLayer) * this.camDist;
-    // Сдвиг к камере пропорционален Z-слою, чтобы соседние карточки не протыкали друг друга
     const zKick = (this.bassKick * 1.15 + this.smoothBass * 0.55) * (0.65 + s.depthLayer * 0.55) * amp;
 
     this.posHero.set(
-      (s.anchorX * radialPulse + driftX) * halfVisW * 0.88,
-      (s.anchorY * radialPulse + driftY) * halfVisH * 0.8,
+      (s.anchorX * radialPulse + driftX) * halfVisW * 0.86,
+      heroCenterY + (s.anchorY * radialPulse + driftY) * safeHalfH * 0.72,
       zBase + zKick + Math.cos(at * s.bobFreq * 0.8 + i) * 0.08 * amp
     );
 
@@ -1525,7 +1778,12 @@ export class PhotosScene {
 
     if (this.viewerHud) {
       const { item } = card;
-      this.viewerHud.metaLine.textContent = `Shot on ${item.camera} · ${item.date} · ${item.location}`;
+      const metaParts = [
+        item.camera ? `Shot on ${item.camera}` : '',
+        item.date,
+        item.location,
+      ].filter((part) => part.length > 0);
+      this.viewerHud.metaLine.textContent = metaParts.join(' · ');
       const note = item.note?.trim() ?? '';
       this.viewerHud.metaNote.textContent = note;
       this.viewerHud.metaNote.hidden = note.length === 0;

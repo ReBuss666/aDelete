@@ -1564,3 +1564,205 @@ html.is-photo-viewer-open .edge-scrubber {
     font-size: 14px;
   }
 }
+
+/* ==================== CONTACT CHIPS ==================== */
+.contact-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 560px) {
+  .contact-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.contact-chip {
+  /* Магнитное смещение живёт в `translate`, а reveal — в `transform` (.ed-reveal),
+     поэтому свойства не пересекаются и специфичность .panel.is-revealed не мешает. */
+  --mx: 50%;
+  --my: 50%;
+  --mx-px: 0px;
+  --my-px: 0px;
+
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding: 15px 16px;
+  border: 1px solid var(--rule);
+  border-radius: 16px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  overflow: hidden;
+  translate: 0 0;
+
+  /* opacity/transform — вход через .ed-reveal (со stagger-задержкой),
+     translate — магнитный отклик без какой-либо задержки (в т.ч. на unhover). */
+  transition-property: opacity, transform, translate, border-color, box-shadow;
+  transition-duration: 0.46s, 0.46s, 0.16s, 0.3s, 0.3s;
+  transition-timing-function:
+    cubic-bezier(0.22, 1, 0.36, 1),
+    cubic-bezier(0.22, 1, 0.36, 1),
+    ease-out,
+    ease,
+    ease;
+  transition-delay:
+    calc(var(--stagger, 0) * 55ms),
+    calc(var(--stagger, 0) * 55ms),
+    0s,
+    0s,
+    0s;
+}
+
+/* акцентная заливка, выезжающая снизу */
+.contact-chip::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  opacity: 0;
+  transform: translateY(42%) scale(1.06);
+  background: linear-gradient(
+    160deg,
+    color-mix(in srgb, var(--accent, var(--ink)) 18%, transparent),
+    color-mix(in srgb, var(--accent, var(--ink)) 5%, transparent)
+  );
+  transition: opacity 0.34s ease, transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* блик, следующий за курсором (--mx / --my ставит JS) */
+.contact-chip::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border-radius: inherit;
+  opacity: 0;
+  background: radial-gradient(
+    150px circle at var(--mx) var(--my),
+    color-mix(in srgb, var(--accent, var(--ink)) 30%, transparent),
+    transparent 72%
+  );
+  transition: opacity 0.26s ease;
+}
+
+.contact-chip__icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  color: var(--ink);
+  transition:
+    transform 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+    color 0.28s ease,
+    border-color 0.28s ease,
+    box-shadow 0.3s ease;
+}
+
+.contact-chip__label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.contact-chip__name {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.contact-chip__handle {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  color: var(--ink-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color 0.28s ease;
+}
+
+.contact-chip__arrow {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  color: var(--ink-faint);
+  transition:
+    transform 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+    color 0.28s ease;
+}
+
+@media (hover: hover) {
+  .contact-chip:hover {
+    translate: var(--mx-px) calc(-2px + var(--my-px));
+    border-color: color-mix(in srgb, var(--accent, var(--ink)) 55%, var(--rule));
+    box-shadow: 0 14px 34px color-mix(in srgb, var(--accent, var(--ink)) 10%, transparent);
+  }
+
+  .contact-chip:hover::before {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+
+  .contact-chip:hover::after {
+    opacity: 0.6;
+  }
+
+  .contact-chip:hover .contact-chip__icon {
+    transform: translateY(-2px) rotate(-5deg);
+    color: var(--accent, var(--ink));
+    border-color: color-mix(in srgb, var(--accent, var(--ink)) 45%, var(--rule));
+    box-shadow: 0 8px 20px color-mix(in srgb, var(--accent, var(--ink)) 22%, transparent);
+  }
+
+  .contact-chip:hover .contact-chip__handle {
+    color: var(--ink-soft);
+  }
+
+  .contact-chip:hover .contact-chip__arrow {
+    color: var(--accent, var(--ink));
+    transform: translate(3px, -3px);
+  }
+}
+
+.contact-chip:active {
+  translate: var(--mx-px) 0;
+}
+
+.contact-chip:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent, var(--ink)) 70%, transparent);
+  outline-offset: 3px;
+}
+
+/* состояние после копирования e-mail */
+.contact-chip--copy.is-copied .contact-chip__handle {
+  color: var(--accent, var(--ink));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .contact-chip,
+  .contact-chip::before,
+  .contact-chip::after,
+  .contact-chip__icon,
+  .contact-chip__arrow {
+    transition: none;
+  }
+
+  .contact-chip:hover,
+  .contact-chip:active {
+    translate: 0 0;
+  }
+}

@@ -995,6 +995,64 @@ function bootstrap(): void {
     releasePull(true);
   }, { passive: true });
 
+  /**
+   * Чипы контактов: магнитное смещение (--mx-px/--my-px → CSS `translate`),
+   * блик под курсором (--mx/--my) и копирование e-mail с защитой от двойного клика.
+   */
+  function initContactChips(): void {
+    const chips = Array.from(document.querySelectorAll<HTMLElement>('[data-chip]'));
+    if (chips.length === 0) return;
+
+    const canHover = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (canHover && !reduceMotion) {
+      for (const chip of chips) {
+        chip.addEventListener('pointermove', (e: PointerEvent) => {
+          const rect = chip.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return;
+          const px = (e.clientX - rect.left) / rect.width;
+          const py = (e.clientY - rect.top) / rect.height;
+          chip.style.setProperty('--mx', `${(px * 100).toFixed(1)}%`);
+          chip.style.setProperty('--my', `${(py * 100).toFixed(1)}%`);
+          chip.style.setProperty('--mx-px', `${((px - 0.5) * 6).toFixed(2)}px`);
+          chip.style.setProperty('--my-px', `${((py - 0.5) * 4).toFixed(2)}px`);
+        });
+
+        chip.addEventListener('pointerleave', () => {
+          chip.style.setProperty('--mx-px', '0px');
+          chip.style.setProperty('--my-px', '0px');
+        });
+      }
+    }
+
+    const copyBtn = document.querySelector<HTMLButtonElement>('[data-copy-email]');
+    const copyLabel = copyBtn?.querySelector<HTMLElement>('[data-copy-label]');
+    if (!copyBtn || !copyLabel) return;
+
+    // Всегда возвращаем исходный e-mail: при быстром двойном клике текст
+    // «Copied!» не должен залипнуть навсегда.
+    let copyTimer: number | undefined;
+    copyBtn.addEventListener('click', async () => {
+      const email = copyBtn.dataset.copyEmail ?? '';
+      if (!email) return;
+      try {
+        await navigator.clipboard.writeText(email);
+      } catch {
+        window.location.href = `mailto:${email}`;
+        return;
+      }
+      copyLabel.textContent = t(currentLang, 'contact.copied');
+      copyBtn.classList.add('is-copied');
+      window.clearTimeout(copyTimer);
+      copyTimer = window.setTimeout(() => {
+        copyLabel.textContent = email;
+        copyBtn.classList.remove('is-copied');
+      }, 1600);
+    });
+  }
+
+  initContactChips();
   initScrambleElements(() => isDeckScrolling);
   syncDynamicLabels();
 
@@ -1014,8 +1072,8 @@ function bootstrap(): void {
   let lastScrollY = window.scrollY;
   let lastTime = performance.now();
 
-  // Лёгкий отклик WebGL-фона при наведении на интерактивные строки списка (только мышь)
-  document.querySelectorAll<HTMLElement>('.ed-link').forEach((row) => {
+  // Лёгкий отклик WebGL-фона при наведении на интерактивные строки списка и чипы контактов (только мышь)
+  document.querySelectorAll<HTMLElement>('.ed-link, .contact-chip').forEach((row) => {
     row.addEventListener('pointerenter', (e: PointerEvent) => {
       if (e.pointerType !== 'mouse') return;
       targetHuePhase += 0.1;

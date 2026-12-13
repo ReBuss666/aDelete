@@ -40,6 +40,7 @@ const TRANSLATIONS = {
         'contact.telegram': 'Telegram',
         'contact.phone': 'Phone',
         'contact.backHome': '← Back to Home',
+        'contact.copied': 'Copied!',
     },
     ru: {
         'nav.home': 'Главная',
@@ -81,6 +82,7 @@ const TRANSLATIONS = {
         'contact.telegram': 'Telegram',
         'contact.phone': 'Телефон',
         'contact.backHome': '← На главную',
+        'contact.copied': 'Скопировано!',
     },
     tr: {
         'nav.home': 'Ana Sayfa',
@@ -122,6 +124,7 @@ const TRANSLATIONS = {
         'contact.telegram': 'Telegram',
         'contact.phone': 'Telefon',
         'contact.backHome': '← Ana Sayfaya Dön',
+        'contact.copied': 'Kopyalandı!',
     },
 };
 function isLang(value) {
