@@ -1,0 +1,20 @@
+[
+  {
+    "id": "photo-01",
+    "title": "Bishkek, after rain",
+    "src": "bishkek-rain.webp",
+    "camera": "Nikon Coolpix",
+    "date": "2026.10",
+    "location": "Bishkek",
+    "note": "Sodium vapour & wet asphalt after rain"
+  },
+  {
+    "id": "photo-02",
+    "title": "Issyk-Kul dawn",
+    "src": "issyk-kul-dawn.webp",
+    "camera": "iPhone",
+    "date": "2026.09",
+    "location": "Issyk-Kul",
+    "aspect": 1.32
+  }
+]

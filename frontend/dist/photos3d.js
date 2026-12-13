@@ -1045,7 +1045,7 @@ export class PhotosScene {
         const overflowWorld = Math.max(0, contentH - availHW * 0.9);
         // Центрируем сетку в доступном окне между .header и нижним отступом
         const centerShiftY = -((this.topReservePx - this.bottomReservePx) * 0.5) * this.worldPerPx;
-        const topAlignedStart = centerShiftY + (overflowWorld > 0 ? overflowWorld * 0.5 : 0);
+        const topAlignedStart = centerShiftY - (overflowWorld > 0 ? overflowWorld * 0.5 : 0);
         const slots = [];
         for (let i = 0; i < n; i++) {
             const r = Math.floor(i / cols);

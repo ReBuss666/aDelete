@@ -2137,7 +2137,7 @@ export class CassetteScene {
             kind = 'void';
         if (touchLike && nearEdge && kind !== 'cassette')
             kind = 'void';
-        this.captureTouch = touchLike && (kind === 'cassette' || (this.state === 'GRID' && kind !== 'void'));
+        this.captureTouch = false;
         const now = performance.now();
         this.gesture = {
             kind,
@@ -2187,10 +2187,12 @@ export class CassetteScene {
         if (g.kind === 'cassette') {
             if (g.mode === 'pending' && dist > slop) {
                 if (Math.abs(dx) > Math.abs(dy) * 1.1) {
-                    g.mode = 'horizontal';
-                    g.scrubbing = true;
-                    this.audio.beginScrub();
-                    this.dismissHint();
+                    if (g.pointerType === 'mouse') {
+                        g.mode = 'horizontal';
+                        g.scrubbing = true;
+                        this.audio.beginScrub();
+                        this.dismissHint();
+                    }
                 }
                 else if (dy > 0) {
                     g.mode = 'down';
@@ -2215,7 +2217,7 @@ export class CassetteScene {
             }
         }
         else if (g.kind === 'box' && dist > slop) {
-            if (this.state === 'GRID') {
+            if (this.state === 'GRID' && Math.abs(dy) > Math.abs(dx)) {
                 g.kind = 'pan';
                 this.scrollGoal = null;
             }
@@ -2223,7 +2225,7 @@ export class CassetteScene {
                 g.kind = 'void';
             }
         }
-        if (g.kind === 'pan' && (g.mode === 'pan' || dist > slop)) {
+        if (g.kind === 'pan' && (g.mode === 'pan' || (dist > slop && Math.abs(dy) > Math.abs(dx)))) {
             g.mode = 'pan';
             const ddy = e.clientY - g.lastY;
             let deltaWorld = -ddy / Math.max(1e-3, this.gridPxPerUnit);
@@ -2252,7 +2254,7 @@ export class CassetteScene {
         const slop = g.pointerType === 'mouse' ? 6 : 11;
         switch (g.kind) {
             case 'cassette':
-                if (g.mode === 'pending' && dur < 700) {
+                if (g.mode === 'pending' && dist <= slop && dur < 700) {
                     this.handleTap();
                 }
                 else if (g.mode === 'horizontal') {

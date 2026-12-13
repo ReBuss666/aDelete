@@ -499,10 +499,14 @@ function bootstrap() {
         if (!deck || photosScene?.isViewerOpen())
             return;
         const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
-        if (e.key === 'ArrowRight')
+        if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+            e.preventDefault();
             goToPage(current + 1);
-        if (e.key === 'ArrowLeft')
+        }
+        if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+            e.preventDefault();
             goToPage(current - 1);
+        }
     });
     const HEADER_WAVE_RADIUS = 100;
     const TOUCH_DEADZONE_PX = 10;
@@ -786,32 +790,12 @@ function bootstrap() {
         if (e.defaultPrevented || photosScene?.isViewerOpen())
             return;
         window.addScroll?.(0, -e.deltaY * 0.00028);
-        // Резиновый pull-down колёсиком/трекпадом на нижнем крае раздела
-        if (!deck || Math.abs(e.deltaX) > Math.abs(e.deltaY))
-            return;
-        const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
-        const panel = panels[current];
-        if (current >= PAGE_KEYS.length - 1 || !isPanelAtBottom(panel))
-            return;
-        if (e.deltaY > 0) {
-            rawPull = Math.min(260, rawPull + e.deltaY * 0.42);
-            applyPullVisual(current, true);
-            window.clearTimeout(wheelReleaseTimer);
-            wheelReleaseTimer = window.setTimeout(releasePull, 180);
-        }
-        else if (rawPull > 0) {
-            rawPull = Math.max(0, rawPull + e.deltaY * 0.6);
-            applyPullVisual(current, true);
-            if (rawPull <= 0)
-                releasePull();
-        }
     }, { passive: true });
     let lastTouchX = 0;
     let lastTouchY = 0;
     let lastTouchTime = performance.now();
     let touchStartX = 0;
     let touchStartY = 0;
-    let touchPullLocked = false;
     let touchGesture = 'idle';
     window.addEventListener('touchstart', (e) => {
         if (e.defaultPrevented)
@@ -822,7 +806,6 @@ function bootstrap() {
         isTouchActive = true;
         isPointerDown = true;
         touchGesture = 'idle';
-        touchPullLocked = false;
         lastTouchX = touch.clientX;
         lastTouchY = touch.clientY;
         lastTouchTime = performance.now();
@@ -870,17 +853,6 @@ function bootstrap() {
         lastTouchY = touch.clientY;
         lastTouchTime = now;
         window.addScroll?.(0, dyMove * 0.00055);
-        if (!deck)
-            return;
-        const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
-        const panel = panels[current];
-        if (current >= PAGE_KEYS.length - 1 || !isPanelAtBottom(panel))
-            return;
-        if (totalDy > TOUCH_DEADZONE_PX) {
-            touchPullLocked = true;
-            rawPull = Math.max(0, Math.min(260, (totalDy - TOUCH_DEADZONE_PX) * 0.78));
-            applyPullVisual(current, true);
-        }
     }, { passive: true });
     window.addEventListener('touchend', () => {
         isTouchActive = false;
@@ -888,10 +860,6 @@ function bootstrap() {
         touchGesture = 'idle';
         lastTouchEndTime = performance.now();
         resetMouseTracking(false);
-        if (touchPullLocked || rawPull > 0) {
-            touchPullLocked = false;
-            releasePull();
-        }
     }, { passive: true });
     window.addEventListener('touchcancel', () => {
         isTouchActive = false;
@@ -899,8 +867,6 @@ function bootstrap() {
         touchGesture = 'idle';
         lastTouchEndTime = performance.now();
         resetMouseTracking(false);
-        touchPullLocked = false;
-        releasePull(true);
     }, { passive: true });
     /**
      * Чипы контактов: магнитное смещение (--mx-px/--my-px → CSS `translate`),

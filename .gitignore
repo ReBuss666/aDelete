@@ -71,10 +71,10 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # ==========================================
-# 6. Локальное аудио (не пушим коммерческую музыку)
+# 6. Личные медиа (не пушим коммерческую музыку и личные фото)
 # ==========================================
-assets/music/*.mp3
-assets/music/*.ogg
-assets/music/*.flac
-assets/music/tracks.json
-assets/music/covers/
+# Всё содержимое папок игнорируется, кроме публичных шаблонов-манифестов:
+assets/music/*
+!assets/music/tracks.example.json
+assets/photos/*
+!assets/photos/photos.example.json
