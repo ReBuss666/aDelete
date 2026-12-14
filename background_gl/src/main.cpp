@@ -51,6 +51,9 @@ float flowTime = 0.0f;
 float swirlVelocity = 0.0f;
 float currentSwirl = 0.0f;
 double lastFrameMs = 0.0;
+bool isTabHidden = false;
+bool isExternallyPaused = false;
+bool isMainLoopPaused = false;
 
 // Аудио-реактивность (вращение, пульс-увеличение, эластичное растяжение)
 float targetAudioBass = 0.0f, targetAudioMid = 0.0f;
@@ -128,7 +131,32 @@ void initFBOs() {
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
+void syncMainLoopState() {
+  bool shouldPause = isTabHidden || isExternallyPaused;
+  if (shouldPause && !isMainLoopPaused) {
+    isMainLoopPaused = true;
+    emscripten_pause_main_loop();
+  } else if (!shouldPause && isMainLoopPaused) {
+    isMainLoopPaused = false;
+    lastFrameMs = emscripten_get_now();
+    emscripten_resume_main_loop();
+  }
+}
+
+EM_BOOL onVisibilityChange(int, const EmscriptenVisibilityChangeEvent *e,
+                           void *) {
+  isTabHidden = e && e->hidden != 0;
+  syncMainLoopState();
+  return EM_FALSE;
+}
+
 extern "C" {
+EMSCRIPTEN_KEEPALIVE
+void setPaused(int paused) {
+  isExternallyPaused = paused != 0;
+  syncMainLoopState();
+}
+
 EMSCRIPTEN_KEEPALIVE
 void setDistortion(float value) {
   if (value > 0.7f)
@@ -210,6 +238,9 @@ void setAudio(float bass, float mid, float high, float pulse) {
 }
 
 void renderFrame() {
+  if (isTabHidden || isExternallyPaused)
+    return;
+
   double nowMs = emscripten_get_now();
   float dt = static_cast<float>((nowMs - lastFrameMs) / 1000.0);
   if (dt < 0.0f || dt > 0.1f)
@@ -332,6 +363,8 @@ void renderFrame() {
   // --- PASS 3: Финальный экран с Domain Warping, вихрем и хроматической волной
   int width, height;
   emscripten_get_canvas_element_size("#bg-canvas", &width, &height);
+  if (width <= 0 || height <= 0)
+    return;
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glViewport(0, 0, width, height);
 
@@ -422,6 +455,8 @@ int main() {
 
   initFBOs();
   lastFrameMs = emscripten_get_now();
+  emscripten_set_visibilitychange_callback(nullptr, EM_FALSE,
+                                           onVisibilityChange);
   emscripten_set_main_loop(renderFrame, 0, 1);
   return 0;
 }

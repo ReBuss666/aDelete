@@ -89,14 +89,18 @@ a:focus-visible {
   height: 100dvh;
   z-index: 0;
   pointer-events: none;
+  transition: opacity 0.4s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-#bg-canvas,
+.header {
+  transition:
+    opacity 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 .deck,
-.header,
 .mobile-menu,
 .hero-foot,
-.pull-cue,
 .edge-scrubber {
   transition:
     filter 0.45s cubic-bezier(0.22, 1, 0.36, 1),
@@ -104,7 +108,11 @@ a:focus-visible {
     transform 0.4s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-html.is-modal-open #bg-canvas,
+html.is-modal-open #bg-canvas {
+  opacity: 0.46;
+  pointer-events: none;
+}
+
 html.is-modal-open .deck,
 html.is-modal-open .mobile-menu,
 html.is-modal-open .hero-foot,
@@ -118,7 +126,6 @@ html.is-modal-open .edge-scrubber {
 html.is-modal-open .header,
 .header.is-auto-hidden {
   opacity: 0;
-  filter: blur(10px);
   transform: translate(-50%, -22px);
   pointer-events: none;
 }
@@ -132,8 +139,8 @@ html.is-photo-viewer-open .deck {
   overflow-x: hidden;
 }
 
-html.is-modal-open.is-photo-viewer-open #bg-canvas {
-  filter: blur(16px) saturate(80%);
+html.is-modal-open.is-photo-viewer-open #bg-canvas,
+html.is-photo-viewer-open #bg-canvas {
   opacity: 0.34;
 }
 
@@ -142,6 +149,7 @@ html.is-photo-viewer-open .hero-foot,
 html.is-photo-viewer-open .pull-cue,
 html.is-photo-viewer-open .edge-scrubber {
   opacity: 0;
+  visibility: hidden;
   filter: none;
   pointer-events: none;
 }
@@ -553,7 +561,11 @@ html.is-photo-viewer-open .edge-scrubber {
   opacity: var(--home-fade, 1);
   transform: translateY(calc((1 - var(--home-fade, 1)) * 16px));
   filter: blur(calc((1 - var(--home-fade, 1)) * 4.5px));
-  will-change: opacity, transform, filter;
+}
+
+.hero-foot.is-hidden {
+  visibility: hidden;
+  filter: none;
 }
 
 /* Резиновый индикатор перехода на следующую вкладку при потягивании вниз */
@@ -563,6 +575,7 @@ html.is-photo-viewer-open .edge-scrubber {
   bottom: max(22px, env(safe-area-inset-bottom));
   z-index: 16;
   pointer-events: none;
+  visibility: hidden;
 
   display: inline-flex;
   align-items: center;
@@ -586,8 +599,21 @@ html.is-photo-viewer-open .edge-scrubber {
 
   opacity: var(--pull-p, 0);
   transform: translate(-50%, calc((1 - var(--pull-p, 0)) * 22px)) scale(calc(0.88 + var(--pull-p, 0) * 0.12));
-  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  transition:
+    opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.2s ease,
+    box-shadow 0.2s ease,
+    visibility 0s linear 0.36s;
+}
+
+.pull-cue.is-visible {
+  visibility: visible;
   will-change: opacity, transform;
+  transition:
+    border-color 0.2s ease,
+    box-shadow 0.2s ease,
+    visibility 0s linear 0s;
 }
 
 .pull-cue-arrow {
@@ -662,6 +688,9 @@ html.is-photo-viewer-open .edge-scrubber {
   transition:
     background-color 0.14s ease,
     height 0.24s ease;
+}
+
+.edge-scrubber.is-active .scrub-tick {
   will-change: transform, opacity;
 }
 
@@ -706,11 +735,11 @@ html.is-photo-viewer-open .edge-scrubber {
   padding: 88px max(var(--pad-x), env(safe-area-inset-right)) max(54px, env(safe-area-inset-bottom)) max(var(--pad-x), env(safe-area-inset-left));
   transform: translateY(var(--panel-pull, 0px));
   transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform;
 }
 
 .panel.is-pulling {
   transition: none;
+  will-change: transform;
 }
 
 .panel-home {
@@ -912,6 +941,7 @@ html.is-photo-viewer-open .edge-scrubber {
   width: 100%;
   height: 100%;
   overflow: hidden;
+  overscroll-behavior-y: contain;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -930,11 +960,11 @@ html.is-photo-viewer-open .edge-scrubber {
   transform: translateX(-50%);
   z-index: 3;
 
-  max-width: min(94vw, 640px);
-  display: flex;
+  width: min(92vw, 540px);
+  display: grid;
+  grid-template-columns: 36px 36px minmax(0, 1fr) 36px 36px;
   align-items: center;
-  justify-content: center;
-  gap: 12px;
+  gap: 10px;
   pointer-events: none;
   transition:
     opacity 0.34s cubic-bezier(0.22, 1, 0.36, 1),
@@ -950,19 +980,23 @@ html.is-photo-viewer-open .edge-scrubber {
 }
 
 .music-bottom-bar.is-empty .music-glass-skip,
-.music-bottom-bar.is-stowed .music-glass-skip {
+.music-bottom-bar.is-empty .music-caption-progress,
+.music-bottom-bar.is-stowed .music-glass-skip,
+.music-bottom-bar.is-stowed .music-caption-progress,
+.music-caption.is-empty .music-caption-progress {
   pointer-events: none;
 }
 
 .music-glass-skip {
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   padding: 0;
   flex-shrink: 0;
   border-radius: 999px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  opacity: 1;
 
   background: var(--glass-bg);
   backdrop-filter: blur(22px) saturate(175%);
@@ -978,7 +1012,19 @@ html.is-photo-viewer-open .edge-scrubber {
   transition:
     color 0.2s ease,
     border-color 0.2s ease,
+    background-color 0.2s ease,
     transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.music-glass-grid.is-active,
+.music-glass-shuffle.is-pulsing {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--accent, var(--ink)) 16%, var(--glass-bg));
+  border-color: color-mix(in srgb, var(--accent, var(--ink)) 55%, var(--glass-border));
+}
+
+.music-glass-shuffle.is-pulsing {
+  transform: scale(1.08);
 }
 
 .music-glass-skip:hover {
@@ -992,9 +1038,10 @@ html.is-photo-viewer-open .edge-scrubber {
 }
 
 .music-caption {
+  width: 100%;
   min-width: 0;
-  max-width: min(72vw, 480px);
-  padding: 4px 8px;
+  max-width: none;
+  padding: 4px 2px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1013,6 +1060,7 @@ html.is-photo-viewer-open .edge-scrubber {
   align-items: baseline;
   justify-content: center;
   gap: 7px;
+  width: 100%;
   max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
@@ -1024,6 +1072,8 @@ html.is-photo-viewer-open .edge-scrubber {
   font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--ink);
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -1040,9 +1090,54 @@ html.is-photo-viewer-open .edge-scrubber {
   font-size: 11px;
   letter-spacing: 0.04em;
   color: var(--ink-soft);
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 44vw;
+  max-width: 45%;
+}
+
+.music-caption-progress {
+  width: min(100%, 260px);
+  height: 14px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: none;
+  outline: none;
+}
+
+.music-caption-progress-track {
+  position: relative;
+  width: 100%;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--rule-strong);
+  overflow: hidden;
+  transition: height 0.16s ease;
+}
+
+.music-caption-progress:hover .music-caption-progress-track,
+.music-caption-progress.is-dragging .music-caption-progress-track,
+.music-caption-progress:focus-visible .music-caption-progress-track {
+  height: 3.5px;
+}
+
+.music-caption-progress-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--ink);
+  transform-origin: left center;
+  transform: scaleX(0);
+  will-change: transform;
+  transition: background-color 0.16s ease;
+}
+
+.music-caption-progress:hover .music-caption-progress-fill,
+.music-caption-progress.is-dragging .music-caption-progress-fill {
+  background: var(--accent, var(--ink));
 }
 
 .music-caption-time {
@@ -1054,10 +1149,79 @@ html.is-photo-viewer-open .edge-scrubber {
   white-space: nowrap;
 }
 
+.music-shelves {
+  position: absolute;
+  top: calc(max(16px, env(safe-area-inset-top)) + 64px);
+  left: 50%;
+  transform: translate(-50%, -8px);
+  z-index: 4;
+
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(90vw, 680px);
+  padding: 4px 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.music-shelves::-webkit-scrollbar {
+  display: none;
+}
+
+.music-stage[data-cassette-state="GRID"] .music-shelves:not([hidden]) {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+}
+
+.music-shelf-tab {
+  flex-shrink: 0;
+  padding: 6px 13px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--ink-soft);
+  background: var(--glass-bg);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-rim-top);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    color 0.2s ease,
+    border-color 0.2s ease,
+    background-color 0.2s ease,
+    transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.music-shelf-tab:hover {
+  color: var(--ink);
+  border-color: var(--rule-strong);
+}
+
+.music-shelf-tab:active {
+  transform: scale(0.95);
+}
+
+.music-shelf-tab.is-active {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--accent, var(--ink)) 55%, var(--glass-border));
+  background: color-mix(in srgb, var(--accent, var(--ink)) 16%, var(--glass-bg));
+}
+
 .music-hint {
   position: absolute;
   left: 50%;
-  bottom: calc(max(22px, calc(env(safe-area-inset-bottom) + 14px)) + 50px);
+  bottom: calc(max(22px, calc(env(safe-area-inset-bottom) + 14px)) + 66px);
   transform: translate(-50%, 6px);
   z-index: 2;
 
@@ -1213,8 +1377,8 @@ html.is-photo-viewer-open .edge-scrubber {
 
 .photo-viewer-close {
   position: fixed;
-  left: 50%;
-  top: 50%;
+  left: 0;
+  top: 0;
   width: 34px;
   height: 34px;
   padding: 0;
@@ -1239,10 +1403,11 @@ html.is-photo-viewer-open .edge-scrubber {
 
   opacity: 0;
   pointer-events: none;
-  transform: translate(-50%, -50%) scale(0.84);
+  transform: translate3d(-100px, -100px, 0) translate(-50%, -50%);
+  scale: 0.84;
   transition:
     opacity 0.28s ease,
-    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    scale 0.28s cubic-bezier(0.22, 1, 0.36, 1),
     border-color 0.2s ease,
     background-color 0.2s ease;
 }
@@ -1250,18 +1415,18 @@ html.is-photo-viewer-open .edge-scrubber {
 .photo-viewer-hud.is-open .photo-viewer-close {
   opacity: 1;
   pointer-events: auto;
-  transform: translate(-50%, -50%) scale(1);
+  scale: 1;
 }
 
 .photo-viewer-close:hover {
   border-color: var(--rule-strong);
-  transform: translate(-50%, -50%) scale(1.08);
+  scale: 1.08;
 }
 
 .photo-viewer-meta {
   position: fixed;
-  left: 50%;
-  top: 85%;
+  left: 0;
+  top: 0;
   width: max-content;
   max-width: min(90vw, 560px);
   padding: 7px 15px;
@@ -1282,15 +1447,18 @@ html.is-photo-viewer-open .edge-scrubber {
 
   opacity: 0;
   pointer-events: none;
-  transform: translate(-50%, 8px);
-  transition:
-    opacity 0.32s ease,
-    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+  transform: translate3d(-999px, -999px, 0) translate(-50%, 0);
+  transition: opacity 0.32s ease;
 }
 
 .photo-viewer-hud.is-open .photo-viewer-meta {
   opacity: 1;
-  transform: translate(-50%, 0);
+}
+
+.photo-viewer-hud.is-open.is-idle .photo-viewer-close,
+.photo-viewer-hud.is-open.is-idle .photo-viewer-meta {
+  opacity: 0;
+  transition-duration: 0.75s;
 }
 
 .photo-viewer-line {
@@ -1442,6 +1610,27 @@ html.is-photo-viewer-open .edge-scrubber {
     height: 32px;
   }
 
+  .music-bottom-bar {
+    width: min(94vw, 520px);
+    grid-template-columns: 32px 32px minmax(0, 1fr) 32px 32px;
+    gap: 6px;
+  }
+
+  .music-caption {
+    min-width: 0;
+    max-width: none;
+    padding: 4px 2px;
+  }
+
+  .music-caption-progress {
+    width: 100%;
+    max-width: 220px;
+  }
+
+  .music-shelves {
+    top: calc(max(16px, env(safe-area-inset-top)) + 56px);
+  }
+
   .lang-btn {
     padding: 5px 7px;
   }
@@ -1539,8 +1728,14 @@ html.is-photo-viewer-open .edge-scrubber {
   }
 
   .music-caption {
+    min-width: 0;
     flex-direction: row;
     gap: 10px;
+  }
+
+  .music-caption-progress {
+    width: 84px;
+    flex-shrink: 0;
   }
 
   .music-hint {

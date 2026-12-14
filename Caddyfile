@@ -1,0 +1,31 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+:{$PORT:8080} {
+	bind 127.0.0.1
+	encode zstd gzip
+
+	# Публичные ассеты (логотип, музыка, фото)
+	handle /assets/* {
+		root * {$SITE_ROOT:.}
+		file_server
+	}
+
+	# Собранный C++/WASM фон
+	handle /background_gl/dist/* {
+		root * {$SITE_ROOT:.}
+		file_server
+	}
+
+	# Фронтенд в корне сайта (скрываем исходники, конфиги и node_modules)
+	handle {
+		@blocked path /src/* /node_modules/* /package*.json /tsconfig.json *.map
+		respond @blocked 404
+
+		root * {$SITE_ROOT:.}/frontend
+		file_server
+	}
+}

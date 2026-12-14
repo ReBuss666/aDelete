@@ -44,6 +44,7 @@ function bootstrap() {
         if (withSwirl)
             window.triggerSwirl?.(isDark ? 1.35 : -1.35);
         cassetteScene?.setTheme(isDark, activePalette.cssBg);
+        cassetteScene?.setAccent(activePalette.cssAccent);
         photosScene?.setTheme(isDark);
         const btn = document.getElementById('theme-btn');
         if (btn)
@@ -51,7 +52,11 @@ function bootstrap() {
     }
     applyTranslations(currentLang);
     syncTheme(false);
-    window.addEventListener('wasm-ready', () => syncTheme(false));
+    window.addEventListener('wasm-ready', () => {
+        window.resizeGLCanvas?.();
+        syncTheme(false);
+        syncBgLoopPolicy();
+    });
     document.getElementById('theme-btn')?.addEventListener('click', () => {
         isDark = !isDark;
         localStorage.setItem('theme', isDark ? 'dark' : 'light');
@@ -89,6 +94,8 @@ function bootstrap() {
     const musicBottomBar = document.getElementById('music-bottom-bar');
     const musicPrevBtn = document.getElementById('music-prev-btn');
     const musicNextBtn = document.getElementById('music-next-btn');
+    const musicGridBtn = document.getElementById('music-grid-btn');
+    const musicShuffleBtn = document.getElementById('music-shuffle-btn');
     let pageProgress = 0;
     let lastPageProgress = 0;
     let isDeckScrolling = false;
@@ -144,23 +151,150 @@ function bootstrap() {
         }
         audio.setModalFocus(active);
         syncHeaderVisibility();
+        syncBgLoopPolicy();
     }
     window.setModalFocus = setModalFocus;
     const musicStage = document.getElementById('music-stage');
+    const musicShelvesEl = document.getElementById('music-shelves');
     const musicHint = document.getElementById('music-hint');
     const musicEmpty = document.getElementById('music-empty');
+    let activeShelfTag = null;
+    let syncScrubberHook = null;
     const captionRoot = document.getElementById('music-caption');
     const captionTitle = document.getElementById('music-caption-title');
     const captionArtist = document.getElementById('music-caption-artist');
     const captionTime = document.getElementById('music-caption-time');
+    const captionProgress = document.getElementById('music-caption-progress');
+    const captionProgressFill = document.getElementById('music-caption-progress-fill');
     const caption = captionRoot && captionTitle && captionArtist && captionTime
         ? {
             root: captionRoot,
             title: captionTitle,
             artist: captionArtist,
             time: captionTime,
+            progress: captionProgress,
+            progressFill: captionProgressFill,
         }
         : null;
+    if (captionProgress) {
+        let seekingPointerId = -1;
+        let downClientX = 0;
+        let lastClientX = 0;
+        let lastMoveTime = 0;
+        let didDrag = false;
+        let smoothedSpeed = 0;
+        let downStartRatio = 0;
+        const ratioFromClientX = (clientX) => {
+            const rect = captionProgress.getBoundingClientRect();
+            if (rect.width <= 0)
+                return 0;
+            return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        };
+        const seekAt = (clientX) => {
+            const ratio = ratioFromClientX(clientX);
+            audio.seek(ratio);
+            if (captionProgressFill) {
+                captionProgressFill.style.transform = `scaleX(${ratio.toFixed(3)})`;
+            }
+            return ratio;
+        };
+        captionProgress.addEventListener('pointerdown', (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            const dur = audio.getDuration();
+            downStartRatio = dur > 0 ? Math.max(0, Math.min(1, audio.getPosition() / dur)) : 0;
+            seekingPointerId = e.pointerId;
+            downClientX = e.clientX;
+            lastClientX = e.clientX;
+            lastMoveTime = performance.now();
+            didDrag = false;
+            smoothedSpeed = 0;
+            captionProgress.classList.add('is-dragging');
+            captionProgress.setPointerCapture(e.pointerId);
+            audio.setProgressScrubbing(true);
+            seekAt(e.clientX);
+        });
+        captionProgress.addEventListener('pointermove', (e) => {
+            if (e.pointerId !== seekingPointerId)
+                return;
+            e.stopPropagation();
+            const now = performance.now();
+            const dtMs = Math.max(4, now - lastMoveTime);
+            const dx = e.clientX - lastClientX;
+            if (!didDrag && Math.abs(e.clientX - downClientX) > 3) {
+                didDrag = true;
+            }
+            seekAt(e.clientX);
+            if (didDrag) {
+                const rectW = Math.max(60, captionProgress.getBoundingClientRect().width);
+                const rawVel = ((dx / rectW) / (dtMs / 1000)) * 1.35;
+                const dirBias = dx === 0 ? 0 : Math.sign(dx) * Math.min(0.35, Math.abs(dx) * 0.08);
+                const inst = Math.max(-1, Math.min(1, rawVel + dirBias));
+                smoothedSpeed += (inst - smoothedSpeed) * 0.35;
+                cassetteScene?.setProgressBarScrub(true, smoothedSpeed);
+            }
+            lastClientX = e.clientX;
+            lastMoveTime = now;
+        });
+        const endSeek = (e) => {
+            if (e.pointerId !== seekingPointerId)
+                return;
+            e.stopPropagation();
+            const wasClick = !didDrag && e.type === 'pointerup';
+            const clickedRatio = ratioFromClientX(e.clientX);
+            seekingPointerId = -1;
+            didDrag = false;
+            smoothedSpeed = 0;
+            captionProgress.classList.remove('is-dragging');
+            if (captionProgress.hasPointerCapture(e.pointerId)) {
+                captionProgress.releasePointerCapture(e.pointerId);
+            }
+            audio.setProgressScrubbing(false);
+            cassetteScene?.setProgressBarScrub(false, 0);
+            if (wasClick) {
+                const dir = clickedRatio >= downStartRatio ? 1 : -1;
+                cassetteScene?.pulseProgressBarSeek(dir);
+            }
+        };
+        captionProgress.addEventListener('pointerup', endSeek);
+        captionProgress.addEventListener('pointercancel', endSeek);
+        window.addEventListener('blur', () => {
+            if (seekingPointerId === -1)
+                return;
+            seekingPointerId = -1;
+            didDrag = false;
+            smoothedSpeed = 0;
+            captionProgress.classList.remove('is-dragging');
+            audio.setProgressScrubbing(false);
+            cassetteScene?.setProgressBarScrub(false, 0);
+        });
+        captionProgress.addEventListener('touchstart', (e) => {
+            e.stopPropagation();
+        }, { passive: false });
+        captionProgress.addEventListener('touchmove', (e) => {
+            e.stopPropagation();
+            if (e.cancelable)
+                e.preventDefault();
+        }, { passive: false });
+        captionProgress.addEventListener('keydown', (e) => {
+            const dur = audio.getDuration();
+            if (dur <= 0)
+                return;
+            const cur = audio.getPosition();
+            if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                e.stopPropagation();
+                audio.seek((cur + 5) / dur);
+                cassetteScene?.pulseProgressBarSeek(1);
+            }
+            else if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                e.stopPropagation();
+                audio.seek((cur - 5) / dur);
+                cassetteScene?.pulseProgressBarSeek(-1);
+            }
+        });
+    }
     if (musicStage) {
         try {
             cassetteScene = new CassetteScene({
@@ -171,9 +305,21 @@ function bootstrap() {
                 onStateChange: (sceneState) => {
                     isCassetteStowed = sceneState === 'GRID';
                     syncHeaderAudioUI(audio.getState());
+                    syncScrubberHook?.();
+                },
+                onRackChange: () => {
+                    syncScrubberHook?.();
+                },
+                onTrackVisible: (track) => {
+                    void playlist.ensureTrackCover(track);
+                },
+                onShuffleTracks: () => {
+                    playlist.shuffleTracks();
                 },
             });
             cassetteScene.setTheme(isDark, activePalette.cssBg);
+            cassetteScene.setAccent(activePalette.cssAccent);
+            isCassetteStowed = cassetteScene.getState() === 'GRID';
         }
         catch {
             cassetteScene = null;
@@ -219,12 +365,29 @@ function bootstrap() {
     let lastMuffled = null;
     let lastMusicVisible = null;
     let lastPhotosVisible = null;
+    function syncBgLoopPolicy() {
+        if (document.hidden) {
+            window.setBgPaused?.(true);
+            return;
+        }
+        window.setBgPaused?.(false);
+        const isMobile = (window.matchMedia?.('(pointer: coarse)').matches ?? false) ||
+            Math.min(window.innerWidth, window.innerHeight) < 768;
+        const has3DActive = Boolean(lastMusicVisible || lastPhotosVisible || isModalFocused);
+        if (isMobile) {
+            window.setBgTargetFps?.(has3DActive ? 30 : 60);
+        }
+        else {
+            window.setBgTargetFps?.(has3DActive ? 60 : 0);
+        }
+    }
     function syncMusicPageLifecycle() {
         const active = getActivePageIndex();
         if (active !== lastHeaderPage) {
             lastHeaderPage = active;
             headerScrollHidden = false;
             syncHeaderVisibility();
+            syncHeaderAudioUI(audio.getState());
         }
         // Эффект «соседней комнаты» работает только на 00 // Home (и при модальном фокусе внутри audio.ts)
         const shouldMuffle = active === HOME_PAGE_INDEX;
@@ -233,39 +396,54 @@ function bootstrap() {
             lastMuffled = shouldMuffle;
             audio.setMuffle(shouldMuffle, initial ? 0 : shouldMuffle ? 0.68 : 0.52);
         }
-        const musicVisible = Math.abs(pageProgress - MUSIC_PAGE_INDEX) < 0.96;
+        let bgPolicyDirty = false;
+        const isDeckMoving = Math.abs(pageProgress - Math.round(pageProgress)) > 0.004;
+        const musicDist = Math.abs(pageProgress - MUSIC_PAGE_INDEX);
+        const photosDist = Math.abs(pageProgress - PHOTOS_PAGE_INDEX);
+        const musicVisible = musicDist < 0.995 || (isDeckMoving && musicDist <= 1.15);
         if (musicVisible !== lastMusicVisible) {
             lastMusicVisible = musicVisible;
             cassetteScene?.setVisible(musicVisible);
+            bgPolicyDirty = true;
         }
         photosScene?.setPageDelta(PHOTOS_PAGE_INDEX - pageProgress);
-        const photosVisible = Math.abs(pageProgress - PHOTOS_PAGE_INDEX) < 0.96;
+        const photosVisible = photosDist < 0.995 || (isDeckMoving && photosDist <= 1.15);
         if (photosVisible !== lastPhotosVisible) {
             lastPhotosVisible = photosVisible;
             photosScene?.setVisible(photosVisible);
+            bgPolicyDirty = true;
         }
+        if (bgPolicyDirty)
+            syncBgLoopPolicy();
     }
     function syncHeaderAudioUI(state) {
+        if (state.currentIndex >= 0) {
+            const curTrack = state.tracks[state.currentIndex];
+            if (curTrack && curTrack.coverSource === 'pending') {
+                void playlist.ensureTrackCover(curTrack);
+            }
+        }
         const hasTracks = state.tracks.length > 0;
+        const hideHeaderControls = isCassetteStowed && getActivePageIndex() === MUSIC_PAGE_INDEX;
         const prevLabel = t(currentLang, 'audio.prevAria');
         const nextLabel = t(currentLang, 'audio.nextAria');
         headerAudio?.classList.toggle('is-disabled', !hasTracks);
-        headerAudio?.classList.toggle('is-stowed', isCassetteStowed);
-        headerSep?.classList.toggle('is-stowed', isCassetteStowed);
+        headerAudio?.classList.toggle('is-stowed', hideHeaderControls);
+        headerSep?.classList.toggle('is-stowed', hideHeaderControls);
         musicBottomBar?.classList.toggle('is-empty', !hasTracks);
         musicBottomBar?.classList.toggle('is-stowed', isCassetteStowed);
         if (audioPrevBtn) {
-            audioPrevBtn.disabled = !hasTracks || isCassetteStowed;
+            audioPrevBtn.disabled = !hasTracks || hideHeaderControls;
             audioPrevBtn.setAttribute('aria-label', prevLabel);
             audioPrevBtn.title = prevLabel;
         }
         if (audioNextBtn) {
-            audioNextBtn.disabled = !hasTracks || isCassetteStowed;
+            audioNextBtn.disabled = !hasTracks || hideHeaderControls;
             audioNextBtn.setAttribute('aria-label', nextLabel);
             audioNextBtn.title = nextLabel;
         }
         if (audioPlayBtn) {
-            audioPlayBtn.disabled = !hasTracks || isCassetteStowed;
+            audioPlayBtn.disabled = !hasTracks || hideHeaderControls;
             audioPlayBtn.classList.toggle('is-playing', state.isPlaying);
             const aria = t(currentLang, state.isPlaying ? 'audio.pauseAria' : 'audio.playAria');
             audioPlayBtn.setAttribute('aria-label', aria);
@@ -280,6 +458,20 @@ function bootstrap() {
             musicNextBtn.disabled = !hasTracks || isCassetteStowed;
             musicNextBtn.setAttribute('aria-label', nextLabel);
             musicNextBtn.title = nextLabel;
+        }
+        if (musicGridBtn) {
+            const gridLabel = t(currentLang, 'music.gridAria');
+            musicGridBtn.disabled = !hasTracks || isCassetteStowed;
+            musicGridBtn.classList.toggle('is-active', isCassetteStowed);
+            musicGridBtn.setAttribute('aria-pressed', String(isCassetteStowed));
+            musicGridBtn.setAttribute('aria-label', gridLabel);
+            musicGridBtn.title = gridLabel;
+        }
+        if (musicShuffleBtn) {
+            const shuffleLabel = t(currentLang, 'music.shuffleAria');
+            musicShuffleBtn.disabled = state.tracks.length < 2 || isCassetteStowed;
+            musicShuffleBtn.setAttribute('aria-label', shuffleLabel);
+            musicShuffleBtn.title = shuffleLabel;
         }
     }
     audioPrevBtn?.addEventListener('click', () => {
@@ -309,16 +501,100 @@ function bootstrap() {
             action();
         });
     }
+    let shufflePulseTimer = 0;
     bindMusicSkipBtn(musicPrevBtn, () => audio.prev());
     bindMusicSkipBtn(musicNextBtn, () => audio.next());
+    bindMusicSkipBtn(musicGridBtn, () => cassetteScene?.toggleGrid());
+    bindMusicSkipBtn(musicShuffleBtn, () => {
+        playlist.shuffleTracks();
+        audio.playSfx('tick', 0.72);
+        if (musicShuffleBtn) {
+            musicShuffleBtn.classList.add('is-pulsing');
+            window.clearTimeout(shufflePulseTimer);
+            shufflePulseTimer = window.setTimeout(() => {
+                musicShuffleBtn.classList.remove('is-pulsing');
+            }, 260);
+        }
+    });
     audio.subscribe(syncHeaderAudioUI);
+    function renderMusicShelves(tracks) {
+        if (!musicShelvesEl)
+            return;
+        const tags = [];
+        const seen = new Set();
+        for (const tr of tracks) {
+            const tag = tr.tag?.trim();
+            if (tag && !seen.has(tag)) {
+                seen.add(tag);
+                tags.push(tag);
+            }
+        }
+        if (tags.length === 0) {
+            musicShelvesEl.hidden = true;
+            musicShelvesEl.textContent = '';
+            if (activeShelfTag !== null) {
+                activeShelfTag = null;
+                audio.setTagFilter(null);
+                cassetteScene?.setTagFilter(null);
+            }
+            return;
+        }
+        if (activeShelfTag !== null && !seen.has(activeShelfTag)) {
+            activeShelfTag = null;
+            audio.setTagFilter(null);
+            cassetteScene?.setTagFilter(null);
+        }
+        musicShelvesEl.hidden = false;
+        musicShelvesEl.textContent = '';
+        const items = [
+            { label: t(currentLang, 'music.shelfAll'), value: null },
+            ...tags.map((tag) => ({ label: tag, value: tag })),
+        ];
+        const stop = (ev) => {
+            ev.stopPropagation();
+        };
+        items.forEach((item) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'music-shelf-tab';
+            btn.setAttribute('role', 'tab');
+            const selected = item.value === activeShelfTag;
+            btn.classList.toggle('is-active', selected);
+            btn.setAttribute('aria-selected', String(selected));
+            btn.textContent = item.label;
+            btn.addEventListener('pointerdown', stop);
+            btn.addEventListener('pointerup', stop);
+            btn.addEventListener('touchstart', stop, { passive: true });
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                activeShelfTag = item.value;
+                audio.setTagFilter(item.value);
+                cassetteScene?.setTagFilter(item.value);
+                musicShelvesEl.querySelectorAll('.music-shelf-tab').forEach((el, idx) => {
+                    const isSel = items[idx]?.value === activeShelfTag;
+                    el.classList.toggle('is-active', isSel);
+                    el.setAttribute('aria-selected', String(isSel));
+                });
+                syncScrubberHook?.();
+            });
+            musicShelvesEl.appendChild(btn);
+        });
+    }
     playlist.subscribe((tracks, changed) => {
         if (musicEmpty) {
             musicEmpty.hidden = !playlist.loaded || tracks.length > 0;
         }
         if (changed === null) {
-            audio.setTracks(tracks);
-            cassetteScene?.setTracks(tracks);
+            const isReorder = audio.getState().tracks.length > 0 && tracks.length > 0;
+            if (isReorder) {
+                cassetteScene?.setTracks(tracks);
+                audio.setTracks(tracks);
+            }
+            else {
+                audio.setTracks(tracks);
+                cassetteScene?.setTracks(tracks);
+            }
+            renderMusicShelves(tracks);
         }
         else {
             audio.refreshTracks();
@@ -338,7 +614,9 @@ function bootstrap() {
             return;
         const pageFade = Math.max(0, Math.min(1, 1 - pageProgress * 2.1));
         const pullFade = 1 - Math.min(1, pullProgress * 1.15);
-        homeFoot.style.setProperty('--home-fade', (pageFade * pullFade).toFixed(3));
+        const fade = pageFade * pullFade;
+        homeFoot.style.setProperty('--home-fade', fade.toFixed(3));
+        homeFoot.classList.toggle('is-hidden', fade <= 0.004);
     }
     function applyPullVisual(activePage, isDragging) {
         const panel = panels[activePage] ?? null;
@@ -355,6 +633,7 @@ function bootstrap() {
         }
         if (pullCue) {
             pullCue.style.setProperty('--pull-p', pullProgress.toFixed(3));
+            pullCue.classList.toggle('is-visible', pullProgress > 0.004);
             pullCue.classList.toggle('ready', pullProgress >= 1);
             if (pullCueLabel) {
                 const nextKey = PAGE_KEYS[activePage + 1];
@@ -378,7 +657,7 @@ function bootstrap() {
         }
         if (pullCue) {
             pullCue.style.setProperty('--pull-p', '0');
-            pullCue.classList.remove('ready');
+            pullCue.classList.remove('is-visible', 'ready');
         }
         syncHomeFoot();
         if (shouldAdvance) {
@@ -498,12 +777,39 @@ function bootstrap() {
         }
         if (!deck || photosScene?.isViewerOpen())
             return;
+        if (e.key === 'PageDown' ||
+            e.key === 'PageUp' ||
+            e.key === 'ArrowDown' ||
+            e.key === 'ArrowUp') {
+            const dir = e.key === 'PageDown' || e.key === 'ArrowDown' ? 1 : -1;
+            const isPage = e.key === 'PageDown' || e.key === 'PageUp';
+            const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
+            if (!isModalFocused && current === MUSIC_PAGE_INDEX && cassetteScene?.isRackScrollable()) {
+                e.preventDefault();
+                cassetteScene.scrollGridByRows(dir * (isPage ? 4 : 1));
+                return;
+            }
+            const target = isModalFocused
+                ? Array.from(document.querySelectorAll('[data-story-scroll], .story-reader, .story-modal, .me-reader')).find((el) => el.clientHeight > 120 && el.scrollHeight > el.clientHeight + 4) ?? null
+                : (panels[current] ?? null);
+            if (target && target.scrollHeight > target.clientHeight + 2) {
+                e.preventDefault();
+                const step = isPage ? Math.round(target.clientHeight * 0.85) : e.repeat ? 64 : 140;
+                target.scrollBy({
+                    top: dir * step,
+                    behavior: e.repeat ? 'auto' : 'smooth',
+                });
+            }
+            return;
+        }
+        if (isModalFocused)
+            return;
         const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
-        if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        if (e.key === 'ArrowRight') {
             e.preventDefault();
             goToPage(current + 1);
         }
-        if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        if (e.key === 'ArrowLeft') {
             e.preventDefault();
             goToPage(current - 1);
         }
@@ -555,8 +861,16 @@ function bootstrap() {
     let scrubTargetPointerNorm = 0;
     let scrubPosNorm = 0;
     let scrubberDirty = true;
+    let scrubberActive = false;
     const cavaRaw = new Float32Array(TICK_COUNT);
     const cavaBars = new Float32Array(TICK_COUNT);
+    const lastTickScale = new Int16Array(TICK_COUNT).fill(-1);
+    const lastTickAlpha = new Int16Array(TICK_COUNT).fill(-1);
+    const lastTickAccent = new Uint8Array(TICK_COUNT).fill(255);
+    let lastRackScrubNorm = -1;
+    function isMusicRackActive(pageIdx = getActivePageIndex()) {
+        return pageIdx === MUSIC_PAGE_INDEX && Boolean(cassetteScene?.isRackScrollable());
+    }
     function getActivePanelMaxScroll(panel) {
         return panel ? Math.max(0, panel.scrollHeight - panel.clientHeight) : 0;
     }
@@ -565,15 +879,19 @@ function bootstrap() {
     }
     function syncScrubberMode() {
         const active = getActivePageIndex();
-        const compact = !isPanelScrollable(panels[active]);
+        const compact = !isMusicRackActive(active) && !isPanelScrollable(panels[active]);
         scrubberEl?.classList.toggle('is-compact', compact);
         if (compact !== scrubIsCompact) {
             scrubIsCompact = compact;
             scrubberDirty = true;
         }
     }
+    syncScrubberHook = syncScrubberMode;
     function getIdleScrubNorm() {
         const active = getActivePageIndex();
+        if (isMusicRackActive(active)) {
+            return cassetteScene?.getRackScrollNorm() ?? 0;
+        }
         const panel = panels[active];
         const maxScroll = getActivePanelMaxScroll(panel);
         if (panel && maxScroll > 2) {
@@ -589,6 +907,11 @@ function bootstrap() {
         scrubTargetPointerNorm = norm;
         scrubberDirty = true;
         const canPullNext = scrubActivePage < PAGE_KEYS.length - 1;
+        if (isMusicRackActive(scrubActivePage)) {
+            cassetteScene?.setRackScrollNorm(norm);
+            lastRackScrubNorm = norm;
+            return;
+        }
         if (scrubHasScroll) {
             const panel = panels[scrubActivePage];
             const maxScroll = getActivePanelMaxScroll(panel);
@@ -637,7 +960,7 @@ function bootstrap() {
             scrubberEl.setPointerCapture(e.pointerId);
             resetMouseTracking(true);
             scrubActivePage = getActivePageIndex();
-            scrubHasScroll = isPanelScrollable(panels[scrubActivePage]);
+            scrubHasScroll = isMusicRackActive(scrubActivePage) || isPanelScrollable(panels[scrubActivePage]);
             scrubStartY = e.clientY;
             scrubBottomAnchorY = null;
             const rect = scrubberEl.getBoundingClientRect();
@@ -672,6 +995,19 @@ function bootstrap() {
         };
         scrubberEl.addEventListener('pointerup', finishScrub);
         scrubberEl.addEventListener('pointercancel', finishScrub);
+        window.addEventListener('blur', () => {
+            if (!isScrubbing)
+                return;
+            isScrubbing = false;
+            isPointerDown = false;
+            scrubPointerId = -1;
+            scrubBottomAnchorY = null;
+            scrubTargetExpand = 0;
+            scrubberDirty = true;
+            if (rawPull > 0 || pullingPanel) {
+                releasePull(true);
+            }
+        });
     }
     const panelResizeObserver = typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(() => {
@@ -696,6 +1032,7 @@ function bootstrap() {
             const prev = panelLastScrollTop.get(panel) ?? top;
             const delta = top - prev;
             panelLastScrollTop.set(panel, top);
+            pendingPanelScrollPx += Math.abs(delta);
             if (top <= 24) {
                 if (headerScrollHidden) {
                     headerScrollHidden = false;
@@ -784,6 +1121,7 @@ function bootstrap() {
         lastPageProgress = pageProgress;
         syncMusicPageLifecycle();
         syncScrubberMode();
+        syncBgLoopPolicy();
         scrubberDirty = true;
     }, { passive: true });
     window.addEventListener('wheel', (e) => {
@@ -932,14 +1270,17 @@ function bootstrap() {
         applyTranslations(currentLang);
         syncDynamicLabels();
         syncHeaderAudioUI(audio.getState());
+        renderMusicShelves(playlist.getTracks());
         langSwirlDir = -langSwirlDir;
         window.triggerSwirl?.(langSwirlDir * 1.15);
     });
     let targetHuePhase = 0;
     let currentHuePhase = 0;
     let targetDistortion = 0;
-    let lastScrollY = window.scrollY;
+    let lastSentDistortion = -1;
+    let pendingPanelScrollPx = 0;
     let lastTime = performance.now();
+    let tickRafId = 0;
     // Лёгкий отклик WebGL-фона при наведении на интерактивные строки списка и чипы контактов (только мышь)
     document.querySelectorAll('.ed-link, .contact-chip').forEach((row) => {
         row.addEventListener('pointerenter', (e) => {
@@ -1099,6 +1440,10 @@ function bootstrap() {
     }
     initGyroscope();
     function tick(now) {
+        if (document.hidden) {
+            tickRafId = 0;
+            return;
+        }
         const dt = Math.min(Math.max((now - lastTime) / 1000, 0), 0.1);
         lastTime = now;
         if (header) {
@@ -1184,6 +1529,13 @@ function bootstrap() {
         const cavaActive = hasAudioSpectrum || maxCava > 0.003;
         if (cavaActive)
             scrubberDirty = true;
+        if (isMusicRackActive()) {
+            const rackNorm = cassetteScene?.getRackScrollNorm() ?? 0;
+            if (Math.abs(rackNorm - lastRackScrubNorm) > 0.0005) {
+                lastRackScrubNorm = rackNorm;
+                scrubberDirty = true;
+            }
+        }
         if (scrubberEl && scrubberDirty) {
             const expandRate = scrubTargetExpand > scrubExpand ? 14 : 7.5;
             scrubExpand += (scrubTargetExpand - scrubExpand) * (1 - Math.exp(-expandRate * dt));
@@ -1201,6 +1553,11 @@ function bootstrap() {
                 scrubExpand = 0;
                 scrubCompactMix = targetCompact;
                 scrubPosNorm = targetPos;
+            }
+            const wantScrubberActive = !settling;
+            if (wantScrubberActive !== scrubberActive) {
+                scrubberActive = wantScrubberActive;
+                scrubberEl.classList.toggle('is-active', scrubberActive);
             }
             const denom = Math.max(1, TICK_COUNT - 1);
             for (let i = 0; i < scrubTicks.length; i++) {
@@ -1229,9 +1586,21 @@ function bootstrap() {
                 const compactExpandedAlpha = Math.min(0.92, 0.26 + ptrPeak * 0.54 + bar * 0.14);
                 const expandedAlpha = fullExpandedAlpha + (compactExpandedAlpha - fullExpandedAlpha) * scrubCompactMix;
                 const alpha = idleAlpha + (expandedAlpha - idleAlpha) * scrubExpand;
-                tickEl.style.transform = `scaleX(${scaleX.toFixed(3)})`;
-                tickEl.style.opacity = alpha.toFixed(3);
-                tickEl.classList.toggle('is-accent', (scrubExpand > 0.15 && ptrPeak > 0.35) || (scrubExpand <= 0.15 && bar > 0.52));
+                const qScale = Math.round(scaleX * 1000);
+                if (qScale !== lastTickScale[i]) {
+                    lastTickScale[i] = qScale;
+                    tickEl.style.transform = `scaleX(${(qScale / 1000).toFixed(3)})`;
+                }
+                const qAlpha = Math.round(alpha * 1000);
+                if (qAlpha !== lastTickAlpha[i]) {
+                    lastTickAlpha[i] = qAlpha;
+                    tickEl.style.opacity = (qAlpha / 1000).toFixed(3);
+                }
+                const qAccent = (scrubExpand > 0.15 && ptrPeak > 0.35) || (scrubExpand <= 0.15 && bar > 0.52) ? 1 : 0;
+                if (qAccent !== lastTickAccent[i]) {
+                    lastTickAccent[i] = qAccent;
+                    tickEl.classList.toggle('is-accent', qAccent === 1);
+                }
             }
             if (settling) {
                 scrubberDirty = false;
@@ -1241,9 +1610,11 @@ function bootstrap() {
         currentHuePhase += (targetHuePhase - currentHuePhase) * (1 - Math.exp(-HUE_SMOOTH * dt));
         const totalHue = currentHuePhase + pageProgress * 0.72;
         window.setHuePhase?.(totalHue);
-        updateAccentByPhase(activePalette.accentHue, totalHue, isDark);
-        const deltaY = Math.abs(window.scrollY - lastScrollY);
-        lastScrollY = window.scrollY;
+        const nextAccent = updateAccentByPhase(activePalette.accentHue, totalHue, isDark, now);
+        if (nextAccent)
+            cassetteScene?.setAccent(nextAccent);
+        const deltaY = pendingPanelScrollPx;
+        pendingPanelScrollPx = 0;
         const velocity = dt > 0 ? deltaY / dt : 0;
         const velocityTarget = Math.min(velocity * VELOCITY_SCALE, MAX_DISTORTION);
         if (velocityTarget > targetDistortion) {
@@ -1254,10 +1625,23 @@ function bootstrap() {
             if (targetDistortion < 0.0005)
                 targetDistortion = 0;
         }
-        window.setDistortion?.(targetDistortion);
-        requestAnimationFrame(tick);
+        if (targetDistortion !== lastSentDistortion) {
+            lastSentDistortion = targetDistortion;
+            window.setDistortion?.(targetDistortion);
+        }
+        tickRafId = requestAnimationFrame(tick);
     }
-    requestAnimationFrame(tick);
+    document.addEventListener('visibilitychange', () => {
+        syncBgLoopPolicy();
+        if (!document.hidden && tickRafId === 0) {
+            lastTime = performance.now();
+            tickRafId = requestAnimationFrame(tick);
+        }
+    });
+    syncBgLoopPolicy();
+    if (!document.hidden) {
+        tickRafId = requestAnimationFrame(tick);
+    }
 }
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', bootstrap);

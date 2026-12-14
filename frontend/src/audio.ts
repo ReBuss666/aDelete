@@ -23,11 +23,12 @@ export interface AudioState {
   scrubbing: boolean;
 }
 
-export type SfxKind = 'insert' | 'drop' | 'tick';
+export type SfxKind = 'insert' | 'drop' | 'case-open' | 'case-close' | 'tick' | 'scratch-up' | 'scratch-down';
 
 type AudioListener = (state: AudioState) => void;
 type MuffleMode = 'clean' | 'room' | 'deep';
 type ScrubMode = 'idle' | 'reverse' | 'forward';
+type StartMode = 'instant' | 'spinUp' | 'catch';
 
 interface MufflePreset {
   freq: number;
@@ -64,14 +65,22 @@ const MUFFLE_PRESETS: Record<MuffleMode, MufflePreset> = {
   deep: { freq: 380, q: 1.2, boostDb: 4.5, gain: 0.64 },
 };
 
-const TAPE_STOP_MS = 260;
-const SPIN_UP_MS = 280;
-const MIN_RATE = 0.07;
+const TAPE_STOP_MS = 2400;
+const TAPE_STOP_FADE_TAIL_SEC = 0.4;
+const SPIN_UP_MS = 2200;
+const SPIN_UP_GAIN_SEC = 0.22;
+const TAPE_CATCH_MS = 650;
+const TAPE_CATCH_START_RATE = 0.28;
+const SWITCH_WHIP_MS = 220;
+const SKIP_WIND_MS = 260;
+const SKIP_WIND_PEAK = 7.5;
+const MIN_RATE = 0.065;
 const MAX_FORWARD_RATE = 2.6;
 const REVERSE_SAMPLE_RATE = 22050;
 const SCRUB_DEADZONE = 0.1;
 const SYNTH_REWIND_FACTOR = 2.6;
 const MUTE_STORAGE_KEY = 'audioMuted';
+const BASS_WEIGHTS = [0.5, 1.0, 1.0, 1.0, 1.0, 0.6] as const;
 
 export function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -152,6 +161,7 @@ export class AudioController {
   private freqData: Uint8Array<ArrayBuffer> | null = null;
 
   private tracks: readonly Track[] = [];
+  private activeTag: string | null = null;
   private currentIndex = -1;
   private loaded = false;
   private wantsPlay = false;
@@ -164,6 +174,20 @@ export class AudioController {
   private tapeToken = 0;
   private expectedPauses = 0;
   private reversePrepTimer = 0;
+  private startHoldUntil = 0;
+  private startHoldTimer = 0;
+  private skipWindSpeed = 0;
+  private skipWindStart = 0;
+  private skipWindDir: -1 | 0 | 1 = 0;
+  private skipWindSeq = 0;
+  private progressScrubbing = false;
+  private disposed = false;
+  private readonly bandsOut: AudioBands = { bass: 0, mid: 0, high: 0, pulse: 0 };
+  private readonly skipImpulseOut: { seq: number; dir: -1 | 0 | 1; strength: number } = {
+    seq: 0,
+    dir: 0,
+    strength: 0,
+  };
   private removeUnlockListeners: (() => void) | null = null;
 
   private scrub: ScrubState | null = null;
@@ -175,12 +199,15 @@ export class AudioController {
   private midAvg = 0;
   private highAvg = 0;
   private spectrumScratch = new Float32Array(0);
+  private spectrumStartBins = new Uint16Array(0);
+  private spectrumEndBins = new Uint16Array(0);
+  private spectrumBinLen = 0;
   private readonly listeners = new Set<AudioListener>();
 
   constructor() {
     this.audio = new Audio();
     this.audio.crossOrigin = 'anonymous';
-    this.audio.preload = 'auto';
+    this.audio.preload = 'metadata';
     this.setPreservesPitch(false);
     this.muted = readStoredMute();
 
@@ -198,13 +225,13 @@ export class AudioController {
     });
 
     this.audio.addEventListener('playing', () => {
-      this.scheduleReversePrep();
+      // не качаем весь файл второй раз на старте — реверс подгрузится лениво в beginScrub()
     });
 
     this.audio.addEventListener('pause', () => {
       if (this.expectedPauses > 0) {
         this.expectedPauses--;
-      } else if (!this.scrub && this.engaged) {
+      } else if (!this.scrub && !this.progressScrubbing && this.engaged) {
         // Внешняя пауза (наушники, системный плеер)
         this.engaged = false;
         this.wantsPlay = false;
@@ -217,6 +244,11 @@ export class AudioController {
     this.audio.addEventListener('durationchange', () => this.emit());
 
     this.audio.addEventListener('ended', () => {
+      if (this.progressScrubbing) {
+        const d = this.getDuration();
+        if (d > 0) this.audio.currentTime = Math.max(0, d - 0.08);
+        return;
+      }
       if (this.tracks.length > 1) {
         this.next();
       } else {
@@ -279,6 +311,39 @@ export class AudioController {
     return this.audio.currentTime || 0;
   }
 
+  private triggerSkipWind(dir: 1 | -1): void {
+    this.skipWindDir = dir;
+    this.skipWindSpeed = dir * SKIP_WIND_PEAK;
+    this.skipWindStart = performance.now();
+    this.skipWindSeq++;
+  }
+
+  private clearSkipWind(): void {
+    this.skipWindSpeed = 0;
+    this.skipWindDir = 0;
+    this.skipWindStart = 0;
+  }
+
+  /** Текущий импульс скипа трека (~260мс) для упругого наклона кассеты в деке. */
+  public getSkipWindImpulse(): { seq: number; dir: -1 | 0 | 1; strength: number } {
+    this.skipImpulseOut.seq = this.skipWindSeq;
+    if (this.skipWindSpeed === 0) {
+      this.skipImpulseOut.dir = 0;
+      this.skipImpulseOut.strength = 0;
+      return this.skipImpulseOut;
+    }
+    const elapsed = performance.now() - this.skipWindStart;
+    if (elapsed >= 0 && elapsed < SKIP_WIND_MS) {
+      this.skipImpulseOut.dir = this.skipWindDir;
+      this.skipImpulseOut.strength = Math.pow(1 - elapsed / SKIP_WIND_MS, 1.35);
+      return this.skipImpulseOut;
+    }
+    this.clearSkipWind();
+    this.skipImpulseOut.dir = 0;
+    this.skipImpulseOut.strength = 0;
+    return this.skipImpulseOut;
+  }
+
   /** Линейная скорость ленты для визуала: 0 — стоп, 1 — норма, <0 — реверс, >1 — протяжка. */
   public getTapeSpeed(): number {
     const s = this.scrub;
@@ -286,6 +351,17 @@ export class AudioController {
       if (s.mode === 'reverse') return s.posRate;
       if (s.mode === 'forward') return this.currentRate;
     }
+    if (this.skipWindSpeed !== 0) {
+      const elapsed = performance.now() - this.skipWindStart;
+      if (elapsed >= 0 && elapsed < SKIP_WIND_MS) {
+        const k = elapsed / SKIP_WIND_MS;
+        const env = Math.pow(1 - k, 1.35);
+        const base = this.startHoldUntil > performance.now() || this.audio.paused ? 0 : this.currentRate;
+        return base + (this.skipWindSpeed - base) * env;
+      }
+      this.clearSkipWind();
+    }
+    if (this.startHoldUntil > performance.now()) return 0;
     if (this.audio.paused) return 0;
     return this.currentRate;
   }
@@ -300,9 +376,10 @@ export class AudioController {
 
   // ───────────────────────────── плейлист ─────────────────────────────
 
-  /** Первый вызов выбирает случайный стартовый трек (воспроизведение — после первого жеста). */
+  /** Первый вызов выбирает случайный стартовый трек; при переупорядочивании/шаффле сохраняет активный трек без сброса воспроизведения. */
   public setTracks(tracks: readonly Track[]): void {
     const isFirst = this.tracks.length === 0 && tracks.length > 0;
+    const activeSrc = this.currentIndex >= 0 ? this.tracks[this.currentIndex]?.src : undefined;
     this.tracks = tracks;
     this.loaded = true;
 
@@ -310,11 +387,38 @@ export class AudioController {
       const idx = Math.floor(Math.random() * tracks.length);
       this.loadIndex(idx);
       this.wantsPlay = true;
+    } else if (activeSrc) {
+      const newIdx = tracks.findIndex((t) => t.src === activeSrc);
+      this.currentIndex = newIdx >= 0 ? newIdx : tracks.length > 0 ? Math.min(this.currentIndex, tracks.length - 1) : -1;
     } else if (this.currentIndex >= tracks.length) {
-      this.currentIndex = -1;
+      this.currentIndex = tracks.length > 0 ? tracks.length - 1 : -1;
     }
     this.updateMediaSession();
     this.emit();
+  }
+
+  public setTagFilter(tag: string | null): void {
+    const normalized = tag && tag.trim().length > 0 ? tag.trim() : null;
+    this.activeTag = normalized;
+  }
+
+  private getNavigableIndices(): number[] {
+    const total = this.tracks.length;
+    if (total === 0) return [];
+    const tag = this.activeTag;
+    if (!tag) {
+      const all: number[] = [];
+      for (let i = 0; i < total; i++) all.push(i);
+      return all;
+    }
+    const filtered: number[] = [];
+    for (let i = 0; i < total; i++) {
+      if (this.tracks[i]?.tag === tag) filtered.push(i);
+    }
+    if (filtered.length > 0) return filtered;
+    const all: number[] = [];
+    for (let i = 0; i < total; i++) all.push(i);
+    return all;
   }
 
   /** Метаданные треков обновились (ID3 / обложки) — просто переслать подписчикам. */
@@ -325,14 +429,14 @@ export class AudioController {
 
   // ───────────────────────────── транспорт ─────────────────────────────
 
-  public play(): void {
+  public play(startDelayMs = 0): void {
     if (this.tracks.length === 0) return;
     if (this.currentIndex < 0) this.loadIndex(0);
     if (this.scrub) this.cancelScrub();
     this.wantsPlay = true;
     this.ensureGraph();
     this.resumeContext();
-    if (!this.engaged || this.audio.paused) this.startPlayback(true);
+    if (!this.engaged || this.audio.paused) this.startPlayback('spinUp', startDelayMs);
     this.emit();
   }
 
@@ -352,22 +456,72 @@ export class AudioController {
     this.togglePlay();
   }
 
-  public playIndex(index: number, autoplay = true): void {
+  public playIndex(index: number, autoplay = true, direction?: 1 | -1, startDelayMs = 0): void {
     const track = this.tracks[index];
     if (!track) return;
     if (this.scrub) this.cancelScrub();
+    this.progressScrubbing = false;
 
     if (index === this.currentIndex && this.audio.src) {
-      if (autoplay && !this.isPlaying) this.play();
+      if (autoplay && !this.isPlaying) this.play(startDelayMs);
       return;
     }
 
+    const dir: 1 | -1 = direction ?? (this.currentIndex < 0 || index >= this.currentIndex ? 1 : -1);
+    const prevIndex = this.currentIndex;
+    const wasAudible = !this.audio.paused && prevIndex >= 0 && Boolean(this.audio.src);
+
+    if (prevIndex >= 0 && startDelayMs === 0) {
+      this.triggerSkipWind(dir);
+    }
+
+    if (autoplay && wasAudible) {
+      this.ensureGraph();
+      this.resumeContext();
+      this.clearStartHold();
+      this.wantsPlay = true;
+      this.engaged = true;
+      this.currentIndex = index;
+      window.clearTimeout(this.reversePrepTimer);
+      const token = ++this.tapeToken;
+
+      this.playSfx(dir >= 0 ? 'scratch-up' : 'scratch-down');
+
+      const ctx = this.ctx;
+      const whipSec = SWITCH_WHIP_MS / 1000;
+      if (ctx && this.tapeGain) {
+        const now = ctx.currentTime;
+        rampParam(this.tapeGain.gain, 0, now, whipSec * 0.92, false);
+      }
+
+      const whipTarget = dir >= 0 ? 1.85 : 0.16;
+      this.animateRate(
+        this.currentRate,
+        whipTarget,
+        SWITCH_WHIP_MS,
+        token,
+        (k) => 1 - Math.pow(1 - k, 2.2),
+        () => {
+          if (token !== this.tapeToken) return;
+          this.pauseMediaSilently();
+          this.audio.src = track.src;
+          this.audio.currentTime = 0;
+          this.startPlayback('catch');
+        }
+      );
+
+      this.updateMediaSession();
+      this.emit();
+      return;
+    }
+
+    this.clearStartHold();
     this.loadIndex(index);
     if (autoplay) {
       this.wantsPlay = true;
       this.ensureGraph();
       this.resumeContext();
-      this.startPlayback(true);
+      this.startPlayback('catch', startDelayMs);
     } else {
       this.engaged = false;
     }
@@ -376,28 +530,42 @@ export class AudioController {
   }
 
   public next(): void {
-    if (this.tracks.length === 0) return;
-    const base = this.currentIndex < 0 ? -1 : this.currentIndex;
-    this.playIndex((base + 1) % this.tracks.length, true);
+    const nav = this.getNavigableIndices();
+    if (nav.length === 0) return;
+    const pos = nav.indexOf(this.currentIndex);
+    const nextIdx = nav[(pos + 1) % nav.length] ?? 0;
+    this.playIndex(nextIdx, true, 1);
   }
 
   public prev(): void {
-    if (this.tracks.length === 0) return;
+    const nav = this.getNavigableIndices();
+    if (nav.length === 0) return;
     if (this.getPosition() > 3 && this.currentIndex >= 0) {
       if (this.scrub) this.cancelScrub();
+      this.triggerSkipWind(-1);
       this.audio.currentTime = 0;
       if (!this.isPlaying) this.play();
       this.emit();
       return;
     }
-    const idx = this.currentIndex <= 0 ? this.tracks.length - 1 : this.currentIndex - 1;
-    this.playIndex(idx, true);
+    const pos = nav.indexOf(this.currentIndex);
+    const prevPos = pos <= 0 ? nav.length - 1 : pos - 1;
+    const prevIdx = nav[prevPos] ?? 0;
+    this.playIndex(prevIdx, true, -1);
+  }
+
+  public setProgressScrubbing(active: boolean): void {
+    this.progressScrubbing = active;
+    if (!active && this.wantsPlay && this.engaged && this.audio.paused) {
+      void this.audio.play().catch(() => { /* ignore */ });
+    }
   }
 
   public seek(ratio: number): void {
     const d = this.getDuration();
     if (d <= 0) return;
-    this.audio.currentTime = clamp(ratio, 0, 1) * d;
+    const maxTime = Math.max(0, d - 0.08);
+    this.audio.currentTime = clamp(clamp(ratio, 0, 1) * d, 0, maxTime);
     this.emit();
   }
 
@@ -456,23 +624,21 @@ export class AudioController {
       this.bassAvg *= 0.9;
       this.midAvg *= 0.9;
       this.highAvg *= 0.9;
-      return { bass: 0, mid: 0, high: 0, pulse: 0 };
+      this.bandsOut.bass = 0;
+      this.bandsOut.mid = 0;
+      this.bandsOut.high = 0;
+      this.bandsOut.pulse = 0;
+      return this.bandsOut;
     }
 
     this.analyser.getByteFrequencyData(this.freqData);
     const data = this.freqData;
     const len = data.length;
 
-    const clamp01 = (v: number): number => {
-      if (!Number.isFinite(v) || v <= 0) return 0;
-      return v >= 1 ? 1 : v;
-    };
-
-    const bassWeights = [0.5, 1.0, 1.0, 1.0, 1.0, 0.6];
     let bassSum = 0;
     let bassWeightSum = 0;
-    for (let i = 0; i < bassWeights.length && i < len; i++) {
-      const w = bassWeights[i] ?? 0;
+    for (let i = 0; i < BASS_WEIGHTS.length && i < len; i++) {
+      const w = BASS_WEIGHTS[i] ?? 0;
       bassSum += ((data[i] ?? 0) / 255) * w;
       bassWeightSum += w;
     }
@@ -498,12 +664,16 @@ export class AudioController {
     this.midAvg += (rawMid - this.midAvg) * 0.05;
     this.highAvg += (rawHigh - this.highAvg) * 0.06;
 
-    const pulse = clamp01((rawBass - this.bassAvg * 1.03) * 4.2);
-    const bass = clamp01(rawBass * 0.48 + clamp01((rawBass - this.bassAvg * 0.65) * 2.4) * 0.52);
-    const mid = clamp01(rawMid * 0.52 + clamp01((rawMid - this.midAvg * 0.68) * 2.2) * 0.48);
-    const high = clamp01(Math.pow(rawHigh, 1.1) * 0.6 + clamp01((rawHigh - this.highAvg * 0.7) * 2.0) * 0.4);
+    const pulse = clamp((rawBass - this.bassAvg * 1.03) * 4.2, 0, 1);
+    const bass = clamp(rawBass * 0.48 + clamp((rawBass - this.bassAvg * 0.65) * 2.4, 0, 1) * 0.52, 0, 1);
+    const mid = clamp(rawMid * 0.52 + clamp((rawMid - this.midAvg * 0.68) * 2.2, 0, 1) * 0.48, 0, 1);
+    const high = clamp(Math.pow(rawHigh, 1.1) * 0.6 + clamp((rawHigh - this.highAvg * 0.7) * 2.0, 0, 1) * 0.4, 0, 1);
 
-    return { bass, mid, high, pulse };
+    this.bandsOut.bass = Number.isFinite(bass) ? bass : 0;
+    this.bandsOut.mid = Number.isFinite(mid) ? mid : 0;
+    this.bandsOut.high = Number.isFinite(high) ? high : 0;
+    this.bandsOut.pulse = Number.isFinite(pulse) ? pulse : 0;
+    return this.bandsOut;
   }
 
   public fillSpectrumBars(out: Float32Array): boolean {
@@ -521,14 +691,25 @@ export class AudioController {
 
     const data = this.freqData;
     const len = data.length;
-    const minBin = 1;
-    const maxBin = Math.min(len - 1, 112);
-    const ratio = maxBin / minBin;
+    if (this.spectrumStartBins.length !== count || this.spectrumBinLen !== len) {
+      this.spectrumStartBins = new Uint16Array(count);
+      this.spectrumEndBins = new Uint16Array(count);
+      this.spectrumBinLen = len;
+      const minBin = 1;
+      const maxBin = Math.min(len - 1, 112);
+      const ratio = maxBin / minBin;
+      for (let b = 0; b < count; b++) {
+        const s = Math.floor(minBin * Math.pow(ratio, b / count));
+        const e = Math.min(len, Math.max(s + 1, Math.floor(minBin * Math.pow(ratio, (b + 1) / count))));
+        this.spectrumStartBins[b] = s;
+        this.spectrumEndBins[b] = e;
+      }
+    }
     const denom = Math.max(1, count - 1);
 
     for (let b = 0; b < count; b++) {
-      const startBin = Math.floor(minBin * Math.pow(ratio, b / count));
-      const endBin = Math.min(len, Math.max(startBin + 1, Math.floor(minBin * Math.pow(ratio, (b + 1) / count))));
+      const startBin = this.spectrumStartBins[b] ?? 1;
+      const endBin = this.spectrumEndBins[b] ?? startBin + 1;
 
       let maxVal = 0;
       let sumVal = 0;
@@ -565,6 +746,8 @@ export class AudioController {
     if (this.scrub || this.currentIndex < 0) return;
     this.ensureGraph();
     this.resumeContext();
+    this.clearStartHold();
+    this.clearSkipWind();
     this.tapeToken++; // отменяем незавершённый tape stop / spin-up
     this.setRate(1);
 
@@ -627,7 +810,7 @@ export class AudioController {
       this.stopReverseVoices(s);
       this.scrub = null;
       this.audio.currentTime = pos;
-      if (s.wasPlaying && this.wantsPlay) this.startPlayback(true);
+      if (s.wasPlaying && this.wantsPlay) this.startPlayback('catch');
     } else if (s.mode === 'forward') {
       this.scrub = null;
       const token = ++this.tapeToken;
@@ -644,6 +827,7 @@ export class AudioController {
   private cancelScrub(): void {
     const s = this.scrub;
     if (!s) return;
+    this.clearStartHold();
     if (s.mode === 'reverse') {
       const pos = this.virtualPos(s);
       this.stopReverseVoices(s);
@@ -844,10 +1028,12 @@ export class AudioController {
     const job = (async (): Promise<AudioBuffer | null> => {
       try {
         const res = await fetch(key);
-        if (!res.ok) return null;
+        if (!res.ok || this.disposed) return null;
         const data = await res.arrayBuffer();
+        if (this.disposed) return null;
         const decoder = new Offline(2, 1, REVERSE_SAMPLE_RATE);
         const buffer = await decoder.decodeAudioData(data);
+        if (this.disposed) return null;
         for (let c = 0; c < buffer.numberOfChannels; c++) {
           buffer.getChannelData(c).reverse();
         }
@@ -888,17 +1074,107 @@ export class AudioController {
   // ───────────────────────────── SFX ─────────────────────────────
 
   /** Короткий пластиковый щелчок, синтезированный Web Audio (уважает mute). */
-  public playSfx(kind: SfxKind): void {
+  public playSfx(kind: SfxKind, volume = 1): void {
     const ctx = this.ctx;
-    if (this.muted || !ctx || ctx.state !== 'running' || !this.sfxGain) return;
+    if (this.muted || !ctx || !this.sfxGain) return;
+    if (ctx.state !== 'running') {
+      void ctx.resume().then(() => {
+        if (!this.muted && this.ctx === ctx && ctx.state === 'running' && this.sfxGain) {
+          this.synthesizeSfx(ctx, kind, volume);
+        }
+      }).catch(() => { /* контекст ещё ждёт жеста */ });
+      return;
+    }
+    this.synthesizeSfx(ctx, kind, volume);
+  }
 
+  private synthesizeSfx(ctx: AudioContext, kind: SfxKind, volume = 1): void {
+    if (!this.sfxGain) return;
+
+    const vol = clamp(volume, 0.05, 1.5);
     const noise = this.getNoiseBuffer();
     const t0 = ctx.currentTime + 0.004;
+
+    if (kind === 'scratch-up' || kind === 'scratch-down') {
+      const up = kind === 'scratch-up';
+
+      // 1) Ленточный шорох-свип (bandpass noise sweep)
+      const nSrc = ctx.createBufferSource();
+      nSrc.buffer = noise;
+      const nBand = ctx.createBiquadFilter();
+      nBand.type = 'bandpass';
+      nBand.Q.value = 1.9;
+      nBand.frequency.setValueAtTime(up ? 1300 : 4000, t0);
+      nBand.frequency.exponentialRampToValueAtTime(up ? 4400 : 850, t0 + 0.19);
+      const nGain = ctx.createGain();
+      nGain.gain.setValueAtTime(0.0001, t0);
+      nGain.gain.linearRampToValueAtTime(0.18 * vol, t0 + 0.025);
+      nGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.21);
+      nSrc.connect(nBand);
+      nBand.connect(nGain);
+      nGain.connect(this.sfxGain);
+      nSrc.start(t0, Math.random() * 0.4, 0.24);
+      nSrc.addEventListener('ended', () => {
+        nSrc.disconnect();
+        nBand.disconnect();
+        nGain.disconnect();
+      });
+
+      // 2) Характерный deck-zip / tape-scratch свип
+      const zOsc = ctx.createOscillator();
+      zOsc.type = 'sawtooth';
+      zOsc.frequency.setValueAtTime(up ? 310 : 1350, t0);
+      zOsc.frequency.exponentialRampToValueAtTime(up ? 1480 : 240, t0 + 0.17);
+      const zFilter = ctx.createBiquadFilter();
+      zFilter.type = 'bandpass';
+      zFilter.Q.value = 2.6;
+      zFilter.frequency.setValueAtTime(up ? 720 : 2400, t0);
+      zFilter.frequency.exponentialRampToValueAtTime(up ? 2800 : 580, t0 + 0.17);
+      const zGain = ctx.createGain();
+      zGain.gain.setValueAtTime(0.0001, t0);
+      zGain.gain.linearRampToValueAtTime(0.085 * vol, t0 + 0.02);
+      zGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.185);
+      zOsc.connect(zFilter);
+      zFilter.connect(zGain);
+      zGain.connect(this.sfxGain);
+      zOsc.start(t0);
+      zOsc.stop(t0 + 0.2);
+      zOsc.addEventListener('ended', () => {
+        zOsc.disconnect();
+        zFilter.disconnect();
+        zGain.disconnect();
+      });
+
+      // 3) Начальный механический щелчок расцепления старой кассеты (фиксация новой — отдельным 'insert')
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      const freq = up ? 210 : 175;
+      osc.frequency.setValueAtTime(freq, t0);
+      osc.frequency.exponentialRampToValueAtTime(freq * 0.52, t0 + 0.05);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(Math.max(0.0001, 0.13 * vol), t0 + 0.003);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.06);
+      osc.connect(g);
+      g.connect(this.sfxGain);
+      osc.start(t0);
+      osc.stop(t0 + 0.07);
+      osc.addEventListener('ended', () => {
+        osc.disconnect();
+        g.disconnect();
+      });
+      return;
+    }
+
     const cfg = kind === 'insert'
-      ? { band: 2300, q: 1.6, peak: 0.22, decay: 0.045, thump: 190, thumpGain: 0.12, second: 0.055 }
+      ? { band: 2350, q: 1.65, peak: 0.22, decay: 0.042, thump: 195, thumpGain: 0.12, second: 0.042 }
       : kind === 'drop'
-        ? { band: 1500, q: 1.1, peak: 0.2, decay: 0.07, thump: 140, thumpGain: 0.16, second: 0.038 }
-        : { band: 3400, q: 2.2, peak: 0.1, decay: 0.025, thump: 260, thumpGain: 0.05, second: 0 };
+        ? { band: 1450, q: 1.1, peak: 0.15, decay: 0.055, thump: 135, thumpGain: 0.14, second: 0 }
+        : kind === 'case-open'
+          ? { band: 3100, q: 2.0, peak: 0.11, decay: 0.028, thump: 290, thumpGain: 0.045, second: 0 }
+          : kind === 'case-close'
+            ? { band: 2650, q: 1.75, peak: 0.23, decay: 0.038, thump: 225, thumpGain: 0.14, second: 0.026 }
+            : { band: 3400, q: 2.2, peak: 0.1, decay: 0.024, thump: 260, thumpGain: 0.05, second: 0 };
 
     const click = (at: number, scale: number): void => {
       const src = ctx.createBufferSource();
@@ -909,7 +1185,7 @@ export class AudioController {
       band.Q.value = cfg.q;
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.0001, at);
-      g.gain.exponentialRampToValueAtTime(cfg.peak * scale, at + 0.0025);
+      g.gain.exponentialRampToValueAtTime(Math.max(0.0001, cfg.peak * scale * vol), at + 0.0025);
       g.gain.exponentialRampToValueAtTime(0.0001, at + cfg.decay);
       src.connect(band);
       band.connect(g);
@@ -927,7 +1203,7 @@ export class AudioController {
       osc.frequency.exponentialRampToValueAtTime(cfg.thump * 0.55, at + 0.06);
       const og = ctx.createGain();
       og.gain.setValueAtTime(0.0001, at);
-      og.gain.exponentialRampToValueAtTime(cfg.thumpGain * scale, at + 0.004);
+      og.gain.exponentialRampToValueAtTime(Math.max(0.0001, cfg.thumpGain * scale * vol), at + 0.004);
       og.gain.exponentialRampToValueAtTime(0.0001, at + 0.075);
       osc.connect(og);
       og.connect(this.sfxGain as GainNode);
@@ -940,7 +1216,7 @@ export class AudioController {
     };
 
     click(t0, 1);
-    if (cfg.second > 0) click(t0 + cfg.second, 0.55);
+    if (cfg.second > 0) click(t0 + cfg.second, 0.5);
   }
 
   // ───────────────────────────── разблокировка ─────────────────────────────
@@ -953,7 +1229,7 @@ export class AudioController {
     this.ensureGraph();
     this.resumeContext();
     if (autoplay && this.wantsPlay && !this.engaged && this.currentIndex >= 0) {
-      this.startPlayback(true);
+      this.startPlayback('spinUp');
       this.emit();
     }
   }
@@ -1002,23 +1278,70 @@ export class AudioController {
     this.setRate(1);
   }
 
-  /** Запуск с разгоном мотора (playbackRate 0.07 → 1 без сохранения высоты тона). */
-  private startPlayback(spinUp: boolean): void {
+  private clearStartHold(): void {
+    window.clearTimeout(this.startHoldTimer);
+    this.startHoldTimer = 0;
+    this.startHoldUntil = 0;
+  }
+
+  /**
+   * Запуск воспроизведения:
+   * - `spinUp`: тяжёлый холодный разгон мотора (2.2с от 0.065 до 1.0, без скачка если перехватили торможение);
+   * - `catch`: живой подхват ленты после смены кассеты (~650мс от 0.28 до 1.0);
+   * - `instant`: мгновенный старт.
+   */
+  private startPlayback(mode: StartMode, delayMs = 0): void {
     if (this.currentIndex < 0) return;
+    this.clearStartHold();
     const token = ++this.tapeToken;
     this.engaged = true;
 
+    const wasPaused = this.audio.paused;
     const ctx = this.ctx;
+
+    let startRate = 1;
+    let rampMs = 0;
+    let gainFadeSec = 0.02;
+    let ease: (t: number) => number = (t) => 1 - Math.pow(1 - t, 2.2);
+
+    if (mode === 'spinUp') {
+      startRate = !wasPaused ? clamp(this.currentRate, MIN_RATE, 0.96) : MIN_RATE;
+      const frac = clamp((1 - startRate) / (1 - MIN_RATE), 0.12, 1);
+      rampMs = Math.round(SPIN_UP_MS * frac);
+      gainFadeSec = SPIN_UP_GAIN_SEC;
+      ease = (t) => 1 - Math.pow(1 - t, 2.2);
+    } else if (mode === 'catch') {
+      startRate = TAPE_CATCH_START_RATE;
+      rampMs = TAPE_CATCH_MS;
+      gainFadeSec = 0.08;
+      ease = (t) => 1 - Math.pow(1 - t, 2.5);
+    }
+
+    const effectiveDelayMs = delayMs > 0 && wasPaused && mode !== 'instant' && ctx && this.tapeGain ? delayMs : 0;
+
     if (ctx && this.tapeGain) {
       const t = ctx.currentTime;
-      if (spinUp) {
+      if (effectiveDelayMs > 0) {
+        const delaySec = effectiveDelayMs / 1000;
         rampParam(this.tapeGain.gain, 0, t, 0, false);
-        this.tapeGain.gain.linearRampToValueAtTime(1, t + (SPIN_UP_MS / 1000) * 0.85);
+        this.tapeGain.gain.setValueAtTime(0, t + delaySec);
+        this.tapeGain.gain.linearRampToValueAtTime(1, t + delaySec + gainFadeSec);
+      } else if (wasPaused && mode !== 'instant') {
+        rampParam(this.tapeGain.gain, 0, t, 0, false);
+        this.tapeGain.gain.linearRampToValueAtTime(1, t + gainFadeSec);
       } else {
-        rampParam(this.tapeGain.gain, 1, t, 0.02, false);
+        rampParam(this.tapeGain.gain, 1, t, gainFadeSec, false);
       }
     }
-    if (spinUp) this.setRate(MIN_RATE);
+
+    if (effectiveDelayMs > 0) {
+      this.setRate(MIN_RATE);
+      this.startHoldUntil = performance.now() + effectiveDelayMs;
+    } else if (mode !== 'instant') {
+      this.setRate(startRate);
+    } else {
+      this.setRate(1);
+    }
 
     let playPromise: Promise<void> | undefined;
     try {
@@ -1030,12 +1353,27 @@ export class AudioController {
     void Promise.resolve(playPromise).then(() => {
       if (token !== this.tapeToken) return;
       this.markUnlocked();
-      if (spinUp) {
-        // ease-out: мотор быстро набирает обороты и мягко выходит на номинал
-        this.animateRate(MIN_RATE, 1, SPIN_UP_MS, token, (t) => 1 - Math.pow(1 - t, 2.4));
+      if (effectiveDelayMs > 0) {
+        const remaining = Math.max(0, this.startHoldUntil - performance.now());
+        if (remaining > 8) {
+          this.startHoldTimer = window.setTimeout(() => {
+            if (token !== this.tapeToken) return;
+            this.startHoldTimer = 0;
+            this.startHoldUntil = 0;
+            this.setRate(startRate);
+            if (rampMs > 0) this.animateRate(startRate, 1, rampMs, token, ease);
+          }, remaining);
+          return;
+        }
+        this.startHoldUntil = 0;
+        this.setRate(startRate);
+      }
+      if (rampMs > 0) {
+        this.animateRate(startRate, 1, rampMs, token, ease);
       }
     }).catch(() => {
       if (token !== this.tapeToken) return;
+      this.clearStartHold();
       this.engaged = false;
       this.setRate(1);
       if (ctx && this.tapeGain) rampParam(this.tapeGain.gain, 1, ctx.currentTime, 0, false);
@@ -1054,8 +1392,10 @@ export class AudioController {
     });
   }
 
-  /** Tape Stop: замедление ленты за ~260 мс с проседанием громкости, затем пауза. */
+  /** Tape Stop: тяжёлое инерционное торможение ленты за 2.4с с удержанием громкости до последних ~400мс. */
   private tapeStop(): void {
+    this.clearStartHold();
+    this.clearSkipWind();
     const token = ++this.tapeToken;
     this.engaged = false;
 
@@ -1072,13 +1412,22 @@ export class AudioController {
 
     const dur = TAPE_STOP_MS / 1000;
     const t = ctx.currentTime;
-    rampParam(this.tapeGain.gain, 1, t, 0, false);
-    this.tapeGain.gain.setTargetAtTime(0, t + dur * 0.35, dur * 0.22);
+    const fadeStart = Math.max(0.05, dur - TAPE_STOP_FADE_TAIL_SEC);
+    rampParam(this.tapeGain.gain, 1, t, 0.02, false);
+    this.tapeGain.gain.setValueAtTime(1, t + fadeStart);
+    this.tapeGain.gain.linearRampToValueAtTime(0, t + dur);
 
-    this.animateRate(this.currentRate, MIN_RATE, TAPE_STOP_MS, token, (k) => k * k, () => {
-      this.pauseMediaSilently();
-      this.setRate(1);
-    });
+    this.animateRate(
+      this.currentRate,
+      MIN_RATE,
+      TAPE_STOP_MS,
+      token,
+      (k) => Math.pow(k, 1.35),
+      () => {
+        this.pauseMediaSilently();
+        this.setRate(1);
+      }
+    );
   }
 
   private pauseMediaSilently(): void {
@@ -1271,7 +1620,11 @@ export class AudioController {
   }
 
   public dispose(): void {
+    this.disposed = true;
     window.clearTimeout(this.reversePrepTimer);
+    this.clearStartHold();
+    this.clearSkipWind();
+    this.progressScrubbing = false;
     this.tapeToken++;
     if (this.scrub) this.cancelScrub();
     this.removeUnlockListeners?.();

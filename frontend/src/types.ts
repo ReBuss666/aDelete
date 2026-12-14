@@ -24,6 +24,9 @@ declare global {
       r3: number, g3: number, b3: number
     ) => void;
     setModalFocus?: (active: boolean) => void;
+    resizeGLCanvas?: () => void;
+    setBgPaused?: (paused: boolean) => void;
+    setBgTargetFps?: (fps: number) => void;
   }
 }
 

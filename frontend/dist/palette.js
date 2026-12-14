@@ -1,5 +1,7 @@
 const RAD_TO_DEG = 180 / Math.PI;
+const ACCENT_MIN_INTERVAL_MS = 95;
 let lastAppliedHue = Number.NaN;
+let lastAccentUpdateMs = -1e9;
 function hslToRgb(h, s, l) {
     const hue = ((h % 360) + 360) % 360;
     const sat = s / 100;
@@ -68,21 +70,26 @@ export function generatePearlPalette(isDark = false) {
 }
 export function applyPearlPalette(palette) {
     lastAppliedHue = Number.NaN;
+    lastAccentUpdateMs = -1e9;
     document.documentElement.style.setProperty('--bg-main', palette.cssBg);
     document.documentElement.style.setProperty('--accent', palette.cssAccent);
     const [c0, c1, c2, c3] = palette.colors;
     window.setPalette?.(c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2], c3[0], c3[1], c3[2]);
 }
-export function updateAccentByPhase(baseAccentHue, phaseRad, isDark) {
+export function updateAccentByPhase(baseAccentHue, phaseRad, isDark, nowMs = performance.now()) {
     const hue = (((baseAccentHue + phaseRad * RAD_TO_DEG) % 360) + 360) % 360;
-    const quantizedHue = Math.round(hue * 2) / 2;
-    if (quantizedHue === lastAppliedHue)
-        return;
+    const quantizedHue = (Math.round(hue / 2) * 2) % 360;
+    if (quantizedHue === lastAppliedHue || nowMs - lastAccentUpdateMs < ACCENT_MIN_INTERVAL_MS) {
+        return null;
+    }
     lastAppliedHue = quantizedHue;
+    lastAccentUpdateMs = nowMs;
     const light = isDark ? 72 : 34;
-    document.documentElement.style.setProperty('--accent', `hsl(${quantizedHue}, 62%, ${light}%)`);
+    const accentCss = `hsl(${quantizedHue}, 62%, ${light}%)`;
+    document.documentElement.style.setProperty('--accent', accentCss);
     const glitchLight = isDark ? 64 : 52;
     document.documentElement.style.setProperty('--glitch-a', `hsl(${(quantizedHue + 25) % 360}, 85%, ${glitchLight}%)`);
     document.documentElement.style.setProperty('--glitch-b', `hsl(${(quantizedHue + 205) % 360}, 85%, ${glitchLight}%)`);
+    return accentCss;
 }
 //# sourceMappingURL=palette.js.map

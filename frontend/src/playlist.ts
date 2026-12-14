@@ -3,11 +3,13 @@ import { fetchId3, parseFileName } from './id3.js';
 export type CoverSource = 'pending' | 'manifest' | 'id3' | 'generated';
 
 export interface Track {
-  readonly index: number;
+  index: number;
   readonly src: string;
   title: string;
   artist: string;
   album: string;
+  /** Необязательный тег полки/настроения из tracks.json (например, "Night", "Chill"). */
+  tag?: string;
   /** URL обложки: путь из манифеста, blob: из APIC или blob: процедурной графики. */
   cover: string;
   coverSource: CoverSource;
@@ -24,6 +26,7 @@ interface ManifestEntry {
   title?: string;
   artist?: string;
   cover?: string;
+  tag?: string;
 }
 
 interface TrackInternal extends Track {
@@ -32,7 +35,39 @@ interface TrackInternal extends Track {
 }
 
 export const DEFAULT_MANIFEST_URL = '../assets/music/tracks.json';
-const METADATA_CONCURRENCY = 3;
+const COVER_EXTS = ['webp', 'jpg', 'png'] as const;
+
+function extractBaseName(src: string): string {
+  const clean = src.split(/[?#]/)[0] ?? '';
+  const lastSlash = clean.lastIndexOf('/');
+  const encoded = lastSlash >= 0 ? clean.slice(lastSlash + 1) : clean;
+  let decoded = encoded;
+  try {
+    decoded = decodeURIComponent(encoded);
+  } catch {
+    decoded = encoded;
+  }
+  return decoded.replace(/\.[^.]+$/, '').trim();
+}
+
+async function probeLocalCover(src: string, signal: AbortSignal): Promise<string> {
+  if (/^(https?:|blob:|data:)/.test(src)) return '';
+  const base = extractBaseName(src);
+  if (!base) return '';
+
+  for (const ext of COVER_EXTS) {
+    if (signal.aborted) return '';
+    const candidate = resolveAssetPath(`covers/${base}.${ext}`);
+    try {
+      const res = await fetch(candidate, { method: 'HEAD', signal });
+      const ct = res.headers.get('content-type') ?? '';
+      if (res.ok && (!ct || ct.startsWith('image/'))) return candidate;
+    } catch {
+      // пробуем следующее расширение
+    }
+  }
+  return '';
+}
 
 function encodePathSegments(path: string): string {
   return path
@@ -80,6 +115,7 @@ function normalizeManifest(raw: unknown): ManifestEntry[] {
       title: optString(item.title),
       artist: optString(item.artist),
       cover: optString(item.cover),
+      tag: optString(item.tag),
     });
   }
   return out;
@@ -217,22 +253,12 @@ export function drawProceduralCover(
   ctx.restore();
 }
 
-function canvasToObjectUrl(canvas: HTMLCanvasElement): Promise<string> {
-  return new Promise((resolve) => {
-    if (typeof canvas.toBlob !== 'function') {
-      resolve(canvas.toDataURL('image/png'));
-      return;
-    }
-    canvas.toBlob((blob) => {
-      resolve(blob ? URL.createObjectURL(blob) : canvas.toDataURL('image/png'));
-    }, 'image/png');
-  });
-}
-
 export class Playlist {
   private tracks: TrackInternal[] = [];
   private readonly listeners = new Set<PlaylistListener>();
   private readonly objectUrls = new Set<string>();
+  private readonly probedSrcs = new Set<string>();
+  private readonly inFlightProbes = new Map<string, Promise<void>>();
   private abort: AbortController | null = null;
   private loadedFlag = false;
 
@@ -273,8 +299,78 @@ export class Playlist {
     this.loadedFlag = true;
     this.emit(null);
 
-    void this.resolveAll(abort.signal);
+    // Обложки и ID3 проверяются лениво через ensureTrackCover() при попадании в видимый пул или активации трека
     return this.tracks;
+  }
+
+  /** Перемешивает треки алгоритмом Фишера — Йетса, гарантируя новый порядок при 2+ треках и возвращая новый массив. */
+  public shuffleTracks(): readonly Track[] {
+    const n = this.tracks.length;
+    if (n <= 1) return this.tracks;
+
+    const prevSrcs = this.tracks.map((t) => t.src);
+    const next = [...this.tracks];
+    for (let i = n - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const a = next[i];
+      const b = next[j];
+      if (a && b) {
+        next[i] = b;
+        next[j] = a;
+      }
+    }
+
+    if (next.every((t, i) => t.src === prevSrcs[i])) {
+      const first = next[0];
+      const second = next[1];
+      if (first && second) {
+        next[0] = second;
+        next[1] = first;
+      }
+    }
+
+    for (let i = 0; i < next.length; i++) {
+      const item = next[i];
+      if (item) item.index = i;
+    }
+
+    this.tracks = next;
+    this.emit(null);
+    return next;
+  }
+
+  /**
+   * Ленивая проверка обложки в `covers/` (и ID3 для `.mp3`) строго по требованию —
+   * с дедупликацией параллельных вызовов и кэшированием неудачных проверок.
+   */
+  public ensureTrackCover(track: Track | null | undefined): Promise<void> {
+    if (!track) return Promise.resolve();
+    const byIdx = this.tracks[track.index];
+    const internal = byIdx && byIdx.src === track.src
+      ? byIdx
+      : this.tracks.find((t) => t.src === track.src);
+    if (!internal || internal.metaReady || this.probedSrcs.has(internal.src)) {
+      return Promise.resolve();
+    }
+
+    const pending = this.inFlightProbes.get(internal.src);
+    if (pending) return pending;
+
+    const signal = this.abort?.signal;
+    if (!signal || signal.aborted) return Promise.resolve();
+
+    const job = this.resolveTrack(internal, signal)
+      .then(() => {
+        if (!signal.aborted) {
+          this.probedSrcs.add(internal.src);
+        }
+      })
+      .finally(() => {
+        this.inFlightProbes.delete(internal.src);
+      });
+
+    this.inFlightProbes.set(internal.src, job);
+    return job;
   }
 
   public dispose(): void {
@@ -287,6 +383,8 @@ export class Playlist {
   private releaseResources(): void {
     this.abort?.abort();
     this.abort = null;
+    this.probedSrcs.clear();
+    this.inFlightProbes.clear();
     this.objectUrls.forEach((url) => URL.revokeObjectURL(url));
     this.objectUrls.clear();
   }
@@ -302,6 +400,7 @@ export class Playlist {
       title,
       artist,
       album: '',
+      ...(entry.tag !== undefined ? { tag: entry.tag } : {}),
       cover,
       coverSource: cover ? 'manifest' : 'pending',
       hue: hashString(`${artist}\u2014${title}`) % 360,
@@ -311,18 +410,26 @@ export class Playlist {
     };
   }
 
-  private async resolveAll(signal: AbortSignal): Promise<void> {
-    const queue = [...this.tracks];
-    const workers = Array.from({ length: Math.min(METADATA_CONCURRENCY, queue.length) }, async () => {
-      while (queue.length > 0 && !signal.aborted) {
-        const track = queue.shift();
-        if (track) await this.resolveTrack(track, signal);
-      }
-    });
-    await Promise.all(workers);
-  }
-
   private async resolveTrack(track: TrackInternal, signal: AbortSignal): Promise<void> {
+    if (!track.cover) {
+      const foundCover = await probeLocalCover(track.src, signal);
+      if (signal.aborted) return;
+      if (foundCover) {
+        track.cover = foundCover;
+        track.coverSource = 'manifest';
+      }
+    }
+
+    const isMp3 = /\.mp3(?:$|[?#])/i.test(track.src);
+    const hasAllMeta = track.lockedTitle && track.lockedArtist && track.cover.length > 0;
+
+    if (hasAllMeta || !isMp3) {
+      if (!track.cover) track.coverSource = 'generated';
+      track.metaReady = true;
+      this.emit(track);
+      return;
+    }
+
     let tags: Awaited<ReturnType<typeof fetchId3>> = null;
     try {
       tags = await fetchId3(track.src, signal);
@@ -346,29 +453,13 @@ export class Playlist {
     }
 
     if (!track.cover) {
-      const url = await this.generateCover(track);
-      if (signal.aborted) {
-        if (url.startsWith('blob:')) URL.revokeObjectURL(url);
-        return;
-      }
-      if (url.startsWith('blob:')) this.objectUrls.add(url);
-      track.cover = url;
+      // Процедурную обложку cassette3d.ts рисует напрямую через drawProceduralCover без лишнего PNG encode/decode
       track.coverSource = 'generated';
     }
 
     track.hue = hashString(`${track.artist}\u2014${track.title}`) % 360;
     track.metaReady = true;
     this.emit(track);
-  }
-
-  private async generateCover(track: Track): Promise<string> {
-    const canvas = document.createElement('canvas');
-    canvas.width = 512;
-    canvas.height = 512;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return '';
-    drawProceduralCover(ctx, 0, 0, 512, track.title, track.artist);
-    return canvasToObjectUrl(canvas);
   }
 
   private emit(changed: Track | null): void {

@@ -1,6 +1,41 @@
 import { fetchId3, parseFileName } from './id3.js';
 export const DEFAULT_MANIFEST_URL = '../assets/music/tracks.json';
-const METADATA_CONCURRENCY = 3;
+const COVER_EXTS = ['webp', 'jpg', 'png'];
+function extractBaseName(src) {
+    const clean = src.split(/[?#]/)[0] ?? '';
+    const lastSlash = clean.lastIndexOf('/');
+    const encoded = lastSlash >= 0 ? clean.slice(lastSlash + 1) : clean;
+    let decoded = encoded;
+    try {
+        decoded = decodeURIComponent(encoded);
+    }
+    catch {
+        decoded = encoded;
+    }
+    return decoded.replace(/\.[^.]+$/, '').trim();
+}
+async function probeLocalCover(src, signal) {
+    if (/^(https?:|blob:|data:)/.test(src))
+        return '';
+    const base = extractBaseName(src);
+    if (!base)
+        return '';
+    for (const ext of COVER_EXTS) {
+        if (signal.aborted)
+            return '';
+        const candidate = resolveAssetPath(`covers/${base}.${ext}`);
+        try {
+            const res = await fetch(candidate, { method: 'HEAD', signal });
+            const ct = res.headers.get('content-type') ?? '';
+            if (res.ok && (!ct || ct.startsWith('image/')))
+                return candidate;
+        }
+        catch {
+            // пробуем следующее расширение
+        }
+    }
+    return '';
+}
 function encodePathSegments(path) {
     return path
         .split('/')
@@ -49,6 +84,7 @@ function normalizeManifest(raw) {
             title: optString(item.title),
             artist: optString(item.artist),
             cover: optString(item.cover),
+            tag: optString(item.tag),
         });
     }
     return out;
@@ -176,21 +212,12 @@ export function drawProceduralCover(ctx, x, y, size, title, artist) {
     ctx.fillText(fitText(ctx, (artist || 'aDelete').toUpperCase(), 84 * u), x + 8 * u, y + 95.5 * u);
     ctx.restore();
 }
-function canvasToObjectUrl(canvas) {
-    return new Promise((resolve) => {
-        if (typeof canvas.toBlob !== 'function') {
-            resolve(canvas.toDataURL('image/png'));
-            return;
-        }
-        canvas.toBlob((blob) => {
-            resolve(blob ? URL.createObjectURL(blob) : canvas.toDataURL('image/png'));
-        }, 'image/png');
-    });
-}
 export class Playlist {
     tracks = [];
     listeners = new Set();
     objectUrls = new Set();
+    probedSrcs = new Set();
+    inFlightProbes = new Map();
     abort = null;
     loadedFlag = false;
     get loaded() {
@@ -228,8 +255,73 @@ export class Playlist {
             .filter((t) => t.src.length > 0);
         this.loadedFlag = true;
         this.emit(null);
-        void this.resolveAll(abort.signal);
+        // Обложки и ID3 проверяются лениво через ensureTrackCover() при попадании в видимый пул или активации трека
         return this.tracks;
+    }
+    /** Перемешивает треки алгоритмом Фишера — Йетса, гарантируя новый порядок при 2+ треках и возвращая новый массив. */
+    shuffleTracks() {
+        const n = this.tracks.length;
+        if (n <= 1)
+            return this.tracks;
+        const prevSrcs = this.tracks.map((t) => t.src);
+        const next = [...this.tracks];
+        for (let i = n - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            const a = next[i];
+            const b = next[j];
+            if (a && b) {
+                next[i] = b;
+                next[j] = a;
+            }
+        }
+        if (next.every((t, i) => t.src === prevSrcs[i])) {
+            const first = next[0];
+            const second = next[1];
+            if (first && second) {
+                next[0] = second;
+                next[1] = first;
+            }
+        }
+        for (let i = 0; i < next.length; i++) {
+            const item = next[i];
+            if (item)
+                item.index = i;
+        }
+        this.tracks = next;
+        this.emit(null);
+        return next;
+    }
+    /**
+     * Ленивая проверка обложки в `covers/` (и ID3 для `.mp3`) строго по требованию —
+     * с дедупликацией параллельных вызовов и кэшированием неудачных проверок.
+     */
+    ensureTrackCover(track) {
+        if (!track)
+            return Promise.resolve();
+        const byIdx = this.tracks[track.index];
+        const internal = byIdx && byIdx.src === track.src
+            ? byIdx
+            : this.tracks.find((t) => t.src === track.src);
+        if (!internal || internal.metaReady || this.probedSrcs.has(internal.src)) {
+            return Promise.resolve();
+        }
+        const pending = this.inFlightProbes.get(internal.src);
+        if (pending)
+            return pending;
+        const signal = this.abort?.signal;
+        if (!signal || signal.aborted)
+            return Promise.resolve();
+        const job = this.resolveTrack(internal, signal)
+            .then(() => {
+            if (!signal.aborted) {
+                this.probedSrcs.add(internal.src);
+            }
+        })
+            .finally(() => {
+            this.inFlightProbes.delete(internal.src);
+        });
+        this.inFlightProbes.set(internal.src, job);
+        return job;
     }
     dispose() {
         this.releaseResources();
@@ -240,6 +332,8 @@ export class Playlist {
     releaseResources() {
         this.abort?.abort();
         this.abort = null;
+        this.probedSrcs.clear();
+        this.inFlightProbes.clear();
         this.objectUrls.forEach((url) => URL.revokeObjectURL(url));
         this.objectUrls.clear();
     }
@@ -254,6 +348,7 @@ export class Playlist {
             title,
             artist,
             album: '',
+            ...(entry.tag !== undefined ? { tag: entry.tag } : {}),
             cover,
             coverSource: cover ? 'manifest' : 'pending',
             hue: hashString(`${artist}\u2014${title}`) % 360,
@@ -262,18 +357,25 @@ export class Playlist {
             lockedArtist: entry.artist !== undefined,
         };
     }
-    async resolveAll(signal) {
-        const queue = [...this.tracks];
-        const workers = Array.from({ length: Math.min(METADATA_CONCURRENCY, queue.length) }, async () => {
-            while (queue.length > 0 && !signal.aborted) {
-                const track = queue.shift();
-                if (track)
-                    await this.resolveTrack(track, signal);
-            }
-        });
-        await Promise.all(workers);
-    }
     async resolveTrack(track, signal) {
+        if (!track.cover) {
+            const foundCover = await probeLocalCover(track.src, signal);
+            if (signal.aborted)
+                return;
+            if (foundCover) {
+                track.cover = foundCover;
+                track.coverSource = 'manifest';
+            }
+        }
+        const isMp3 = /\.mp3(?:$|[?#])/i.test(track.src);
+        const hasAllMeta = track.lockedTitle && track.lockedArtist && track.cover.length > 0;
+        if (hasAllMeta || !isMp3) {
+            if (!track.cover)
+                track.coverSource = 'generated';
+            track.metaReady = true;
+            this.emit(track);
+            return;
+        }
         let tags = null;
         try {
             tags = await fetchId3(track.src, signal);
@@ -299,30 +401,12 @@ export class Playlist {
             track.coverSource = 'id3';
         }
         if (!track.cover) {
-            const url = await this.generateCover(track);
-            if (signal.aborted) {
-                if (url.startsWith('blob:'))
-                    URL.revokeObjectURL(url);
-                return;
-            }
-            if (url.startsWith('blob:'))
-                this.objectUrls.add(url);
-            track.cover = url;
+            // Процедурную обложку cassette3d.ts рисует напрямую через drawProceduralCover без лишнего PNG encode/decode
             track.coverSource = 'generated';
         }
         track.hue = hashString(`${track.artist}\u2014${track.title}`) % 360;
         track.metaReady = true;
         this.emit(track);
-    }
-    async generateCover(track) {
-        const canvas = document.createElement('canvas');
-        canvas.width = 512;
-        canvas.height = 512;
-        const ctx = canvas.getContext('2d');
-        if (!ctx)
-            return '';
-        drawProceduralCover(ctx, 0, 0, 512, track.title, track.artist);
-        return canvasToObjectUrl(canvas);
     }
     emit(changed) {
         this.listeners.forEach((fn) => fn(this.tracks, changed));

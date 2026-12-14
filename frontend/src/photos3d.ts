@@ -259,6 +259,17 @@ interface CardUniforms {
   uSheen: THREE.IUniform<THREE.Vector2>;
   uBackColor: THREE.IUniform<THREE.Color>;
   uBackInk: THREE.IUniform<THREE.Color>;
+  uFrameColor: THREE.IUniform<THREE.Color>;
+  uFrameRule: THREE.IUniform<THREE.Color>;
+  uFrameInk: THREE.IUniform<THREE.Color>;
+  uPhotoBounds: THREE.IUniform<THREE.Vector4>;
+  uPhotoCrop: THREE.IUniform<THREE.Vector4>;
+  uCaptionAtlas: THREE.IUniform<THREE.Texture>;
+  uCaptionSlot: THREE.IUniform<THREE.Vector2>;
+  uCaptionHalfTexel: THREE.IUniform<number>;
+  uCaptionAspect: THREE.IUniform<number>;
+  uFramed: THREE.IUniform<number>;
+  uQuality: THREE.IUniform<number>;
   uTime: THREE.IUniform<number>;
 }
 
@@ -270,9 +281,11 @@ interface PhotoCard {
   readonly uniforms: CardUniforms;
   placeholderCanvas: HTMLCanvasElement;
   placeholderTex: THREE.CanvasTexture;
-  loadedImage: HTMLImageElement | null;
-  loadedCanvas: HTMLCanvasElement | null;
-  loadedTex: THREE.CanvasTexture | null;
+  loadedTex: THREE.Texture | null;
+  pendingTex: THREE.Texture | null;
+  pendingAspect: number;
+  pendingBounds: THREE.Vector4;
+  pendingCrop: THREE.Vector4;
   aspect: number;
   baseW: number;
   baseH: number;
@@ -377,6 +390,17 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
   uniform vec2 uSheen;
   uniform vec3 uBackColor;
   uniform vec3 uBackInk;
+  uniform vec3 uFrameColor;
+  uniform vec3 uFrameRule;
+  uniform vec3 uFrameInk;
+  uniform vec4 uPhotoBounds;
+  uniform vec4 uPhotoCrop;
+  uniform sampler2D uCaptionAtlas;
+  uniform vec2 uCaptionSlot;
+  uniform float uCaptionHalfTexel;
+  uniform float uCaptionAspect;
+  uniform float uFramed;
+  uniform float uQuality;
   uniform float uHoverStrength;
 
   varying vec2 vUv;
@@ -394,8 +418,19 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
     return fract((p3.x + p3.y) * p3.z);
   }
 
-  vec3 samplePhoto(vec2 uv, vec2 motion, float defocus) {
+  vec3 samplePhoto(vec2 uv, vec2 motion, float defocus, vec2 uvMin, vec2 uvMax) {
     float speed = length(motion);
+    if (uQuality < 0.5) {
+      if (speed <= 0.0025) {
+        return texture2D(uMap, uv).rgb;
+      }
+      vec2 shift = motion * 0.45;
+      float r = texture2D(uMap, clamp(uv + shift, uvMin, uvMax)).r;
+      float g = texture2D(uMap, uv).g;
+      float b = texture2D(uMap, clamp(uv - shift, uvMin, uvMax)).b;
+      return vec3(r, g, b);
+    }
+
     if (speed < 0.00035 && defocus < 0.001) {
       return texture2D(uMap, uv).rgb;
     }
@@ -412,25 +447,37 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
     vec2 o4 = dir * 0.25 + vec2(-defocus * 0.5, defocus);
     vec2 o5 = dir * 0.5 + vec2(defocus * 0.7, defocus * 0.6);
 
-    acc.r += texture2D(uMap, clamp(uv + o1 + prism, 0.002, 0.998)).r * 0.16;
-    acc.r += texture2D(uMap, clamp(uv + o2 + prism * 0.5, 0.002, 0.998)).r * 0.24;
-    acc.r += texture2D(uMap, clamp(uv + o3, 0.002, 0.998)).r * 0.20;
-    acc.r += texture2D(uMap, clamp(uv + o4 + prism * 0.3, 0.002, 0.998)).r * 0.24;
-    acc.r += texture2D(uMap, clamp(uv + o5 + prism * 0.7, 0.002, 0.998)).r * 0.16;
+    acc.r += texture2D(uMap, clamp(uv + o1 + prism, uvMin, uvMax)).r * 0.16;
+    acc.r += texture2D(uMap, clamp(uv + o2 + prism * 0.5, uvMin, uvMax)).r * 0.24;
+    acc.r += texture2D(uMap, clamp(uv + o3, uvMin, uvMax)).r * 0.20;
+    acc.r += texture2D(uMap, clamp(uv + o4 + prism * 0.3, uvMin, uvMax)).r * 0.24;
+    acc.r += texture2D(uMap, clamp(uv + o5 + prism * 0.7, uvMin, uvMax)).r * 0.16;
 
-    acc.g += texture2D(uMap, clamp(uv + o1, 0.002, 0.998)).g * 0.16;
-    acc.g += texture2D(uMap, clamp(uv + o2, 0.002, 0.998)).g * 0.24;
-    acc.g += texture2D(uMap, clamp(uv + o3, 0.002, 0.998)).g * 0.20;
-    acc.g += texture2D(uMap, clamp(uv + o4, 0.002, 0.998)).g * 0.24;
-    acc.g += texture2D(uMap, clamp(uv + o5, 0.002, 0.998)).g * 0.16;
+    acc.g += texture2D(uMap, clamp(uv + o1, uvMin, uvMax)).g * 0.16;
+    acc.g += texture2D(uMap, clamp(uv + o2, uvMin, uvMax)).g * 0.24;
+    acc.g += texture2D(uMap, clamp(uv + o3, uvMin, uvMax)).g * 0.20;
+    acc.g += texture2D(uMap, clamp(uv + o4, uvMin, uvMax)).g * 0.24;
+    acc.g += texture2D(uMap, clamp(uv + o5, uvMin, uvMax)).g * 0.16;
 
-    acc.b += texture2D(uMap, clamp(uv + o1 - prism * 0.7, 0.002, 0.998)).b * 0.16;
-    acc.b += texture2D(uMap, clamp(uv + o2 - prism * 0.3, 0.002, 0.998)).b * 0.24;
-    acc.b += texture2D(uMap, clamp(uv + o3, 0.002, 0.998)).b * 0.20;
-    acc.b += texture2D(uMap, clamp(uv + o4 - prism * 0.5, 0.002, 0.998)).b * 0.24;
-    acc.b += texture2D(uMap, clamp(uv + o5 - prism, 0.002, 0.998)).b * 0.16;
+    acc.b += texture2D(uMap, clamp(uv + o1 - prism * 0.7, uvMin, uvMax)).b * 0.16;
+    acc.b += texture2D(uMap, clamp(uv + o2 - prism * 0.3, uvMin, uvMax)).b * 0.24;
+    acc.b += texture2D(uMap, clamp(uv + o3, uvMin, uvMax)).b * 0.20;
+    acc.b += texture2D(uMap, clamp(uv + o4 - prism * 0.5, uvMin, uvMax)).b * 0.24;
+    acc.b += texture2D(uMap, clamp(uv + o5 - prism, uvMin, uvMax)).b * 0.16;
 
     return acc;
+  }
+
+  vec3 applyPreviewLift(vec3 c, float focus) {
+    // В полёте и сетке (uFocus = 0) слегка высветляем тени и средние тона,
+    // а при открытии в лайтбоксе (uFocus -> 1) плавно возвращаем 100% оригинал
+    float previewAmt = 1.0 - clamp(focus, 0.0, 1.0);
+    if (previewAmt > 0.001) {
+      vec3 lifted = pow(max(c, vec3(0.0)), vec3(0.86)) * 1.18;
+      lifted = lifted / (1.0 + max(lifted - 0.85, vec3(0.0)) * 0.65);
+      return mix(c, lifted, previewAmt);
+    }
+    return c;
   }
 
   void main() {
@@ -447,15 +494,63 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
     vec3 color;
     if (gl_FrontFacing) {
       float defocus = uViewerDim * 0.012;
-      color = samplePhoto(vUv, uMotionVec, defocus);
+      if (uFramed > 0.5) {
+        vec2 winMinUv = uPhotoBounds.xy;
+        vec2 winMaxUv = uPhotoBounds.zw;
+        vec2 winSizeUv = max(winMaxUv - winMinUv, vec2(1e-4));
+        vec2 winCenter = ((winMinUv + winMaxUv) * 0.5 - 0.5) * uCardSize;
+        vec2 winHalf = winSizeUv * uCardSize * 0.5;
+        vec2 qWin = abs(localPos - winCenter) - winHalf;
+        float winSdf = length(max(qWin, 0.0)) + min(max(qWin.x, qWin.y), 0.0);
+        float aaWin = max(fwidth(winSdf), 0.0015);
+        float photoMask = 1.0 - smoothstep(-aaWin * 0.5, aaWin * 0.5, winSdf);
 
-      // В полёте и сетке (uFocus = 0) слегка высветляем тени и средние тона,
-      // а при открытии в лайтбоксе (uFocus -> 1) плавно возвращаем 100% оригинал
-      float previewAmt = 1.0 - clamp(uFocus, 0.0, 1.0);
-      if (previewAmt > 0.001) {
-        vec3 lifted = pow(max(color, vec3(0.0)), vec3(0.86)) * 1.18;
-        lifted = lifted / (1.0 + max(lifted - 0.85, vec3(0.0)) * 0.65);
-        color = mix(color, lifted, previewAmt);
+        vec3 photoCol = uFrameColor;
+        if (photoMask > 0.001) {
+          vec2 winUv = clamp((vUv - winMinUv) / winSizeUv, 0.0, 1.0);
+          vec2 cropMin = uPhotoCrop.xy;
+          vec2 cropSpan = uPhotoCrop.zw;
+          vec2 padUv = min(vec2(0.002), cropSpan * 0.01);
+          vec2 uvMin = cropMin + padUv;
+          vec2 uvMax = cropMin + cropSpan - padUv;
+          vec2 texUv = clamp(cropMin + winUv * cropSpan, uvMin, uvMax);
+          vec2 texMotion = (uMotionVec / winSizeUv) * cropSpan;
+          photoCol = samplePhoto(texUv, texMotion, defocus, uvMin, uvMax);
+          photoCol = applyPreviewLift(photoCol, uFocus);
+        }
+
+        color = mix(uFrameColor, photoCol, photoMask);
+
+        // Тонкие внутренний (вокруг снимка) и внешний (вдоль кромки паспарту) канты
+        float ruleHalfW = max(0.0032, aaWin * 0.55);
+        float innerRule = 1.0 - smoothstep(ruleHalfW - aaWin * 0.55, ruleHalfW + aaWin * 0.55, abs(winSdf));
+        float outerRuleHalfW = max(0.0032, aa * 0.55);
+        float outerRule = 1.0 - smoothstep(outerRuleHalfW - aa * 0.55, outerRuleHalfW + aa * 0.55, abs(sdf + 0.036));
+        color = mix(color, uFrameRule, max(innerRule, outerRule));
+
+        // Подпись на нижней полосе паспарту из общего атласа (цвет uFrameInk плавно интерполируется без перерисовки)
+        if (vUv.y < winMinUv.y && vUv.x > winMinUv.x && vUv.x < winMaxUv.x) {
+          float bandW = winSizeUv.x * uCardSize.x;
+          float stripH = winMinUv.y * uCardSize.y;
+          float bandH = min(bandW / max(uCaptionAspect, 1.0), stripH * 0.68);
+          float stripBottomY = -uCardSize.y * 0.5 + 0.036;
+          float stripTopY = (winMinUv.y - 0.5) * uCardSize.y;
+          float bandCenterY = mix(stripBottomY, stripTopY, 0.48);
+          float capVLocal = (localPos.y - (bandCenterY - bandH * 0.5)) / max(bandH, 1e-4);
+          if (capVLocal > 0.0 && capVLocal < 1.0) {
+            float capU = clamp((vUv.x - winMinUv.x) / winSizeUv.x, 0.0, 1.0);
+            float atlasV = clamp(
+              mix(uCaptionSlot.x, uCaptionSlot.y, capVLocal),
+              uCaptionSlot.x + uCaptionHalfTexel,
+              uCaptionSlot.y - uCaptionHalfTexel
+            );
+            float capAlpha = texture2D(uCaptionAtlas, vec2(capU, atlasV)).a;
+            color = mix(color, uFrameInk, capAlpha);
+          }
+        }
+      } else {
+        color = samplePhoto(vUv, uMotionVec, defocus, vec2(0.002), vec2(0.998));
+        color = applyPreviewLift(color, uFocus);
       }
 
       // Сатиновый блик баритовой фотобумаги (живо движется от мыши / гироскопа)
@@ -468,23 +563,23 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
       // Тонкий бумажный кант по периметру среза
       float rimMask = 1.0 - smoothstep(-aa * 2.5, -aa * 0.5, sdf + 0.022);
       color = mix(color, color + vec3(0.06), (1.0 - rimMask) * 0.35);
-    } else {
+} else {
       // Обратная сторона фотокарточки: плотная архивная подложка с микрозерном и штамп-рамкой
-      float grain = (hash12(gl_FragCoord.xy * 0.85) - 0.5) * 0.035;
+      float grain = (hash12(gl_FragCoord.xy * 0.85) - 0.5) * 0.08;
       vec2 innerQ = abs(localPos) - (uCardSize * 0.5 - vec2(0.28));
       float frameLine = 1.0 - smoothstep(0.0, 0.022, abs(max(innerQ.x, innerQ.y)));
       float diag = 1.0 - smoothstep(0.0, 0.016, abs((vUv.x - 0.5) * 0.25 + (vUv.y - 0.5)) - 0.001);
       vec3 lightDir = normalize(vec3(0.25, 0.45, 1.0));
       float shade = 0.9 + 0.1 * max(dot(n, lightDir), 0.0);
-      color = (uBackColor + grain) * shade;
+      color = uBackColor * (1.0 + grain) * shade;
       color = mix(color, uBackInk, (frameLine * 0.16 + diag * 0.05));
     }
 
-    // Затемнение и десатурация остальных карточек, когда одно фото открыто в режиме просмотра
+    // Мягкое затемнение и десатурация остальных карточек при открытом просмотре (без прозрачности)
     if (uViewerDim > 0.001) {
       float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-      color = mix(color, vec3(luma), uViewerDim * 0.45);
-      color *= mix(1.0, 0.18, uViewerDim);
+      color = mix(color, vec3(luma), uViewerDim * 0.35);
+      color *= mix(1.0, 0.52, uViewerDim);
     }
 
     // Линейный RGB -> sRGB (фиксит провал теней у ShaderMaterial)
@@ -495,10 +590,17 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
       step(vec3(0.0031308), color)
     );
 
-    float alpha = mask * uOpacity * mix(1.0, 0.22, uViewerDim);
+    float alpha = mask * uOpacity;
     gl_FragColor = vec4(color, alpha);
   }
 `;
+
+function detectMobileProfile(): boolean {
+  return (
+    (window.matchMedia?.('(pointer: coarse)').matches ?? false) ||
+    Math.min(window.innerWidth, window.innerHeight) < 768
+  );
+}
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -541,9 +643,10 @@ function drawPlaceholderPhoto(
   index: number,
   total: number,
   isDark: boolean,
-  aspect: number
+  aspect: number,
+  isMobile: boolean
 ): void {
-  const baseRes = 640;
+  const baseRes = isMobile ? 420 : 640;
   const w = aspect >= 1 ? baseRes : Math.round(baseRes * aspect);
   const h = aspect >= 1 ? Math.round(baseRes / aspect) : baseRes;
   if (canvas.width !== w || canvas.height !== h) {
@@ -554,11 +657,11 @@ function drawPlaceholderPhoto(
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
-  const paperStock = isDark ? '#f2f3f6' : '#141519';
-  const innerField = isDark ? '#e6e8ee' : '#1f2128';
-  const primaryInk = isDark ? '#111318' : '#f3f1eb';
-  const secondaryInk = isDark ? 'rgba(17, 19, 24, 0.58)' : 'rgba(243, 241, 235, 0.56)';
-  const ruleInk = isDark ? 'rgba(17, 19, 24, 0.15)' : 'rgba(243, 241, 235, 0.16)';
+  const paperStock = isDark ? '#141519' : '#f2f3f6';
+  const innerField = isDark ? '#1f2128' : '#e6e8ee';
+  const primaryInk = isDark ? '#f3f1eb' : '#111318';
+  const secondaryInk = isDark ? 'rgba(243, 241, 235, 0.56)' : 'rgba(17, 19, 24, 0.58)';
+  const ruleInk = isDark ? 'rgba(243, 241, 235, 0.16)' : 'rgba(17, 19, 24, 0.15)';
 
   ctx.fillStyle = paperStock;
   ctx.fillRect(0, 0, w, h);
@@ -653,85 +756,6 @@ function drawPlaceholderPhoto(
   ctx.fillText(`${item.camera.toUpperCase()} · ${item.date}`, w - pad, footY);
 }
 
-function drawFramedPhoto(
-  canvas: HTMLCanvasElement,
-  img: HTMLImageElement,
-  item: PhotoItem,
-  index: number,
-  total: number,
-  isDark: boolean
-): number {
-  const iw = img.naturalWidth || img.width || 1;
-  const ih = img.naturalHeight || img.height || 1;
-  const imgAspect = clamp(iw / ih, 0.55, 1.85);
-
-  const longEdge = 1280;
-  const frameW = imgAspect >= 1 ? longEdge : Math.round(longEdge * imgAspect);
-  const frameH = imgAspect >= 1 ? Math.round(longEdge / imgAspect) : longEdge;
-
-  const minSide = Math.min(frameW, frameH);
-  const pad = Math.round(minSide * 0.055);
-  const footerH = Math.round(minSide * 0.115);
-
-  const w = frameW + pad * 2;
-  const h = frameH + pad * 2 + footerH;
-  if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w;
-    canvas.height = h;
-  }
-
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return w / h;
-
-  const paperStock = isDark ? '#f2f3f6' : '#141519';
-  const secondaryInk = isDark ? 'rgba(17, 19, 24, 0.58)' : 'rgba(243, 241, 235, 0.56)';
-  const ruleInk = isDark ? 'rgba(17, 19, 24, 0.15)' : 'rgba(243, 241, 235, 0.16)';
-
-  ctx.fillStyle = paperStock;
-  ctx.fillRect(0, 0, w, h);
-
-  // Мягкий center-crop только если кадр сильно вытянут (> 1.85 или < 0.55)
-  const srcRatio = iw / ih;
-  let sx = 0;
-  let sy = 0;
-  let sw = iw;
-  let sh = ih;
-  if (srcRatio > imgAspect + 0.01) {
-    sw = ih * imgAspect;
-    sx = (iw - sw) * 0.5;
-  } else if (srcRatio < imgAspect - 0.01) {
-    sh = iw / imgAspect;
-    sy = (ih - sh) * 0.5;
-  }
-  ctx.drawImage(img, sx, sy, sw, sh, pad, pad, frameW, frameH);
-
-  // Внутренняя и внешняя тонкие рамки
-  ctx.strokeStyle = ruleInk;
-  ctx.lineWidth = 2;
-  ctx.strokeRect(pad, pad, frameW, frameH);
-  ctx.strokeRect(8, 8, w - 16, h - 16);
-
-  // Подпись на нижней полосе карточки
-  const footY = h - pad - Math.round(footerH * 0.28);
-  const fontSize = Math.round(minSide * 0.025);
-  ctx.fillStyle = secondaryInk;
-  ctx.font = `400 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
-  ctx.textBaseline = 'alphabetic';
-
-  const idxStr = String(index + 1).padStart(2, '0');
-  const totalStr = String(total).padStart(2, '0');
-  ctx.textAlign = 'left';
-  ctx.fillText((item.location || `№${idxStr} / ${totalStr}`).toUpperCase(), pad, footY);
-
-  const rightLabel = [item.camera, item.date].filter(Boolean).join(' · ').toUpperCase();
-  if (rightLabel) {
-    ctx.textAlign = 'right';
-    ctx.fillText(rightLabel, w - pad, footY);
-  }
-
-  return w / h;
-}
-
 export class PhotosScene {
   private readonly panel: HTMLElement;
   private readonly track: HTMLElement;
@@ -747,6 +771,7 @@ export class PhotosScene {
   private readonly sharedGeo: THREE.PlaneGeometry;
   private readonly anisotropy: number;
   private readonly reducedMotion: boolean;
+  private isMobile: boolean;
 
   private readonly cards: PhotoCard[] = [];
   private readonly cardMeshes: THREE.Mesh[] = [];
@@ -807,6 +832,8 @@ export class PhotosScene {
   private pointerSpeedNorm = 0;
   private hoverDirty = false;
   private hoveredIndex = -1;
+  private touchActive = false;
+  private lastHoverRaycastMs = -1e9;
   private cursor = '';
 
   // Просмотр открытой фотографии
@@ -836,8 +863,43 @@ export class PhotosScene {
   private readonly tmpVec = new THREE.Vector3();
   private readonly tmpVec2 = new THREE.Vector3();
   private readonly invQuat = new THREE.Quaternion();
-  private readonly backColor = new THREE.Color(0x1a1c23);
-  private readonly backInk = new THREE.Color(0xf2f0ea);
+  private readonly morphOut = { scale: 1, archBend: 0, gridWeight: 0 };
+  private readonly rayHits: THREE.Intersection[] = [];
+  private readonly pickOut: { index: number; uv: THREE.Vector2 | null } = { index: -1, uv: null };
+  private readonly currentBackColor = new THREE.Color(0xe7e9ef);
+  private readonly targetBackColor = new THREE.Color(0xe7e9ef);
+  private readonly currentBackInk = new THREE.Color(0x16181f);
+  private readonly targetBackInk = new THREE.Color(0x16181f);
+  private readonly currentFrameColor = new THREE.Color(0xf2f3f6);
+  private readonly targetFrameColor = new THREE.Color(0xf2f3f6);
+  private readonly currentFrameRule = new THREE.Color(0xd0d1d5);
+  private readonly targetFrameRule = new THREE.Color(0xd0d1d5);
+  private readonly currentFrameInk = new THREE.Color(0x6f7075);
+  private readonly targetFrameInk = new THREE.Color(0x6f7075);
+  private themeInitialized = false;
+
+  // Общий компактный атлас подписей на нижней полосе паспарту (рисуется 1 раз, цвет задаётся uFrameInk)
+  private readonly captionAtlasCanvas = document.createElement('canvas');
+  private captionAtlasTex: THREE.CanvasTexture;
+  private captionAtlasAspect = 768 / 56;
+
+  // Фоновый прогрев GPU и поэтапная заливка текстур (1 текстура/кадр)
+  private readonly uploadQueue: PhotoCard[] = [];
+  private uploadRafId = 0;
+  private prewarmId = 0;
+  private prewarmUsedIdle = false;
+  private shaderCompiled = false;
+  private loadGeneration = 0;
+
+  // Кэш экранных координат HUD лайтбокса и таймер мягкого авто-растворения
+  private lastHudCloseX = Number.NaN;
+  private lastHudCloseY = Number.NaN;
+  private lastHudMetaX = Number.NaN;
+  private lastHudMetaY = Number.NaN;
+  private hudIdleTimer = 0;
+  private hudHovering = false;
+  private lastWakeClientX = -1;
+  private lastWakeClientY = -1;
 
   constructor(options: PhotosSceneOptions) {
     this.panel = options.panel;
@@ -847,35 +909,59 @@ export class PhotosScene {
     this.viewerHud = options.viewerHud ?? null;
     this.onViewerChange = options.onViewerChange;
     this.reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    this.isMobile = detectMobileProfile();
 
     this.renderer = new THREE.WebGLRenderer({
       alpha: true,
-      antialias: true,
+      antialias: !this.isMobile,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.15 : 1.5));
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+    this.anisotropy = this.isMobile ? 1 : Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
 
     this.canvas = this.renderer.domElement;
     this.canvas.className = 'photos-canvas';
     this.canvas.setAttribute('aria-hidden', 'true');
     this.stage.prepend(this.canvas);
 
-    this.sharedGeo = new THREE.PlaneGeometry(1, 1, 16, 16);
+    this.captionAtlasCanvas.width = 4;
+    this.captionAtlasCanvas.height = 4;
+    this.captionAtlasTex = new THREE.CanvasTexture(this.captionAtlasCanvas);
+    this.captionAtlasTex.colorSpace = THREE.NoColorSpace;
+    this.captionAtlasTex.generateMipmaps = false;
+    this.captionAtlasTex.minFilter = THREE.LinearFilter;
+    this.captionAtlasTex.magFilter = THREE.LinearFilter;
+    this.captionAtlasTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.captionAtlasTex.wrapT = THREE.ClampToEdgeWrapping;
+
+    this.sharedGeo = this.isMobile
+      ? new THREE.PlaneGeometry(1, 1, 8, 8)
+      : new THREE.PlaneGeometry(1, 1, 16, 16);
     this.initCards(PHOTOS_DATA);
     void this.loadManifest();
+    this.schedulePrewarm();
 
     this.panel.addEventListener('scroll', this.onPanelScroll, { passive: true });
     this.canvas.addEventListener('pointerdown', this.onPointerDown);
     this.canvas.addEventListener('pointermove', this.onPointerMove);
     this.canvas.addEventListener('pointerup', this.onPointerUp);
+    this.canvas.addEventListener('pointercancel', this.onPointerCancel);
     this.canvas.addEventListener('pointerleave', this.onPointerLeave);
+    this.canvas.addEventListener('touchstart', this.onTouchStart, { passive: true });
+    this.canvas.addEventListener('touchmove', this.onTouchMove, { passive: true });
+    this.canvas.addEventListener('touchend', this.onTouchEnd, { passive: true });
+    this.canvas.addEventListener('touchcancel', this.onTouchEnd, { passive: true });
     this.canvas.addEventListener('webglcontextlost', this.onContextLost);
     window.addEventListener('pointermove', this.onWindowPointerMove, { passive: true });
+    window.addEventListener('blur', this.onWindowBlur);
     document.addEventListener('visibilitychange', this.onVisibilityChange);
     this.viewerHud?.closeBtn.addEventListener('click', this.onCloseClick);
+    this.viewerHud?.closeBtn.addEventListener('pointerenter', this.onHudPointerEnter);
+    this.viewerHud?.closeBtn.addEventListener('pointerleave', this.onHudPointerLeave);
+    this.viewerHud?.metaWrap.addEventListener('pointerenter', this.onHudPointerEnter);
+    this.viewerHud?.metaWrap.addEventListener('pointerleave', this.onHudPointerLeave);
 
     this.resizeObserver = new ResizeObserver(() => {
       this.layoutPending = true;
@@ -906,31 +992,31 @@ export class PhotosScene {
 
   public setTheme(isDark: boolean): void {
     this.isDark = isDark;
-    this.backColor.set(isDark ? 0xe7e9ef : 0x1a1c23);
-    this.backInk.set(isDark ? 0x16181f : 0xf2f0ea);
+    this.targetBackColor.set(isDark ? 0x1a1c23 : 0xe7e9ef);
+    this.targetBackInk.set(isDark ? 0xf2f0ea : 0x16181f);
+    this.targetFrameColor.set(isDark ? 0x141519 : 0xf2f3f6);
+    this.targetFrameRule.set(isDark ? 0x38383b : 0xd0d1d5);
+    this.targetFrameInk.set(isDark ? 0x929190 : 0x6f7075);
+
+    if (!this.themeInitialized || !this.running) {
+      this.currentBackColor.copy(this.targetBackColor);
+      this.currentBackInk.copy(this.targetBackInk);
+      this.currentFrameColor.copy(this.targetFrameColor);
+      this.currentFrameRule.copy(this.targetFrameRule);
+      this.currentFrameInk.copy(this.targetFrameInk);
+      this.themeInitialized = true;
+    }
 
     for (const card of this.cards) {
-      card.uniforms.uBackColor.value.copy(this.backColor);
-      card.uniforms.uBackInk.value.copy(this.backInk);
-
-      if (card.loadedImage && card.loadedCanvas && card.loadedTex) {
-        drawFramedPhoto(
-          card.loadedCanvas,
-          card.loadedImage,
-          card.item,
-          card.index,
-          this.cards.length,
-          this.isDark
-        );
-        card.loadedTex.needsUpdate = true;
-      } else {
+      if (!card.loadedTex && !card.pendingTex) {
         drawPlaceholderPhoto(
           card.placeholderCanvas,
           card.item,
           card.index,
           this.cards.length,
           this.isDark,
-          card.aspect
+          card.aspect,
+          this.isMobile
         );
         card.placeholderTex.needsUpdate = true;
       }
@@ -959,6 +1045,7 @@ export class PhotosScene {
     if (this.selectedIndex < 0) return;
     this.selectedIndex = -1;
     this.panel.classList.remove('is-viewer-locked');
+    this.clearViewerHudIdle();
     this.viewerHud?.root.classList.remove('is-open');
     this.onViewerChange?.(false);
   }
@@ -969,27 +1056,42 @@ export class PhotosScene {
     if (this.selectedIndex >= 0) this.closeViewer();
     this.renderer.setAnimationLoop(null);
     this.running = false;
+    this.cancelBackgroundQueues();
+    this.loadGeneration++;
     this.resizeObserver.disconnect();
 
     this.panel.removeEventListener('scroll', this.onPanelScroll);
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     this.canvas.removeEventListener('pointermove', this.onPointerMove);
     this.canvas.removeEventListener('pointerup', this.onPointerUp);
+    this.canvas.removeEventListener('pointercancel', this.onPointerCancel);
     this.canvas.removeEventListener('pointerleave', this.onPointerLeave);
+    this.canvas.removeEventListener('touchstart', this.onTouchStart);
+    this.canvas.removeEventListener('touchmove', this.onTouchMove);
+    this.canvas.removeEventListener('touchend', this.onTouchEnd);
+    this.canvas.removeEventListener('touchcancel', this.onTouchEnd);
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
     window.removeEventListener('pointermove', this.onWindowPointerMove);
+    window.removeEventListener('blur', this.onWindowBlur);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    this.clearViewerHudIdle();
     this.viewerHud?.closeBtn.removeEventListener('click', this.onCloseClick);
+    this.viewerHud?.closeBtn.removeEventListener('pointerenter', this.onHudPointerEnter);
+    this.viewerHud?.closeBtn.removeEventListener('pointerleave', this.onHudPointerLeave);
+    this.viewerHud?.metaWrap.removeEventListener('pointerenter', this.onHudPointerEnter);
+    this.viewerHud?.metaWrap.removeEventListener('pointerleave', this.onHudPointerLeave);
 
     for (const card of this.cards) {
       this.scene.remove(card.mesh);
       card.placeholderTex.dispose();
-      card.loadedTex?.dispose();
+      this.disposeTextureWithBitmap(card.loadedTex);
+      this.disposeTextureWithBitmap(card.pendingTex);
       card.mat.dispose();
     }
     this.cards.length = 0;
     this.cardMeshes.length = 0;
     this.meshToCard.clear();
+    this.captionAtlasTex.dispose();
     this.sharedGeo.dispose();
     this.renderer.dispose();
     this.canvas.remove();
@@ -998,7 +1100,13 @@ export class PhotosScene {
   // ───────────────────────────── инициализация карточек ─────────────────────────────
 
   private initCards(items: readonly PhotoItem[] = PHOTOS_DATA): void {
+    const gen = this.loadGeneration;
     const total = items.length;
+    const slotH = 64;
+    const slotPadY = 10;
+    const atlasH = slotH * Math.max(1, total);
+    const halfTexel = 0.5 / atlasH;
+    this.buildCaptionAtlas(items, slotH, slotPadY);
 
     const heroCols = Math.max(1, Math.ceil(Math.sqrt(total * 1.33)));
     const heroRows = Math.max(1, Math.ceil(total / heroCols));
@@ -1016,10 +1124,13 @@ export class PhotosScene {
       const dims = computeCardDims(aspect);
 
       const placeholderCanvas = document.createElement('canvas');
-      drawPlaceholderPhoto(placeholderCanvas, item, index, total, this.isDark, aspect);
+      drawPlaceholderPhoto(placeholderCanvas, item, index, total, this.isDark, aspect, this.isMobile);
       const placeholderTex = new THREE.CanvasTexture(placeholderCanvas);
       placeholderTex.colorSpace = THREE.SRGBColorSpace;
       placeholderTex.anisotropy = this.anisotropy;
+
+      const vTop = 1 - (index * slotH + slotPadY) / atlasH;
+      const vBot = 1 - ((index + 1) * slotH - slotPadY) / atlasH;
 
       const uniforms: CardUniforms = {
         uMap: { value: placeholderTex },
@@ -1035,8 +1146,19 @@ export class PhotosScene {
         uViewerDim: { value: 0 },
         uFocus: { value: 0 },
         uSheen: { value: new THREE.Vector2() },
-        uBackColor: { value: this.backColor.clone() },
-        uBackInk: { value: this.backInk.clone() },
+        uBackColor: { value: this.currentBackColor },
+        uBackInk: { value: this.currentBackInk },
+        uFrameColor: { value: this.currentFrameColor },
+        uFrameRule: { value: this.currentFrameRule },
+        uFrameInk: { value: this.currentFrameInk },
+        uPhotoBounds: { value: new THREE.Vector4(0.06, 0.16, 0.94, 0.94) },
+        uPhotoCrop: { value: new THREE.Vector4(0, 0, 1, 1) },
+        uCaptionAtlas: { value: this.captionAtlasTex },
+        uCaptionSlot: { value: new THREE.Vector2(vBot, vTop) },
+        uCaptionHalfTexel: { value: halfTexel },
+        uCaptionAspect: { value: this.captionAtlasAspect },
+        uFramed: { value: 0 },
+        uQuality: { value: this.isMobile ? 0 : 1 },
         uTime: { value: 0 },
       };
 
@@ -1080,7 +1202,10 @@ export class PhotosScene {
         placeholderCanvas,
         placeholderTex,
         loadedTex: null,
-        loadedImage: null, loadedCanvas: null,
+        pendingTex: null,
+        pendingAspect: aspect,
+        pendingBounds: new THREE.Vector4(0.06, 0.16, 0.94, 0.94),
+        pendingCrop: new THREE.Vector4(0, 0, 1, 1),
         aspect,
         baseW: dims.w,
         baseH: dims.h,
@@ -1109,26 +1234,22 @@ export class PhotosScene {
     });
 
     void document.fonts?.ready.then(() => {
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.loadGeneration) return;
+      this.drawCaptionAtlasContent(items, slotH, slotPadY);
+      this.captionAtlasTex.needsUpdate = true;
+      if (this.shaderCompiled) {
+        this.renderer.initTexture(this.captionAtlasTex);
+      }
       for (const card of this.cards) {
-        if (card.loadedImage && card.loadedCanvas && card.loadedTex) {
-          drawFramedPhoto(
-            card.loadedCanvas,
-            card.loadedImage,
-            card.item,
-            card.index,
-            this.cards.length,
-            this.isDark
-          );
-          card.loadedTex.needsUpdate = true;
-        } else {
+        if (!card.loadedTex && !card.pendingTex) {
           drawPlaceholderPhoto(
             card.placeholderCanvas,
             card.item,
             card.index,
             this.cards.length,
             this.isDark,
-            card.aspect
+            card.aspect,
+            this.isMobile
           );
           card.placeholderTex.needsUpdate = true;
         }
@@ -1136,38 +1257,289 @@ export class PhotosScene {
     });
   }
 
-  private loadRealTexture(card: PhotoCard, src: string): void {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.decoding = 'async';
-    img.onload = () => {
-      if (this.disposed || !this.cards.includes(card)) return;
-      const canvas = document.createElement('canvas');
-      const totalAspect = drawFramedPhoto(
-        canvas,
-        img,
-        card.item,
-        card.index,
-        this.cards.length,
-        this.isDark
-      );
-      const tex = new THREE.CanvasTexture(canvas);
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = this.anisotropy;
+  private buildCaptionAtlas(items: readonly PhotoItem[], slotH: number, slotPadY: number): void {
+    const total = Math.max(1, items.length);
+    const atlasW = this.isMobile ? 512 : 768;
+    const atlasH = slotH * total;
+    const innerH = Math.max(1, slotH - slotPadY * 2);
+    this.captionAtlasCanvas.width = atlasW;
+    this.captionAtlasCanvas.height = atlasH;
+    this.captionAtlasAspect = atlasW / innerH;
 
-      card.aspect = clamp(totalAspect, 0.55, 1.85);
+    this.drawCaptionAtlasContent(items, slotH, slotPadY);
+
+    this.captionAtlasTex.dispose();
+    const tex = new THREE.CanvasTexture(this.captionAtlasCanvas);
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.generateMipmaps = false;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.needsUpdate = true;
+    this.captionAtlasTex = tex;
+  }
+
+  private drawCaptionAtlasContent(items: readonly PhotoItem[], slotH: number, slotPadY: number): void {
+    const canvas = this.captionAtlasCanvas;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    const total = Math.max(1, items.length);
+    const totalStr = String(total).padStart(2, '0');
+    const innerH = Math.max(1, slotH - slotPadY * 2);
+    const fontSize = Math.min(Math.max(13, Math.round(w * 0.027)), Math.floor(innerH * 0.62));
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `400 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.textBaseline = 'middle';
+
+    items.forEach((item, index) => {
+      const cy = index * slotH + slotH * 0.5;
+      const idxStr = String(index + 1).padStart(2, '0');
+      const leftLabel = (item.location || `№${idxStr} / ${totalStr}`).toUpperCase();
+      const rightLabel = [item.camera, item.date].filter(Boolean).join(' · ').toUpperCase();
+
+      ctx.textAlign = 'left';
+      ctx.fillText(leftLabel, 2, cy, w * (rightLabel ? 0.44 : 0.98));
+
+      if (rightLabel) {
+        ctx.textAlign = 'right';
+        ctx.fillText(rightLabel, w - 2, cy, w * 0.54);
+      }
+    });
+  }
+
+  private disposeTextureWithBitmap(tex: THREE.Texture | null): void {
+    if (!tex) return;
+    const src = tex.image as { close?: () => void } | null | undefined;
+    if (src && typeof src.close === 'function') {
+      try {
+        src.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    tex.dispose();
+  }
+
+  private cancelBackgroundQueues(): void {
+    if (this.uploadRafId) {
+      cancelAnimationFrame(this.uploadRafId);
+      this.uploadRafId = 0;
+    }
+    if (this.prewarmId) {
+      if (this.prewarmUsedIdle && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(this.prewarmId);
+      } else {
+        window.clearTimeout(this.prewarmId);
+      }
+      this.prewarmId = 0;
+      this.prewarmUsedIdle = false;
+    }
+    this.uploadQueue.length = 0;
+  }
+
+  private schedulePrewarm(): void {
+    if (this.disposed || document.hidden || this.prewarmId || this.shaderCompiled) return;
+    const run = (): void => {
+      this.prewarmId = 0;
+      this.prewarmUsedIdle = false;
+      if (this.disposed || document.hidden) return;
+      if (this.layoutPending) {
+        this.layout();
+      }
+      this.scheduleUploadPump();
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      this.prewarmUsedIdle = true;
+      this.prewarmId = window.requestIdleCallback(run, { timeout: 350 });
+    } else {
+      this.prewarmUsedIdle = false;
+      this.prewarmId = window.setTimeout(run, 90);
+    }
+  }
+
+  private scheduleUploadPump(): void {
+    if (this.disposed || document.hidden || this.uploadRafId) return;
+    if (!this.shaderCompiled || this.uploadQueue.length > 0) {
+      this.uploadRafId = requestAnimationFrame(this.flushUploadStep);
+    }
+  }
+
+  private readonly flushUploadStep = (): void => {
+    this.uploadRafId = 0;
+    if (this.disposed || document.hidden) return;
+
+    // Шаг 1 фонового прогрева: валидный размер канваса + компиляция шейдеров и атласа подписей до первого захода
+    if (!this.shaderCompiled && this.cards.length > 0) {
+      if (this.layoutPending) {
+        this.layout();
+      }
+      try {
+        this.renderer.initTexture(this.captionAtlasTex);
+        this.renderer.compile(this.scene, this.camera);
+        if (!this.running) {
+          this.renderer.render(this.scene, this.camera);
+        }
+      } catch {
+        /* прогрев шейдера не критичен */
+      }
+      this.shaderCompiled = true;
+      if (this.uploadQueue.length > 0) {
+        this.uploadRafId = requestAnimationFrame(this.flushUploadStep);
+      }
+      return;
+    }
+
+    // Шаг 2: строго по 1 текстуре за кадр заливаем в GPU через initTexture, чтобы не было просадок
+    while (this.uploadQueue.length > 0) {
+      const card = this.uploadQueue.shift();
+      if (!card || !card.pendingTex || !this.cards.includes(card)) continue;
+
+      const tex = card.pendingTex;
+      card.pendingTex = null;
+      this.renderer.initTexture(tex);
+
+      card.aspect = card.pendingAspect;
       const dims = computeCardDims(card.aspect);
       card.baseW = dims.w;
       card.baseH = dims.h;
       card.uniforms.uCardSize.value.set(dims.w, dims.h);
+      card.uniforms.uPhotoBounds.value.copy(card.pendingBounds);
+      card.uniforms.uPhotoCrop.value.copy(card.pendingCrop);
+      card.uniforms.uFramed.value = 1;
 
-      card.loadedImage = img;
-      card.loadedCanvas = canvas;
-      card.loadedTex?.dispose();
+      this.disposeTextureWithBitmap(card.loadedTex);
       card.loadedTex = tex;
       card.uniforms.uMap.value = tex;
+
+      card.placeholderTex.dispose();
+      card.placeholderCanvas.width = 1;
+      card.placeholderCanvas.height = 1;
+      break;
+    }
+
+    if (this.uploadQueue.length > 0) {
+      this.uploadRafId = requestAnimationFrame(this.flushUploadStep);
+    }
+  };
+
+  private loadRealTexture(card: PhotoCard, src: string): void {
+    const gen = this.loadGeneration;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    img.onload = () => {
+      void this.prepareLoadedImage(card, img, gen);
     };
     img.src = src;
+  }
+
+  private async prepareLoadedImage(card: PhotoCard, img: HTMLImageElement, gen: number): Promise<void> {
+    if (this.disposed || gen !== this.loadGeneration || !this.cards.includes(card)) return;
+    const iw = img.naturalWidth || img.width || 1;
+    const ih = img.naturalHeight || img.height || 1;
+    const srcRatio = iw / ih;
+    const imgAspect = clamp(srcRatio, 0.55, 1.85);
+
+    const frameW = imgAspect >= 1 ? 1 : imgAspect;
+    const frameH = imgAspect >= 1 ? 1 / imgAspect : 1;
+    const minSide = Math.min(frameW, frameH);
+    const pad = minSide * 0.055;
+    const footerH = minSide * 0.115;
+    const totalW = frameW + pad * 2;
+    const totalH = frameH + pad * 2 + footerH;
+    const totalAspect = totalW / totalH;
+
+    let cropX = 0;
+    let cropY = 0;
+    let cropW = 1;
+    let cropH = 1;
+    if (srcRatio > imgAspect + 0.01) {
+      cropW = imgAspect / srcRatio;
+      cropX = (1 - cropW) * 0.5;
+    } else if (srcRatio < imgAspect - 0.01) {
+      cropH = srcRatio / imgAspect;
+      cropY = (1 - cropH) * 0.5;
+    }
+
+    let tex: THREE.Texture;
+    if (typeof createImageBitmap === 'function') {
+      let bitmap: ImageBitmap | null = null;
+      const maxLongEdge = this.isMobile ? 768 : 1280;
+      const maxSide = Math.max(iw, ih);
+      if (maxSide > maxLongEdge) {
+        const s = maxLongEdge / maxSide;
+        try {
+          bitmap = await createImageBitmap(img, {
+            resizeWidth: Math.max(1, Math.round(iw * s)),
+            resizeHeight: Math.max(1, Math.round(ih * s)),
+            resizeQuality: 'high',
+            imageOrientation: 'flipY',
+          });
+        } catch {
+          bitmap = null;
+        }
+      }
+      if (!bitmap) {
+        try {
+          bitmap = await createImageBitmap(img, { imageOrientation: 'flipY' });
+        } catch {
+          bitmap = null;
+        }
+      }
+      if (this.disposed || gen !== this.loadGeneration || !this.cards.includes(card)) {
+        bitmap?.close();
+        return;
+      }
+      if (bitmap) {
+        tex = new THREE.Texture(bitmap);
+        // imageOrientation: 'flipY' уже перевернул строки на воркере под WebGL UV
+        tex.flipY = false;
+      } else {
+        try {
+          await img.decode();
+        } catch {
+          /* ignore */
+        }
+        if (this.disposed || gen !== this.loadGeneration || !this.cards.includes(card)) return;
+        tex = new THREE.Texture(img);
+        tex.flipY = true;
+      }
+    } else {
+      try {
+        await img.decode();
+      } catch {
+        /* ignore */
+      }
+      if (this.disposed || gen !== this.loadGeneration || !this.cards.includes(card)) return;
+      tex = new THREE.Texture(img);
+      tex.flipY = true;
+    }
+
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = this.anisotropy;
+    tex.needsUpdate = true;
+
+    this.disposeTextureWithBitmap(card.pendingTex);
+    card.pendingTex = tex;
+    card.pendingAspect = clamp(totalAspect, 0.55, 1.85);
+    card.pendingBounds.set(
+      pad / totalW,
+      (pad + footerH) / totalH,
+      1 - pad / totalW,
+      1 - pad / totalH
+    );
+    card.pendingCrop.set(cropX, cropY, cropW, cropH);
+
+    if (!this.uploadQueue.includes(card)) {
+      this.uploadQueue.push(card);
+    }
+    this.scheduleUploadPump();
   }
 
   // ───────────────────────────── манифест кадров ─────────────────────────────
@@ -1192,11 +1564,14 @@ export class PhotosScene {
     if (this.selectedIndex >= 0) this.closeViewer();
     this.hoveredIndex = -1;
     this.hoverDirty = false;
+    this.loadGeneration++;
+    this.cancelBackgroundQueues();
 
     for (const card of this.cards) {
       this.scene.remove(card.mesh);
       card.placeholderTex.dispose();
-      card.loadedTex?.dispose();
+      this.disposeTextureWithBitmap(card.loadedTex);
+      this.disposeTextureWithBitmap(card.pendingTex);
       card.mat.dispose();
     }
     this.cards.length = 0;
@@ -1205,6 +1580,7 @@ export class PhotosScene {
 
     this.initCards(items);
     this.snapInitialized = false;
+    this.shaderCompiled = false;
     this.layoutPending = true;
 
     if (this.running) {
@@ -1213,9 +1589,10 @@ export class PhotosScene {
     } else if (this.viewW > 1 && this.viewH > 1) {
       this.computeGridMetrics(this.viewW, this.viewH);
       this.snapInitialPositions();
+      this.layoutPending = false;
     }
 
-    this.setTheme(this.isDark);
+    this.schedulePrewarm();
     this.syncHeroTitleDOM();
   }
 
@@ -1223,18 +1600,28 @@ export class PhotosScene {
 
   private layout(): void {
     this.layoutPending = false;
+    this.lastHudCloseX = Number.NaN;
+    this.lastHudCloseY = Number.NaN;
+    this.lastHudMetaX = Number.NaN;
+    this.lastHudMetaY = Number.NaN;
     const rect = this.stage.getBoundingClientRect();
     const w = Math.max(1, Math.round(rect.width));
     const h = Math.max(1, Math.round(rect.height));
     this.viewW = w;
     this.viewH = h;
 
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.isMobile = detectMobileProfile();
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.15 : 1.5));
     this.renderer.setSize(w, h, false);
+    const quality = this.isMobile ? 0 : 1;
+    for (const card of this.cards) {
+      card.uniforms.uQuality.value = quality;
+    }
 
     const header = document.querySelector<HTMLElement>('.header');
     const hr = header?.getBoundingClientRect();
-    this.topReservePx = hr && hr.height > 0 ? clamp(hr.bottom + 18, 62, h * 0.24) : 80;
+    const headerBottom = hr && hr.height > 0 ? Math.max(hr.bottom, hr.height + 16) : 62;
+    this.topReservePx = clamp(headerBottom + 18, 62, h * 0.24);
     this.bottomReservePx = clamp(h * 0.055, 24, 52);
 
     const aspect = w / h;
@@ -1344,7 +1731,7 @@ export class PhotosScene {
       this.running = true;
       if (this.layoutPending) this.layout();
       this.readScrollProgress();
-      this.lastFrameMs = performance.now();
+      this.lastFrameMs = 0;
       this.renderer.setAnimationLoop(this.frame);
     } else if (!shouldRun && this.running) {
       this.running = false;
@@ -1360,10 +1747,14 @@ export class PhotosScene {
   private readonly onPanelScroll = (): void => {
     if (this.selectedIndex >= 0) return;
     this.readScrollProgress();
+    if (this.touchActive || this.mouseClientX >= 0) this.hoverDirty = true;
   };
 
   private getGridReadyProgress(t: number): number {
     const hasOverflow = this.grid.overflowWorld > 0.05;
+    if (hasOverflow && this.isMobile) {
+      return smootherstep(0.55, 0.74, t);
+    }
     return smootherstep(hasOverflow ? 0.62 : 0.68, hasOverflow ? 0.84 : 0.93, t);
   }
 
@@ -1407,10 +1798,11 @@ export class PhotosScene {
 
     // Индивидуальный лёгкий стаггер карточки для живой хореографии перелёта
     const stagger = (i / n) * 0.065;
-    const ringStart = 0.22 + stagger * 0.55;
-    const ringFull = 0.42 + stagger * 0.55;
-    const gridStart = (hasOverflow ? 0.58 : 0.65) + stagger * 0.6;
-    const gridFull = (hasOverflow ? 0.82 : 0.92) + stagger * 0.6;
+    const mobileOverflow = hasOverflow && this.isMobile;
+    const ringStart = (mobileOverflow ? 0.20 : 0.22) + stagger * (mobileOverflow ? 0.5 : 0.55);
+    const ringFull = (mobileOverflow ? 0.40 : 0.42) + stagger * (mobileOverflow ? 0.5 : 0.55);
+    const gridStart = (mobileOverflow ? 0.52 : hasOverflow ? 0.58 : 0.65) + stagger * (mobileOverflow ? 0.5 : 0.6);
+    const gridFull = (mobileOverflow ? 0.71 : hasOverflow ? 0.82 : 0.92) + stagger * (mobileOverflow ? 0.5 : 0.6);
 
     const wRing = smootherstep(ringStart, ringFull, t);
     const wGrid = smootherstep(gridStart, Math.min(0.985, gridFull), t);
@@ -1427,13 +1819,13 @@ export class PhotosScene {
       (this.viewH - this.topReservePx - this.bottomReservePx) * this.worldPerPx * 0.5
     );
 
-    const beatBoost = 1 + this.smoothBass * 1.15 + this.bassKick * 0.95;
+    const beatBoost = 1 + this.smoothBass * 0.38 + this.bassKick * 0.3;
     const driftX = Math.sin(at * s.bobFreq + s.bobPhase) * 0.13 * beatBoost * amp;
     const driftY = Math.cos(at * s.bobFreq * 0.83 + s.bobPhase) * 0.13 * beatBoost * amp;
-    const radialPulse = 1 + (this.smoothBass * 0.12 + this.bassKick * 0.08) * amp;
+    const radialPulse = 1 + (this.smoothBass * 0.042 + this.bassKick * 0.028) * amp;
 
     const zBase = THREE.MathUtils.lerp(-0.36, 0.18, s.depthLayer) * this.camDist;
-    const zKick = (this.bassKick * 1.15 + this.smoothBass * 0.55) * (0.65 + s.depthLayer * 0.55) * amp;
+    const zKick = (this.bassKick * 0.38 + this.smoothBass * 0.2) * (0.65 + s.depthLayer * 0.55) * amp;
 
     this.posHero.set(
       (s.anchorX * radialPulse + driftX) * halfVisW * 0.86,
@@ -1442,9 +1834,9 @@ export class PhotosScene {
     );
 
     const dir = i % 2 === 0 ? 1 : -1;
-    const kickTiltX = this.bassKick * 0.24 * dir * amp;
-    const kickTiltY = (this.smoothMid * 0.22 + this.bassKick * 0.16) * (i % 3 === 0 ? 1 : -1) * amp;
-    const kickTiltZ = (this.smoothBass * 0.18 + this.smoothHigh * 0.12) * dir * amp;
+    const kickTiltX = this.bassKick * 0.085 * dir * amp;
+    const kickTiltY = (this.smoothMid * 0.075 + this.bassKick * 0.055) * (i % 3 === 0 ? 1 : -1) * amp;
+    const kickTiltZ = (this.smoothBass * 0.06 + this.smoothHigh * 0.04) * dir * amp;
 
     this.tmpEuler.set(
       s.rx + Math.sin(at * 0.55 + s.bobPhase) * 0.16 * amp + Math.sin(at * s.rotSpeedX) * 0.08 * amp + kickTiltX,
@@ -1455,12 +1847,12 @@ export class PhotosScene {
     this.quatHero.setFromEuler(this.tmpEuler);
     const scaleHero =
       clamp(Math.min(halfVisW, halfVisH) * 0.155, 0.52, 0.96) *
-      (1 + this.bassKick * 0.065 * amp);
+      (1 + this.bassKick * 0.022 * amp);
 
     // ── Фаза 2: 3D-Кольцо (вращающийся цилиндр из изогнутых листов бумаги) ──
     const ringRadius =
       clamp(Math.min(halfVisW * 0.64, halfVisH * 0.82), 3.6, 8.6) +
-      (this.smoothBass * 0.55 + this.bassKick * 0.35) * amp;
+      (this.smoothBass * 0.24 + this.bassKick * 0.15) * amp;
     const ringSpin = (t - 0.24) * Math.PI * 2.65 + Math.sin(at * 0.42) * 0.035 * amp;
     const theta = (i / n) * Math.PI * 2 + ringSpin;
 
@@ -1479,11 +1871,11 @@ export class PhotosScene {
 
     const circumferenceSlot = (2 * Math.PI * ringRadius) / n;
     const scaleRing = clamp((circumferenceSlot * 0.82) / BASE_CARD_LONG_EDGE, 0.44, 0.88);
-    const ringBend = 0.62 + clamp(this.scrollSpeed * 0.45 + this.bassKick * 0.32 * amp, 0, 0.55);
+    const ringBend = 0.62 + clamp(this.scrollSpeed * 0.45 + this.bassKick * 0.14 * amp, 0, 0.55);
 
     // ── Фаза 3: Ровная ортогональная сетка (едва заметное покачивание под музыку) ──
     const slot = this.grid.slots[i];
-    const gridPanT = hasOverflow ? smootherstep(0.83, 0.995, t) : 0;
+    const gridPanT = hasOverflow ? smootherstep(this.isMobile ? 0.75 : 0.83, 0.995, t) : 0;
     const gridScrollY = gridPanT * this.grid.overflowWorld;
 
     const gridAudio = (this.smoothBass * 0.65 + this.bassKick * 0.35) * amp;
@@ -1520,27 +1912,30 @@ export class PhotosScene {
     scale = THREE.MathUtils.lerp(scale, scaleGrid, wGrid);
     archBend = THREE.MathUtils.lerp(archBend, 0, wGrid);
 
-    return { scale, archBend, gridWeight: wGrid };
+    this.morphOut.scale = scale;
+    this.morphOut.archBend = archBend;
+    this.morphOut.gridWeight = wGrid;
+    return this.morphOut;
   }
 
   private readonly frame = (nowMs: number): void => {
     if (this.disposed) return;
-    const dt = clamp((nowMs - this.lastFrameMs) / 1000, 0.001, 0.05);
+    const dt = this.lastFrameMs === 0 ? 0.016 : clamp((nowMs - this.lastFrameMs) / 1000, 0.001, 0.05);
     this.lastFrameMs = nowMs;
     this.time += dt;
 
     // Сглаживание аудио-полос и выделение удара бочки
     const prevBass = this.smoothBass;
-    this.smoothBass = damp(this.smoothBass, this.rawBass, 14, dt);
-    this.smoothMid = damp(this.smoothMid, this.rawMid, 10, dt);
-    this.smoothHigh = damp(this.smoothHigh, this.rawHigh, 12, dt);
+    this.smoothBass = damp(this.smoothBass, this.rawBass, 9, dt);
+    this.smoothMid = damp(this.smoothMid, this.rawMid, 8, dt);
+    this.smoothHigh = damp(this.smoothHigh, this.rawHigh, 9, dt);
 
-    const kickDelta = Math.max(0, this.rawBass - prevBass) * 4.2;
-    const kickTarget = clamp(Math.max(kickDelta, this.rawPulse * 0.85), 0, 1);
-    this.bassKick = damp(this.bassKick, kickTarget, 15, dt);
+    const kickDelta = Math.max(0, this.rawBass - prevBass) * 2.6;
+    const kickTarget = clamp(Math.max(kickDelta, this.rawPulse * 0.6), 0, 1);
+    this.bassKick = damp(this.bassKick, kickTarget, 9.5, dt);
 
-    // Под бит полёт ускоряется, на паузе/в тишине плывёт спокойно
-    this.audioTime += dt * (1 + this.smoothBass * 2.4 + this.smoothMid * 1.1);
+    // Мягкое «дыхание» темпа под музыку без дёрганья фазы
+    this.audioTime += dt * (1 + this.smoothBass * 0.75 + this.smoothMid * 0.35);
 
     // Демпфированный прогресс скролла (одинаково плавный вперёд и назад)
     const prevT = this.smoothT;
@@ -1550,8 +1945,16 @@ export class PhotosScene {
 
     this.syncHeroTitleDOM();
 
-    // Параллакс: мышь (ПК) или гироскоп (телефоны и планшеты)
-    const useGyro = performance.now() - this.gyroAt < 1500;
+    // Плавная интерполяция цветов рамки, подписи и подложки при смене темы без перерисовки Canvas2D
+    const themeAlpha = 1 - Math.exp(-11 * dt);
+    this.currentBackColor.lerp(this.targetBackColor, themeAlpha);
+    this.currentBackInk.lerp(this.targetBackInk, themeAlpha);
+    this.currentFrameColor.lerp(this.targetFrameColor, themeAlpha);
+    this.currentFrameRule.lerp(this.targetFrameRule, themeAlpha);
+    this.currentFrameInk.lerp(this.targetFrameInk, themeAlpha);
+
+    // Параллакс: мышь (ПК), активный палец (тач) или гироскоп (телефоны и планшеты)
+    const useGyro = !this.touchActive && performance.now() - this.gyroAt < 1500;
     const tx = useGyro ? this.gyroX : this.pointerNX;
     const ty = useGyro ? this.gyroY : this.pointerNY;
     this.smoothNX = damp(this.smoothNX, tx, 5, dt);
@@ -1559,7 +1962,11 @@ export class PhotosScene {
     this.pointerSpeedNorm = damp(this.pointerSpeedNorm, 0, 9, dt);
 
     if (this.hoverDirty) {
-      this.updateHoverRaycast();
+      const minInterval = this.isMobile || this.touchActive ? 32 : 0;
+      if (nowMs - this.lastHoverRaycastMs >= minInterval) {
+        this.lastHoverRaycastMs = nowMs;
+        this.updateHoverRaycast();
+      }
     }
 
     const viewerOpen = this.selectedIndex >= 0;
@@ -1587,7 +1994,7 @@ export class PhotosScene {
         // Позиция просмотра в центре экрана с запасом под крестик × и нижнюю подпись Shot on ...
         const padW = clamp(this.viewW * 0.14, 36, 150);
         const topPad = clamp(this.viewH * 0.09, 44, 86);
-        const botPad = clamp(this.viewH * 0.15, 76, 126);
+        const botPad = clamp(this.viewH * 0.16, 88, 140);
         const fitPxW = Math.max(140, this.viewW - padW * 2);
         const fitPxH = Math.max(140, this.viewH - topPad - botPad);
 
@@ -1629,22 +2036,28 @@ export class PhotosScene {
       const worldCardW = Math.max(0.1, card.baseW * card.scale);
       const worldCardH = Math.max(0.1, card.baseH * card.scale);
 
-      // В полёте листы гнутся от звуковой волны и ловят лёгкий призматический всплеск на бите
+      // В полёте листы мягко гнутся от звуковой волны; motion-blur включается только при скролле или перелёте лайтбокса
       const flightWeight = (1 - morph.gridWeight) * (1 - clamp(card.focusProgress, 0, 1));
       const kickDir = card.index % 2 === 0 ? 1 : -1;
-      const kickPrism = this.bassKick > 0.18 ? this.bassKick * 0.011 * flightWeight * kickDir : 0;
+      const scrollActivity = clamp((this.scrollSpeed - 0.015) * 4.5, 0, 1);
+      const focusFlight = Math.abs(card.focusVel) > 0.03 ? 1 : 0;
+      const motionGate = Math.max(scrollActivity, focusFlight);
+      const kickPrism =
+        scrollActivity > 0.05 && this.bassKick > 0.25
+          ? this.bassKick * 0.0035 * flightWeight * scrollActivity * kickDir
+          : 0;
 
-      // Вектор призматического motion-blur в UV; при остановке строго обнуляется в 0.0
-      const uvVx = clamp((this.tmpVec.x / worldCardW) * 0.022 + kickPrism, -0.028, 0.028);
-      const uvVy = clamp((this.tmpVec.y / worldCardH) * 0.022, -0.028, 0.028);
+      // Вектор призматического motion-blur в UV; в покое (без скролла и перелёта лайтбокса) строго обнуляется в 0.0
+      const uvVx = clamp(((this.tmpVec.x / worldCardW) * 0.022 + kickPrism) * motionGate, -0.028, 0.028);
+      const uvVy = clamp((this.tmpVec.y / worldCardH) * 0.022 * motionGate, -0.028, 0.028);
       const uvSpeed = Math.hypot(uvVx, uvVy);
-      if (uvSpeed < 0.00045) {
+      if (uvSpeed < 0.0014) {
         card.uniforms.uMotionVec.value.set(0, 0);
       } else {
         card.uniforms.uMotionVec.value.set(uvVx, uvVy);
       }
 
-      const audioFlexZ = (this.bassKick * 1.15 + this.smoothBass * 0.45) * flightWeight * kickDir;
+      const audioFlexZ = (this.bassKick * 0.38 + this.smoothBass * 0.16) * flightWeight * kickDir;
       card.uniforms.uVelLocal.value.set(
         clamp(this.tmpVec.x * 0.045, -1.4, 1.4),
         clamp(this.tmpVec.y * 0.045, -1.4, 1.4),
@@ -1706,13 +2119,29 @@ export class PhotosScene {
 
     const closeX = clamp(topRightX + 14, 24, this.viewW - 26);
     const closeY = clamp(topRightY - 14, 22, this.viewH - 64);
-    hud.closeBtn.style.left = `${closeX.toFixed(1)}px`;
-    hud.closeBtn.style.top = `${closeY.toFixed(1)}px`;
+    if (
+      !Number.isFinite(this.lastHudCloseX) ||
+      !Number.isFinite(this.lastHudCloseY) ||
+      Math.abs(closeX - this.lastHudCloseX) >= 0.15 ||
+      Math.abs(closeY - this.lastHudCloseY) >= 0.15
+    ) {
+      this.lastHudCloseX = closeX;
+      this.lastHudCloseY = closeY;
+      hud.closeBtn.style.transform = `translate3d(${closeX.toFixed(1)}px, ${closeY.toFixed(1)}px, 0) translate(-50%, -50%)`;
+    }
 
     const metaX = clamp(bottomCenterX, 120, this.viewW - 120);
-    const metaY = clamp(bottomCenterY + 14, 60, this.viewH - 46);
-    hud.metaWrap.style.left = `${metaX.toFixed(1)}px`;
-    hud.metaWrap.style.top = `${metaY.toFixed(1)}px`;
+    const metaY = clamp(bottomCenterY + 18, 60, this.viewH - 28);
+    if (
+      !Number.isFinite(this.lastHudMetaX) ||
+      !Number.isFinite(this.lastHudMetaY) ||
+      Math.abs(metaX - this.lastHudMetaX) >= 0.15 ||
+      Math.abs(metaY - this.lastHudMetaY) >= 0.15
+    ) {
+      this.lastHudMetaX = metaX;
+      this.lastHudMetaY = metaY;
+      hud.metaWrap.style.transform = `translate3d(${metaX.toFixed(1)}px, ${metaY.toFixed(1)}px, 0) translate(-50%, 0)`;
+    }
   }
 
   private updateCursor(): void {
@@ -1733,28 +2162,45 @@ export class PhotosScene {
 
   private pickCard(clientX: number, clientY: number): { index: number; uv: THREE.Vector2 | null } {
     const rect = this.canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return { index: -1, uv: null };
+    if (rect.width <= 0 || rect.height <= 0) {
+      this.pickOut.index = -1;
+      this.pickOut.uv = null;
+      return this.pickOut;
+    }
 
     this.ndc.set(
       ((clientX - rect.left) / rect.width) * 2 - 1,
       -((clientY - rect.top) / rect.height) * 2 + 1
     );
     this.raycaster.setFromCamera(this.ndc, this.camera);
+    this.rayHits.length = 0;
 
     if (this.selectedIndex >= 0) {
       const selected = this.cards[this.selectedIndex];
-      if (!selected) return { index: -1, uv: null };
-      const hits = this.raycaster.intersectObject(selected.mesh, false);
-      const hit = hits[0];
-      return hit ? { index: selected.index, uv: hit.uv ?? null } : { index: -1, uv: null };
+      if (!selected) {
+        this.pickOut.index = -1;
+        this.pickOut.uv = null;
+        return this.pickOut;
+      }
+      this.raycaster.intersectObject(selected.mesh, false, this.rayHits);
+      const hit = this.rayHits[0];
+      this.pickOut.index = hit ? selected.index : -1;
+      this.pickOut.uv = hit?.uv ?? null;
+      return this.pickOut;
     }
 
-    const hits = this.raycaster.intersectObjects(this.cardMeshes, false);
-    const hit = hits[0];
-    if (!hit) return { index: -1, uv: null };
+    this.raycaster.intersectObjects(this.cardMeshes, false, this.rayHits);
+    const hit = this.rayHits[0];
+    if (!hit) {
+      this.pickOut.index = -1;
+      this.pickOut.uv = null;
+      return this.pickOut;
+    }
 
     const card = this.meshToCard.get(hit.object);
-    return card ? { index: card.index, uv: hit.uv ?? null } : { index: -1, uv: null };
+    this.pickOut.index = card ? card.index : -1;
+    this.pickOut.uv = card ? (hit.uv ?? null) : null;
+    return this.pickOut;
   }
 
   private updateHoverRaycast(): void {
@@ -1774,6 +2220,10 @@ export class PhotosScene {
     const card = this.cards[index];
     if (!card) return;
     this.selectedIndex = index;
+    this.lastHudCloseX = Number.NaN;
+    this.lastHudCloseY = Number.NaN;
+    this.lastHudMetaX = Number.NaN;
+    this.lastHudMetaY = Number.NaN;
     this.panel.classList.add('is-viewer-locked');
 
     if (this.viewerHud) {
@@ -1787,14 +2237,53 @@ export class PhotosScene {
       const note = item.note?.trim() ?? '';
       this.viewerHud.metaNote.textContent = note;
       this.viewerHud.metaNote.hidden = note.length === 0;
+      card.mesh.updateMatrixWorld(true);
+      this.camera.updateMatrixWorld();
+      this.updateViewerHUDPosition(card);
       this.viewerHud.root.classList.add('is-open');
+      this.hudHovering = false;
+      this.wakeViewerHud();
     }
 
     this.onViewerChange?.(true);
   }
 
+  private wakeViewerHud(): void {
+    const hud = this.viewerHud;
+    if (!hud || this.selectedIndex < 0) return;
+    hud.root.classList.remove('is-idle');
+    window.clearTimeout(this.hudIdleTimer);
+    this.hudIdleTimer = 0;
+    if (!this.hudHovering) {
+      this.hudIdleTimer = window.setTimeout(() => {
+        this.hudIdleTimer = 0;
+        if (!this.disposed && this.selectedIndex >= 0 && !this.hudHovering) {
+          this.viewerHud?.root.classList.add('is-idle');
+        }
+      }, 2400);
+    }
+  }
+
+  private clearViewerHudIdle(): void {
+    window.clearTimeout(this.hudIdleTimer);
+    this.hudIdleTimer = 0;
+    this.hudHovering = false;
+    this.viewerHud?.root.classList.remove('is-idle');
+  }
+
+  private readonly onHudPointerEnter = (): void => {
+    this.hudHovering = true;
+    this.wakeViewerHud();
+  };
+
+  private readonly onHudPointerLeave = (): void => {
+    this.hudHovering = false;
+    this.wakeViewerHud();
+  };
+
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (this.selectedIndex >= 0) this.wakeViewerHud();
     this.downPointerId = e.pointerId;
     this.downClientX = e.clientX;
     this.downClientY = e.clientY;
@@ -1837,6 +2326,21 @@ export class PhotosScene {
     }
   };
 
+  private readonly onPointerCancel = (e: PointerEvent): void => {
+    if (e.pointerId === this.downPointerId) this.downPointerId = -1;
+  };
+
+  private readonly onWindowBlur = (): void => {
+    this.downPointerId = -1;
+    this.touchActive = false;
+    this.hoverDirty = false;
+    this.hoveredIndex = -1;
+    this.mouseClientX = -1;
+    this.mouseClientY = -1;
+    this.lastMouseClientX = -1;
+    this.lastMouseClientY = -1;
+  };
+
   private readonly onPointerLeave = (e: PointerEvent): void => {
     if (e.pointerType !== 'mouse') return;
     this.mouseClientX = -1;
@@ -1844,6 +2348,52 @@ export class PhotosScene {
     this.lastMouseClientX = -1;
     this.lastMouseClientY = -1;
     this.hoveredIndex = -1;
+  };
+
+  private readonly onTouchStart = (e: TouchEvent): void => {
+    const touch = e.touches[0];
+    if (!touch) return;
+    if (this.selectedIndex >= 0) this.wakeViewerHud();
+    this.touchActive = true;
+    this.lastMouseClientX = touch.clientX;
+    this.lastMouseClientY = touch.clientY;
+    this.mouseClientX = touch.clientX;
+    this.mouseClientY = touch.clientY;
+    this.pointerNX = clamp((touch.clientX / Math.max(1, window.innerWidth)) * 2 - 1, -1, 1);
+    this.pointerNY = clamp(-((touch.clientY / Math.max(1, window.innerHeight)) * 2 - 1), -1, 1);
+    this.pointerSpeedNorm = Math.max(this.pointerSpeedNorm, 0.35);
+    this.lastHoverRaycastMs = -1e9;
+    this.hoverDirty = true;
+  };
+
+  private readonly onTouchMove = (e: TouchEvent): void => {
+    const touch = e.touches[0];
+    if (!touch) return;
+    this.touchActive = true;
+    if (this.lastMouseClientX >= 0) {
+      const distPx = Math.hypot(touch.clientX - this.lastMouseClientX, touch.clientY - this.lastMouseClientY);
+      this.pointerSpeedNorm = clamp(this.pointerSpeedNorm + distPx * 0.032, 0, 1.3);
+    }
+    this.lastMouseClientX = touch.clientX;
+    this.lastMouseClientY = touch.clientY;
+    this.mouseClientX = touch.clientX;
+    this.mouseClientY = touch.clientY;
+    this.pointerNX = clamp((touch.clientX / Math.max(1, window.innerWidth)) * 2 - 1, -1, 1);
+    this.pointerNY = clamp(-((touch.clientY / Math.max(1, window.innerHeight)) * 2 - 1), -1, 1);
+    this.hoverDirty = true;
+  };
+
+  private readonly onTouchEnd = (e: TouchEvent): void => {
+    if (e.touches.length > 0) return;
+    this.touchActive = false;
+    this.hoverDirty = false;
+    this.mouseClientX = -1;
+    this.mouseClientY = -1;
+    this.lastMouseClientX = -1;
+    this.lastMouseClientY = -1;
+    this.hoveredIndex = -1;
+    this.pointerNX = 0;
+    this.pointerNY = 0;
   };
 
   private readonly onCloseClick = (e: MouseEvent): void => {
@@ -1856,10 +2406,27 @@ export class PhotosScene {
     if (e.pointerType !== 'mouse') return;
     this.pointerNX = clamp((e.clientX / Math.max(1, window.innerWidth)) * 2 - 1, -1, 1);
     this.pointerNY = clamp(-((e.clientY / Math.max(1, window.innerHeight)) * 2 - 1), -1, 1);
+    if (this.selectedIndex >= 0) {
+      const moved =
+        this.lastWakeClientX < 0 ||
+        Math.hypot(e.clientX - this.lastWakeClientX, e.clientY - this.lastWakeClientY) >= 2.5;
+      if (moved) {
+        this.lastWakeClientX = e.clientX;
+        this.lastWakeClientY = e.clientY;
+        this.wakeViewerHud();
+      }
+    }
   };
 
   private readonly onVisibilityChange = (): void => {
     this.syncLoop();
+    if (!document.hidden) {
+      if (!this.shaderCompiled) {
+        this.schedulePrewarm();
+      } else {
+        this.scheduleUploadPump();
+      }
+    }
   };
 
   private readonly onContextLost = (e: Event): void => {
