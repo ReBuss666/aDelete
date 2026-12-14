@@ -88,6 +88,8 @@ interface SharedMaterials {
   caseEdgesGrid: THREE.LineBasicMaterial;
   pinOpaqueTextured: THREE.MeshStandardMaterial;
   pinFadeTextured: THREE.MeshStandardMaterial;
+  pinJCardOpaque: THREE.MeshStandardMaterial;
+  pinJCardFade: THREE.MeshStandardMaterial;
 }
 
 type CoverImageSource = ImageBitmap | HTMLImageElement;
@@ -156,6 +158,8 @@ interface Entity {
   flightFromPos: THREE.Vector3;
   flightFromQuat: THREE.Quaternion;
   flightFromScale: number;
+  stowCarryY: number;
+  stowVelY: number;
 
   // поза 3D-футляра (Jewel Case) + физика откидной крышки на петле
   casePos: THREE.Vector3;
@@ -926,6 +930,7 @@ export class CassetteScene {
   private readonly baseTapeTex: THREE.CanvasTexture;
   private readonly activeTapeTex: THREE.CanvasTexture;
   private readonly packTex: THREE.CanvasTexture;
+  private readonly blankCardTex: THREE.DataTexture;
   private readonly sharedMats: SharedMaterials;
   private readonly prewarmGroup = new THREE.Group();
   private readonly anisotropy: number;
@@ -936,6 +941,7 @@ export class CassetteScene {
   private readonly texCache = new Map<string, CachedTrackTextures>();
   private readonly texUploadQueue: CachedTrackTextures[] = [];
   private readonly texUploadSet = new Set<CachedTrackTextures>();
+  private readonly deferredCoverTracks = new Set<Track>();
   private tracks: readonly Track[] = [];
   private filteredIndices: number[] = [];
   private activeTag: string | null = null;
@@ -986,6 +992,11 @@ export class CassetteScene {
   private lastReconcileKey = '';
   private orderVersion = 0;
   private initialSnapped = false;
+  private cachedTopReserve = 88;
+  private enteringGrid = false;
+  private stowFreezeUntil = 0;
+  private pendingStowDragOffsetY = 0;
+  private pendingStowDragVelY = 0;
 
   // ввод
   private pointerNX = 0;
@@ -1118,6 +1129,9 @@ export class CassetteScene {
     this.activeTapeTex = this.baseTapeTex.clone();
     this.activeTapeTex.needsUpdate = true;
     this.packTex = makePackTexture();
+    this.blankCardTex = new THREE.DataTexture(new Uint8Array([24, 24, 30, 255]), 1, 1);
+    this.blankCardTex.colorSpace = THREE.SRGBColorSpace;
+    this.blankCardTex.needsUpdate = true;
     this.sharedMats = this.buildSharedMaterials();
 
     // Держим opaque + transparent варианты текстурированного MeshStandardMaterial закреплёнными в WebGLPrograms
@@ -1129,7 +1143,22 @@ export class CassetteScene {
     const pinMeshF = new THREE.Mesh(this.geo.screws, this.sharedMats.screwsOpaque);
     const pinMeshG = new THREE.Mesh(this.geo.pack, this.sharedMats.packOpaque);
     const pinMeshH = new THREE.Mesh(this.geo.hub, this.sharedMats.hubOpaque);
-    this.prewarmGroup.add(pinMeshA, pinMeshB, pinMeshC, pinMeshD, pinMeshE, pinMeshF, pinMeshG, pinMeshH);
+    const pinEdges = new THREE.LineSegments(this.geo.caseTrayEdges, this.sharedMats.caseEdgesGrid);
+    const pinJCardA = new THREE.Mesh(this.geo.caseJCard, this.sharedMats.pinJCardOpaque);
+    const pinJCardB = new THREE.Mesh(this.geo.caseJCard, this.sharedMats.pinJCardFade);
+    this.prewarmGroup.add(
+      pinMeshA,
+      pinMeshB,
+      pinMeshC,
+      pinMeshD,
+      pinMeshE,
+      pinMeshF,
+      pinMeshG,
+      pinMeshH,
+      pinEdges,
+      pinJCardA,
+      pinJCardB
+    );
     this.prewarmGroup.visible = false;
 
     this.gridGroup.add(this.gridContent);
@@ -1300,6 +1329,28 @@ export class CassetteScene {
         depthWrite: false,
         side: THREE.DoubleSide,
       }),
+      pinJCardOpaque: new THREE.MeshStandardMaterial({
+        map: this.blankCardTex,
+        roughness: 0.52,
+        metalness: 0,
+        envMapIntensity: 0.5,
+        transparent: false,
+        depthTest: true,
+        depthWrite: true,
+        alphaTest: 0.5,
+        side: THREE.DoubleSide,
+      }),
+      pinJCardFade: new THREE.MeshStandardMaterial({
+        map: this.blankCardTex,
+        roughness: 0.52,
+        metalness: 0,
+        envMapIntensity: 0.5,
+        transparent: true,
+        depthTest: true,
+        depthWrite: true,
+        alphaTest: 0.5,
+        side: THREE.DoubleSide,
+      }),
     };
   }
 
@@ -1354,7 +1405,6 @@ export class CassetteScene {
 
     // Плавное переупорядочивание (шаффл): сохраняем текущие 3D-координаты слотов для плавного перелёта пружиной
     if (hadTracks && !firstPoolInit) {
-      this.updateGridLayout();
       const indexBySrc = this.indexBySrcScratch;
       indexBySrc.clear();
       for (let i = 0; i < tracks.length; i++) {
@@ -1384,6 +1434,12 @@ export class CassetteScene {
         }
       }
 
+      // Если шаффл вызван внутри enterGrid(), раскладка и reconcilePool(true) выполнятся ровно один раз там
+      if (this.enteringGrid) {
+        return;
+      }
+
+      this.updateGridLayout();
       if (this.state !== 'PLAYING') {
         this.centerGridOnActive(true);
       }
@@ -1407,13 +1463,23 @@ export class CassetteScene {
     this.onRackChange?.();
 
     if (firstPoolInit) {
+      const savedRootVis = this.pool.map((e) => e.root.visible);
+      const savedCaseVis = this.pool.map((e) => e.caseRoot.visible);
       try {
         this.prewarmGroup.visible = true;
+        for (const e of this.pool) {
+          e.root.visible = true;
+          e.caseRoot.visible = true;
+        }
         this.renderer.compile(this.scene, this.camera);
       } catch {
         /* прогрев шейдеров не обязателен */
       } finally {
         this.prewarmGroup.visible = false;
+        this.pool.forEach((e, i) => {
+          e.root.visible = savedRootVis[i] ?? false;
+          e.caseRoot.visible = savedCaseVis[i] ?? false;
+        });
       }
     }
   }
@@ -1566,6 +1632,14 @@ export class CassetteScene {
     return this.state;
   }
 
+  public isStowTransitionActive(): boolean {
+    return this.isStowFrozen();
+  }
+
+  private isStowFrozen(): boolean {
+    return performance.now() < this.stowFreezeUntil;
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -1594,6 +1668,7 @@ export class CassetteScene {
     this.pool = [];
     this.texUploadQueue.length = 0;
     this.texUploadSet.clear();
+    this.deferredCoverTracks.clear();
     this.texCache.forEach((entry) => this.disposeTextureEntry(entry));
     this.texCache.clear();
     Object.values(this.sharedMats).forEach((m: THREE.Material) => m.dispose());
@@ -1601,6 +1676,7 @@ export class CassetteScene {
     this.baseTapeTex.dispose();
     this.activeTapeTex.dispose();
     this.packTex.dispose();
+    this.blankCardTex.dispose();
     this.envRT.dispose();
     this.scene.environment = null;
     this.renderer.dispose();
@@ -1643,6 +1719,10 @@ export class CassetteScene {
 
   private onAudioState(s: AudioState): void {
     this.audioState = s;
+    if (this.enteringGrid) {
+      this.activeIndex = s.currentIndex;
+      return;
+    }
     if (s.currentIndex !== this.activeIndex) {
       const prev = this.findSlotByTrack(this.activeIndex);
       this.activeIndex = s.currentIndex;
@@ -1690,6 +1770,12 @@ export class CassetteScene {
       e.flyingHome = true;
       e.flightMode = 'stow';
       e.flightDur = 0.72;
+      e.stowCarryY = 0;
+      const residualY = this.pendingStowDragOffsetY < 0 ? this.pendingStowDragOffsetY - (e.pos.y - this.anchorY) : 0;
+      e.stowVelY = clamp(this.pendingStowDragVelY + clamp(residualY * 4, -6, 0), -22, 0);
+      this.pendingStowDragOffsetY = 0;
+      this.pendingStowDragVelY = 0;
+      this.stowFreezeUntil = Math.max(this.stowFreezeUntil, performance.now() + 145);
       e.root.visible = true;
       e.lastOpacity = -1;
       e.pendingSfx = 'drop';
@@ -1698,6 +1784,8 @@ export class CassetteScene {
       e.flyingHome = false;
       e.flightMode = 'eject';
       e.flightDur = 0.68;
+      e.stowCarryY = 0;
+      e.stowVelY = 0;
       e.root.visible = true;
       e.opacity = Math.max(e.opacity, Math.max(0.35, e.caseOpacity));
       e.lastOpacity = -1;
@@ -1720,18 +1808,45 @@ export class CassetteScene {
     }
   }
 
-  private enterGrid(): void {
+  private enterGrid(releaseDragOffsetY = 0, releaseDragVelY = 0): void {
+    if (this.state === 'GRID') return;
     this.dismissHint();
     this.audio.unlock(false);
-    const shouldShuffle = this.state !== 'GRID' && this.tracks.length > 1;
-    this.gridScrollLockUntil = performance.now() + 260;
+    const shouldShuffle = this.tracks.length > 1;
+    const nowMs = performance.now();
+    this.gridScrollLockUntil = nowMs + 260;
+    this.stowFreezeUntil = Math.max(this.stowFreezeUntil, nowMs + 145);
+    this.pendingStowDragOffsetY = releaseDragOffsetY;
+    this.pendingStowDragVelY = releaseDragVelY;
     this.gridScrollVel = 0;
     this.touchSamples.length = 0;
-    this.updateGridLayout();
-    if (shouldShuffle) {
-      this.onShuffleTracks?.();
+    this.hoverIndex = -1;
+
+    this.enteringGrid = true;
+    try {
+      this.state = 'GRID';
+      this.host.dataset.cassetteState = 'GRID';
+      if (shouldShuffle) {
+        this.onShuffleTracks?.();
+      }
+      this.updateGridLayout();
+      this.centerGridOnActive(true);
+      this.syncGridWorldMatrix();
+      const frontSlot = this.pool.find((e) => e.role === 'front' && e.trackIndex === this.activeIndex);
+      if (frontSlot) {
+        frontSlot.caseRole = 'slot';
+        frontSlot.pendingCaseRole = 'slot';
+        frontSlot.caseSwitchAt = 0;
+        frontSlot.gridSettled = false;
+      }
+      this.lastReconcileKey = '';
+      this.reconcilePool(true);
+      this.onStateChange?.('GRID');
+      this.onRackChange?.();
+    } finally {
+      this.enteringGrid = false;
     }
-    this.setState('GRID');
+
     if (this.audio.isPlaying) this.audio.pause();
   }
 
@@ -1863,7 +1978,7 @@ export class CassetteScene {
     const mats: EntityMaterials = {
       shell: shellMat,
       label: new THREE.MeshStandardMaterial({
-        map: null,
+        map: this.blankCardTex,
         roughness: 0.5,
         metalness: 0,
         envMapIntensity: 0.45,
@@ -1920,7 +2035,7 @@ export class CassetteScene {
         depthWrite: false,
       }),
       caseBack: new THREE.MeshStandardMaterial({
-        map: null,
+        map: this.blankCardTex,
         roughness: 0.72,
         metalness: 0,
         envMapIntensity: 0.35,
@@ -1929,7 +2044,7 @@ export class CassetteScene {
         side: THREE.DoubleSide,
       }),
       caseJCard: new THREE.MeshStandardMaterial({
-        map: null,
+        map: this.blankCardTex,
         roughness: 0.52,
         metalness: 0,
         envMapIntensity: 0.5,
@@ -1940,7 +2055,7 @@ export class CassetteScene {
         side: THREE.DoubleSide,
       }),
       caseSpine: new THREE.MeshStandardMaterial({
-        map: null,
+        map: this.blankCardTex,
         roughness: 0.52,
         metalness: 0,
         envMapIntensity: 0.45,
@@ -2057,6 +2172,8 @@ export class CassetteScene {
       flightFromPos: new THREE.Vector3(),
       flightFromQuat: new THREE.Quaternion(),
       flightFromScale: 1,
+      stowCarryY: 0,
+      stowVelY: 0,
       casePos: new THREE.Vector3(),
       caseVel: new THREE.Vector3(),
       caseQuat: new THREE.Quaternion(),
@@ -2095,8 +2212,14 @@ export class CassetteScene {
     e.gridRank = -1;
     e.floatRank = -1;
     e.texEntry = null;
+    e.mats.label.map = this.blankCardTex;
+    e.mats.caseJCard.map = this.blankCardTex;
+    e.mats.caseSpine.map = this.blankCardTex;
+    e.mats.caseBack.map = this.blankCardTex;
     e.flightMode = 'none';
     e.flyingHome = false;
+    e.stowCarryY = 0;
+    e.stowVelY = 0;
     e.pendingSfx = null;
     e.gridSettled = false;
     e.lidAngle = 0;
@@ -2198,7 +2321,7 @@ export class CassetteScene {
     entry.coverImage = null;
   }
 
-  private acquireTrackTextures(track: Track, trackIndex: number): CachedTrackTextures {
+  private acquireTrackTextures(track: Track, trackIndex: number, deferCover = false): CachedTrackTextures {
     const key = track.src;
     const existing = this.texCache.get(key);
     if (existing) {
@@ -2213,7 +2336,7 @@ export class CassetteScene {
       if (existing.themeDark !== this.isDark) {
         this.enqueueTextureUpdate(existing, trackIndex === this.activeIndex);
       }
-      this.syncCachedCover(existing, track);
+      if (!deferCover) this.syncCachedCover(existing, track);
       return existing;
     }
 
@@ -2254,7 +2377,7 @@ export class CassetteScene {
 
     this.texCache.set(key, entry);
     this.enqueueTextureUpdate(entry, trackIndex === this.activeIndex);
-    this.syncCachedCover(entry, track);
+    if (!deferCover) this.syncCachedCover(entry, track);
     this.evictTextureCache();
     return entry;
   }
@@ -2294,24 +2417,33 @@ export class CassetteScene {
   }
 
   private bindSlotTextures(e: Entity, track: Track, trackIndex: number): void {
-    this.onTrackVisible?.(track);
-    const entry = this.acquireTrackTextures(track, trackIndex);
+    const frozen = this.isStowFrozen();
+    if (frozen) {
+      this.deferredCoverTracks.add(track);
+    } else {
+      this.onTrackVisible?.(track);
+    }
+    const entry = this.acquireTrackTextures(track, trackIndex, frozen);
     e.texEntry = entry;
     if (e.mats.label.map !== entry.labelTex) {
+      const hadMap = e.mats.label.map !== null;
       e.mats.label.map = entry.labelTex;
-      e.mats.label.needsUpdate = true;
+      if (!hadMap) e.mats.label.needsUpdate = true;
     }
     if (e.mats.caseJCard.map !== entry.jcardTex) {
+      const hadMap = e.mats.caseJCard.map !== null;
       e.mats.caseJCard.map = entry.jcardTex;
-      e.mats.caseJCard.needsUpdate = true;
+      if (!hadMap) e.mats.caseJCard.needsUpdate = true;
     }
     if (e.mats.caseSpine.map !== entry.spineTex) {
+      const hadMap = e.mats.caseSpine.map !== null;
       e.mats.caseSpine.map = entry.spineTex;
-      e.mats.caseSpine.needsUpdate = true;
+      if (!hadMap) e.mats.caseSpine.needsUpdate = true;
     }
     if (e.mats.caseBack.map !== entry.backTex) {
+      const hadMap = e.mats.caseBack.map !== null;
       e.mats.caseBack.map = entry.backTex;
-      e.mats.caseBack.needsUpdate = true;
+      if (!hadMap) e.mats.caseBack.needsUpdate = true;
     }
   }
 
@@ -2839,6 +2971,8 @@ export class CassetteScene {
     e.flyingHome = false;
     e.flightMode = 'none';
     e.flightT = 1;
+    e.stowCarryY = 0;
+    e.stowVelY = 0;
     e.pendingSfx = null;
     e.lift = 0;
     e.lastLift = -1;
@@ -2876,10 +3010,7 @@ export class CassetteScene {
 
   private getGridSafeBand(): { gridAvailH: number; gridCenterY: number } {
     const h = Math.max(1, this.viewH);
-    const rect = this.host.getBoundingClientRect();
-    const header = document.querySelector<HTMLElement>('.header');
-    const hr = header?.getBoundingClientRect();
-    const topReserve = hr ? clamp(Math.max(88, hr.bottom - rect.top + 16), 88, h * 0.28) : 88;
+    const topReserve = clamp(this.cachedTopReserve, 88, Math.max(88, h * 0.28));
     const bottomReserve = 52;
     const gridAvailH = Math.max(120, h - topReserve - bottomReserve);
     const gridCenterY = -(topReserve + gridAvailH / 2 - h / 2) * this.worldPerPx;
@@ -2905,6 +3036,7 @@ export class CassetteScene {
 
     const header = document.querySelector<HTMLElement>('.header');
     const hr = header?.getBoundingClientRect();
+    this.cachedTopReserve = hr ? clamp(Math.max(88, hr.bottom - rect.top + 16), 88, h * 0.28) : 88;
     const topReserve = hr ? clamp(hr.bottom - rect.top + 16, 40, h * 0.3) : 78;
     const cap = this.caption?.root.getBoundingClientRect();
     const capTop = cap && cap.height > 0 ? cap.top - rect.top : h - 72;
@@ -3018,7 +3150,8 @@ export class CassetteScene {
 
   private readonly frame = (timeMs: number): void => {
     if (this.disposed) return;
-    const dt = this.lastFrameMs === 0 ? 0.016 : clamp((timeMs - this.lastFrameMs) / 1000, 0, 0.05);
+    const rawDt = this.lastFrameMs === 0 ? 0.016 : Math.max(0, (timeMs - this.lastFrameMs) / 1000);
+    const dt = Math.min(rawDt, 1 / 45);
     this.lastFrameMs = timeMs;
     this.time += dt;
     const t = this.time;
@@ -3033,8 +3166,19 @@ export class CassetteScene {
     this.reconcilePool(false);
     if (this.hoverDirty) this.updateHover();
 
-    // Очередь загрузки текстур: не более 1 кассеты за кадр rAF, чтобы GPU не ловил пиковую нагрузку
-    this.flushOneTextureUpdate();
+    // Во время первых ~140 мс полёта stow приостанавливаем перерисовку Canvas-текстур и HEAD-пробы обложек
+    if (!this.isStowFrozen()) {
+      if (this.deferredCoverTracks.size > 0) {
+        for (const track of this.deferredCoverTracks) {
+          this.onTrackVisible?.(track);
+          const entry = this.texCache.get(track.src);
+          if (entry) this.syncCachedCover(entry, track);
+        }
+        this.deferredCoverTracks.clear();
+      }
+      // Очередь загрузки текстур: не более 1 кассеты за кадр rAF, чтобы GPU не ловил пиковую нагрузку
+      this.flushOneTextureUpdate();
+    }
 
     // Упругий «кивок» кассеты при скипе трека (~260мс) и наклон при скраббинге прогресс-бара
     const skip = this.audio.getSkipWindImpulse();
@@ -3516,6 +3660,19 @@ export class CassetteScene {
         e.scale = THREE.MathUtils.lerp(e.caseScale * 0.98, e.caseScale * 0.96, s2);
       }
 
+      // Плавно гасим инерцию вертикального смахивания в начале траектории stow без стыка
+      if (Math.abs(e.stowVelY) > 1e-4 || Math.abs(e.stowCarryY) > 1e-4) {
+        e.stowVelY *= Math.exp(-10 * dt);
+        e.stowCarryY = (e.stowCarryY + e.stowVelY * dt) * Math.exp(-6.5 * dt);
+        const fadeT = clamp((u - 0.45) / 0.4, 0, 1);
+        const fade = 1 - fadeT * fadeT * (3 - 2 * fadeT);
+        e.pos.y += e.stowCarryY * fade;
+        if (u >= 0.85 || (Math.abs(e.stowVelY) < 1e-3 && Math.abs(e.stowCarryY) < 1e-3)) {
+          e.stowVelY = 0;
+          e.stowCarryY = 0;
+        }
+      }
+
       e.opacity = damp(e.opacity, e.caseOpacity, 7, dt);
       if (e.pendingSfx === 'drop' && u >= 0.93) {
         if (inForeground) {
@@ -3528,6 +3685,8 @@ export class CassetteScene {
       if (u >= 1) {
         e.flightMode = 'none';
         e.flyingHome = false;
+        e.stowCarryY = 0;
+        e.stowVelY = 0;
         e.pos.copy(e.casePos);
         e.quat.copy(e.caseQuat);
         e.scale = e.caseScale * 0.96;
@@ -4059,7 +4218,12 @@ export class CassetteScene {
             this.audio.play();
           }
         } else if (g.mode === 'down') {
-          if (dy > this.downThresholdPx() || (g.vy > 0.55 && dy > 30)) this.enterGrid();
+          if (dy > this.downThresholdPx() || (g.vy > 0.55 && dy > 30)) {
+            const pullLimit = this.viewH * 0.4;
+            const dragOffsetY = this.dragY > 0 ? -rubber(this.dragY, pullLimit) * this.worldPerPx : 0;
+            const dragVelY = -clamp(g.vy * 1000, 0, 2600) * this.worldPerPx;
+            this.enterGrid(dragOffsetY, dragVelY);
+          }
         }
         break;
       case 'box':

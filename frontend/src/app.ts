@@ -451,7 +451,7 @@ function bootstrap(): void {
   function syncHeaderAudioUI(state: AudioState): void {
     if (state.currentIndex >= 0) {
       const curTrack = state.tracks[state.currentIndex];
-      if (curTrack && curTrack.coverSource === 'pending') {
+      if (curTrack && curTrack.coverSource === 'pending' && !cassetteScene?.isStowTransitionActive()) {
         void playlist.ensureTrackCover(curTrack);
       }
     }
@@ -564,6 +564,8 @@ function bootstrap(): void {
 
   audio.subscribe(syncHeaderAudioUI);
 
+  let lastShelfKey = '';
+
   function renderMusicShelves(tracks: readonly { readonly tag?: string }[]): void {
     if (!musicShelvesEl) return;
     const tags: string[] = [];
@@ -575,8 +577,10 @@ function bootstrap(): void {
         tags.push(tag);
       }
     }
+    tags.sort();
 
     if (tags.length === 0) {
+      lastShelfKey = '';
       musicShelvesEl.hidden = true;
       musicShelvesEl.textContent = '';
       if (activeShelfTag !== null) {
@@ -592,6 +596,10 @@ function bootstrap(): void {
       audio.setTagFilter(null);
       cassetteScene?.setTagFilter(null);
     }
+
+    const shelfKey = `${currentLang}|${activeShelfTag ?? ''}|${tags.join('\0')}`;
+    if (shelfKey === lastShelfKey) return;
+    lastShelfKey = shelfKey;
 
     musicShelvesEl.hidden = false;
     musicShelvesEl.textContent = '';
@@ -620,6 +628,7 @@ function bootstrap(): void {
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         activeShelfTag = item.value;
+        lastShelfKey = `${currentLang}|${activeShelfTag ?? ''}|${tags.join('\0')}`;
         audio.setTagFilter(item.value);
         cassetteScene?.setTagFilter(item.value);
         musicShelvesEl.querySelectorAll<HTMLButtonElement>('.music-shelf-tab').forEach((el, idx) => {
