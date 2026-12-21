@@ -27,6 +27,7 @@ declare global {
     resizeGLCanvas?: () => void;
     setBgPaused?: (paused: boolean) => void;
     setBgTargetFps?: (fps: number) => void;
+    __musicPerf?: () => Record<string, unknown>;
   }
 }
 

@@ -316,6 +316,12 @@ function bootstrap() {
                 onShuffleTracks: () => {
                     playlist.shuffleTracks();
                 },
+                onMotionChange: (active) => {
+                    if (active !== isMusicMotionActive) {
+                        isMusicMotionActive = active;
+                        syncBgLoopPolicy();
+                    }
+                },
             });
             cassetteScene.setTheme(isDark, activePalette.cssBg);
             cassetteScene.setAccent(activePalette.cssAccent);
@@ -365,6 +371,7 @@ function bootstrap() {
     let lastMuffled = null;
     let lastMusicVisible = null;
     let lastPhotosVisible = null;
+    let isMusicMotionActive = false;
     function syncBgLoopPolicy() {
         if (document.hidden) {
             window.setBgPaused?.(true);
@@ -374,7 +381,11 @@ function bootstrap() {
         const isMobile = (window.matchMedia?.('(pointer: coarse)').matches ?? false) ||
             Math.min(window.innerWidth, window.innerHeight) < 768;
         const has3DActive = Boolean(lastMusicVisible || lastPhotosVisible || isModalFocused);
-        if (isMobile) {
+        // Разводим два WebGL-контекста: при активном скролле GRID / stow / шаффле снижаем FPS WASM-фона
+        if (isMusicMotionActive && lastMusicVisible) {
+            window.setBgTargetFps?.(isMobile ? 15 : 20);
+        }
+        else if (isMobile) {
             window.setBgTargetFps?.(has3DActive ? 30 : 60);
         }
         else {
@@ -897,8 +908,8 @@ function bootstrap() {
     syncScrubberHook = syncScrubberMode;
     function getIdleScrubNorm() {
         const active = getActivePageIndex();
-        if (isMusicRackActive(active)) {
-            return cassetteScene?.getRackScrollNorm() ?? 0;
+        if (active === MUSIC_PAGE_INDEX) {
+            return cassetteScene?.isRackScrollable() ? cassetteScene.getRackScrollNorm() : 0;
         }
         const panel = panels[active];
         const maxScroll = getActivePanelMaxScroll(panel);
@@ -1302,12 +1313,19 @@ function bootstrap() {
         const nearestY = Math.max(rect.top, Math.min(rect.bottom, y));
         return Math.hypot(x - nearestX, y - nearestY);
     }
+    let cachedHeaderRect = header ? header.getBoundingClientRect() : null;
+    function refreshHeaderRect() {
+        cachedHeaderRect = header ? header.getBoundingClientRect() : null;
+    }
+    window.addEventListener('resize', refreshHeaderRect, { passive: true });
+    window.addEventListener('orientationchange', () => window.setTimeout(refreshHeaderRect, 120), { passive: true });
     function stimulateHeaderGlitch(clientX, clientY, dxPx, dyPx, dtMove, isTap) {
         if (!header)
             return;
         const movePx = Math.hypot(dxPx, dyPx);
         const speedPx = movePx / Math.max(dtMove, 0.008);
-        const rect = header.getBoundingClientRect();
+        const rect = cachedHeaderRect ?? header.getBoundingClientRect();
+        cachedHeaderRect = rect;
         const distToHeader = getDistToRect(clientX, clientY, rect);
         if (distToHeader <= HEADER_WAVE_RADIUS && (isTap || movePx > 1)) {
             const impulse = isTap ? 0.65 : Math.min(1, 0.42 + speedPx / 950);
@@ -1472,12 +1490,15 @@ function bootstrap() {
             let mouseIntensity = 0;
             let mouseGx = 0;
             let mouseGy = 0;
-            let rect = null;
+            let rect = cachedHeaderRect;
             if (waveActive) {
                 wavePulse *= Math.exp(-4.8 * dt);
                 waveX += waveDirX * 85 * dt * wavePulse;
                 waveY += waveDirY * 85 * dt * wavePulse;
-                rect = header.getBoundingClientRect();
+                if (!rect) {
+                    rect = header.getBoundingClientRect();
+                    cachedHeaderRect = rect;
+                }
                 const distToHeader = getDistToRect(waveX, waveY, rect);
                 const proximity = Math.max(0, 1 - distToHeader / HEADER_WAVE_RADIUS);
                 mouseIntensity = wavePulse * proximity;
@@ -1492,7 +1513,10 @@ function bootstrap() {
                 }
             }
             if (barSweepActive && sweepPulse > 0) {
-                rect ??= header.getBoundingClientRect();
+                if (!rect) {
+                    rect = header.getBoundingClientRect();
+                    cachedHeaderRect = rect;
+                }
                 header.style.setProperty('--gx', `${(sweepNorm * rect.width).toFixed(1)}px`);
                 header.style.setProperty('--gy', `${(rect.height * 0.5).toFixed(1)}px`);
                 header.style.setProperty('--g-dx', `${(barSweepDir * 18 * sweepPulse).toFixed(2)}px`);
