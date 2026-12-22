@@ -4648,8 +4648,6 @@ export class CassetteScene {
     e.preventDefault();
   };
 
-  // ───────────────────────────── подсказка ─────────────────────────────
-
   private updateHintVisibility(): void {
     const hint = this.hint;
     if (!hint || this.hintShown || this.tracks.length === 0 || !this.visible) return;
