@@ -17,6 +17,7 @@ declare global {
     triggerSwirl?: (strength: number) => void;
     addScroll?: (dx: number, dy: number) => void;
     setAudio?: (bass: number, mid: number, high: number, pulse: number) => void;
+    setReducedMotion?: (reduced: number) => void;
     setPalette?: (
       r0: number, g0: number, b0: number,
       r1: number, g1: number, b1: number,

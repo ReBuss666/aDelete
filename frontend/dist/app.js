@@ -2,6 +2,7 @@ import { AudioController } from './audio.js';
 import { CassetteScene } from './cassette3d.js';
 import { applyTranslations, getInitialLang, getNextLang, t } from './i18n.js';
 import { applyPearlPalette, generatePearlPalette, updateAccentByPhase } from './palette.js';
+import { PagerScene } from './pager3d.js';
 import { PhotosScene } from './photos3d.js';
 import { Playlist } from './playlist.js';
 import { TextScramble } from './scramble.js';
@@ -13,6 +14,7 @@ const DECAY_SPEED = 6.5;
 const HUE_STIR_SENSITIVITY = 0.35;
 const HUE_IDLE_DRIFT = 0.07;
 const HUE_SMOOTH = 1.0;
+const ZERO_AUDIO_BANDS = { bass: 0, mid: 0, high: 0, pulse: 0 };
 function initScrambleElements(isDeckScrolling) {
     const elements = document.querySelectorAll('.scramble-title, .scramble-sub');
     elements.forEach((el) => {
@@ -36,7 +38,14 @@ function bootstrap() {
     let activePalette = generatePearlPalette(isDark);
     let cassetteScene = null;
     let photosScene = null;
+    let contactPager = null;
     let isModalFocused = false;
+    const reducedMotionMq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    let isReducedMotion = reducedMotionMq?.matches ?? false;
+    reducedMotionMq?.addEventListener('change', () => {
+        isReducedMotion = reducedMotionMq.matches;
+        window.setReducedMotion?.(isReducedMotion ? 1 : 0);
+    });
     function syncTheme(withSwirl = false) {
         document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
         applyPearlPalette(activePalette);
@@ -46,6 +55,8 @@ function bootstrap() {
         cassetteScene?.setTheme(isDark, activePalette.cssBg);
         cassetteScene?.setAccent(activePalette.cssAccent);
         photosScene?.setTheme(isDark);
+        contactPager?.setTheme(isDark);
+        contactPager?.setAccent(activePalette.cssAccent);
         const btn = document.getElementById('theme-btn');
         if (btn)
             btn.textContent = t(currentLang, isDark ? 'theme.light' : 'theme.dark');
@@ -54,6 +65,7 @@ function bootstrap() {
     syncTheme(false);
     window.addEventListener('wasm-ready', () => {
         window.resizeGLCanvas?.();
+        window.setReducedMotion?.(isReducedMotion ? 1 : 0);
         syncTheme(false);
         syncBgLoopPolicy();
     });
@@ -74,6 +86,7 @@ function bootstrap() {
     const HOME_PAGE_INDEX = 0;
     const MUSIC_PAGE_INDEX = 1;
     const PHOTOS_PAGE_INDEX = 4;
+    const CONTACT_PAGE_INDEX = 5;
     const deck = document.getElementById('deck');
     const panels = deck ? Array.from(deck.querySelectorAll('.panel')) : [];
     const header = document.querySelector('.header');
@@ -84,7 +97,6 @@ function bootstrap() {
     const currentTabLabel = currentTabEl?.querySelector('.current-tab-label');
     const mobileMenu = document.getElementById('mobile-menu');
     const navButtons = document.querySelectorAll('.nav-btn');
-    const backHomeBtn = document.getElementById('back-home-btn');
     const langBtn = document.getElementById('lang-btn');
     const headerAudio = document.querySelector('.header-audio');
     const headerSep = document.querySelector('.header-sep');
@@ -104,13 +116,16 @@ function bootstrap() {
     function getActivePageIndex() {
         return Math.max(0, Math.min(PAGE_KEYS.length - 1, Math.round(pageProgress)));
     }
+    function getNextPageIndex(pageIdx) {
+        return (pageIdx + 1) % PAGE_KEYS.length;
+    }
     function syncDynamicLabels() {
         const active = getActivePageIndex();
         if (currentTabLabel) {
             currentTabLabel.textContent = t(currentLang, PAGE_KEYS[active] ?? 'nav.home');
         }
         if (pullCueLabel) {
-            const nextKey = PAGE_KEYS[active + 1];
+            const nextKey = PAGE_KEYS[getNextPageIndex(active)];
             pullCueLabel.textContent = nextKey ? t(currentLang, nextKey) : '';
         }
         const themeBtn = document.getElementById('theme-btn');
@@ -371,7 +386,11 @@ function bootstrap() {
     let lastMuffled = null;
     let lastMusicVisible = null;
     let lastPhotosVisible = null;
+    let lastContactVisible = null;
+    let lastContactActive = null;
     let isMusicMotionActive = false;
+    let isPagerMotionActive = false;
+    let isDeckScrollingBg = false;
     function syncBgLoopPolicy() {
         if (document.hidden) {
             window.setBgPaused?.(true);
@@ -380,16 +399,22 @@ function bootstrap() {
         window.setBgPaused?.(false);
         const isMobile = (window.matchMedia?.('(pointer: coarse)').matches ?? false) ||
             Math.min(window.innerWidth, window.innerHeight) < 768;
-        const has3DActive = Boolean(lastMusicVisible || lastPhotosVisible || isModalFocused);
-        // Разводим два WebGL-контекста: при активном скролле GRID / stow / шаффле снижаем FPS WASM-фона
-        if (isMusicMotionActive && lastMusicVisible) {
+        const has3DActive = Boolean(lastMusicVisible || lastPhotosVisible || lastContactVisible || isModalFocused);
+        const heavyMotion = isDeckScrollingBg ||
+            (isMusicMotionActive && Boolean(lastMusicVisible)) ||
+            (isPagerMotionActive && Boolean(lastContactVisible));
+        // Разводим два WebGL-контекста: не даём фону молотить 60–120 FPS одновременно с 3D-сценами и свайпами
+        if (isReducedMotion) {
+            window.setBgTargetFps?.(15);
+        }
+        else if (heavyMotion) {
             window.setBgTargetFps?.(isMobile ? 15 : 20);
         }
-        else if (isMobile) {
-            window.setBgTargetFps?.(has3DActive ? 30 : 60);
+        else if (has3DActive) {
+            window.setBgTargetFps?.(isMobile ? 24 : 30);
         }
         else {
-            window.setBgTargetFps?.(has3DActive ? 60 : 0);
+            window.setBgTargetFps?.(isMobile ? 45 : 60);
         }
     }
     function syncMusicPageLifecycle() {
@@ -409,6 +434,10 @@ function bootstrap() {
         }
         let bgPolicyDirty = false;
         const isDeckMoving = Math.abs(pageProgress - Math.round(pageProgress)) > 0.004;
+        if (isDeckMoving !== isDeckScrollingBg) {
+            isDeckScrollingBg = isDeckMoving;
+            bgPolicyDirty = true;
+        }
         const musicDist = Math.abs(pageProgress - MUSIC_PAGE_INDEX);
         const photosDist = Math.abs(pageProgress - PHOTOS_PAGE_INDEX);
         const musicVisible = musicDist < 0.995 || (isDeckMoving && musicDist <= 1.15);
@@ -423,6 +452,18 @@ function bootstrap() {
             lastPhotosVisible = photosVisible;
             photosScene?.setVisible(photosVisible);
             bgPolicyDirty = true;
+        }
+        const contactDist = Math.abs(pageProgress - CONTACT_PAGE_INDEX);
+        const contactVisible = contactDist < 0.995 || (isDeckMoving && contactDist <= 1.15);
+        if (contactVisible !== lastContactVisible) {
+            lastContactVisible = contactVisible;
+            contactPager?.setVisible(contactVisible);
+            bgPolicyDirty = true;
+        }
+        const contactActive = active === CONTACT_PAGE_INDEX;
+        if (contactActive !== lastContactActive) {
+            lastContactActive = contactActive;
+            contactPager?.setActive(contactActive);
         }
         if (bgPolicyDirty)
             syncBgLoopPolicy();
@@ -655,7 +696,7 @@ function bootstrap() {
             pullCue.classList.toggle('is-visible', pullProgress > 0.004);
             pullCue.classList.toggle('ready', pullProgress >= 1);
             if (pullCueLabel) {
-                const nextKey = PAGE_KEYS[activePage + 1];
+                const nextKey = PAGE_KEYS[getNextPageIndex(activePage)];
                 pullCueLabel.textContent = nextKey ? t(currentLang, nextKey) : '';
             }
         }
@@ -666,7 +707,7 @@ function bootstrap() {
         if (rawPull <= 0 && !pullingPanel)
             return;
         const current = deck ? Math.round(deck.scrollLeft / Math.max(1, window.innerWidth)) : 0;
-        const shouldAdvance = !cancel && pullProgress >= 1 && current < PAGE_KEYS.length - 1;
+        const shouldAdvance = !cancel && pullProgress >= 1;
         rawPull = 0;
         pullProgress = 0;
         if (pullingPanel) {
@@ -680,7 +721,7 @@ function bootstrap() {
         }
         syncHomeFoot();
         if (shouldAdvance) {
-            goToPage(current + 1);
+            goToPage(getNextPageIndex(current));
         }
     }
     function isPanelAtBottom(panel) {
@@ -758,9 +799,6 @@ function bootstrap() {
         e.preventDefault();
         goToPage(0);
     });
-    backHomeBtn?.addEventListener('click', () => {
-        goToPage(0);
-    });
     window.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
             setMenuOpen(false);
@@ -824,6 +862,26 @@ function bootstrap() {
         if (isModalFocused)
             return;
         const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
+        // Неконфликтующие клавиши 3D-пейджера при активном Contact (ArrowLeft/ArrowRight всегда листают вкладки сайта)
+        if (current === CONTACT_PAGE_INDEX && contactPager) {
+            if (e.code === 'KeyL') {
+                e.preventDefault();
+                if (!e.repeat)
+                    contactPager.setBacklightHeld(true);
+                return;
+            }
+            if (e.code === 'KeyC') {
+                e.preventDefault();
+                if (!e.repeat)
+                    contactPager.copyCurrentContact();
+                return;
+            }
+            if (e.key === 'Enter' && tag !== 'BUTTON' && tag !== 'A') {
+                e.preventDefault();
+                contactPager.triggerAction();
+                return;
+            }
+        }
         if (e.key === 'ArrowRight') {
             e.preventDefault();
             goToPage(current + 1);
@@ -831,6 +889,11 @@ function bootstrap() {
         if (e.key === 'ArrowLeft') {
             e.preventDefault();
             goToPage(current - 1);
+        }
+    });
+    window.addEventListener('keyup', (e) => {
+        if (e.code === 'KeyL') {
+            contactPager?.setBacklightHeld(false);
         }
     });
     const HEADER_WAVE_RADIUS = 100;
@@ -925,7 +988,7 @@ function bootstrap() {
         const norm = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(rect.height, 1)));
         scrubTargetPointerNorm = norm;
         scrubberDirty = true;
-        const canPullNext = scrubActivePage < PAGE_KEYS.length - 1;
+        const canPullNext = true;
         if (isMusicRackActive(scrubActivePage)) {
             cassetteScene?.setRackScrollNorm(norm);
             lastRackScrubNorm = norm;
@@ -1147,12 +1210,34 @@ function bootstrap() {
         if (e.defaultPrevented || photosScene?.isViewerOpen())
             return;
         window.addScroll?.(0, -e.deltaY * 0.00028);
+        // Зацикливание на главную при протяжке нижнего края на вкладке Contact (через тот же #pull-cue)
+        if (!deck || isModalFocused || Math.abs(e.deltaX) > Math.abs(e.deltaY))
+            return;
+        const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
+        if (current !== CONTACT_PAGE_INDEX)
+            return;
+        const panel = panels[current];
+        if (!isPanelAtBottom(panel))
+            return;
+        if (e.deltaY > 0) {
+            rawPull = Math.min(260, rawPull + e.deltaY * 0.42);
+            applyPullVisual(current, true);
+            window.clearTimeout(wheelReleaseTimer);
+            wheelReleaseTimer = window.setTimeout(() => releasePull(false), 180);
+        }
+        else if (rawPull > 0) {
+            rawPull = Math.max(0, rawPull + e.deltaY * 0.6);
+            applyPullVisual(current, true);
+            if (rawPull <= 0)
+                releasePull(true);
+        }
     }, { passive: true });
     let lastTouchX = 0;
     let lastTouchY = 0;
     let lastTouchTime = performance.now();
     let touchStartX = 0;
     let touchStartY = 0;
+    let touchPullLocked = false;
     let touchGesture = 'idle';
     window.addEventListener('touchstart', (e) => {
         if (e.defaultPrevented)
@@ -1163,6 +1248,7 @@ function bootstrap() {
         isTouchActive = true;
         isPointerDown = true;
         touchGesture = 'idle';
+        touchPullLocked = false;
         lastTouchX = touch.clientX;
         lastTouchY = touch.clientY;
         lastTouchTime = performance.now();
@@ -1189,6 +1275,8 @@ function bootstrap() {
             }
             if (Math.abs(totalDx) > Math.abs(totalDy) * 1.15) {
                 touchGesture = 'horizontal';
+                if (rawPull > 0)
+                    releasePull(true);
                 resetMouseTracking(true);
             }
             else {
@@ -1210,6 +1298,23 @@ function bootstrap() {
         lastTouchY = touch.clientY;
         lastTouchTime = now;
         window.addScroll?.(0, dyMove * 0.00055);
+        if (!deck || isModalFocused)
+            return;
+        const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
+        if (current !== CONTACT_PAGE_INDEX)
+            return;
+        const panel = panels[current];
+        if (!isPanelAtBottom(panel))
+            return;
+        if (totalDy > TOUCH_DEADZONE_PX) {
+            touchPullLocked = true;
+            rawPull = Math.max(0, Math.min(260, (totalDy - TOUCH_DEADZONE_PX) * 0.78));
+            applyPullVisual(current, true);
+        }
+        else if (touchPullLocked) {
+            rawPull = 0;
+            applyPullVisual(current, false);
+        }
     }, { passive: true });
     window.addEventListener('touchend', () => {
         isTouchActive = false;
@@ -1217,6 +1322,10 @@ function bootstrap() {
         touchGesture = 'idle';
         lastTouchEndTime = performance.now();
         resetMouseTracking(false);
+        if (touchPullLocked || rawPull > 0) {
+            touchPullLocked = false;
+            releasePull(false);
+        }
     }, { passive: true });
     window.addEventListener('touchcancel', () => {
         isTouchActive = false;
@@ -1224,64 +1333,44 @@ function bootstrap() {
         touchGesture = 'idle';
         lastTouchEndTime = performance.now();
         resetMouseTracking(false);
+        if (touchPullLocked || rawPull > 0) {
+            touchPullLocked = false;
+            releasePull(true);
+        }
     }, { passive: true });
-    /**
-     * Чипы контактов: магнитное смещение (--mx-px/--my-px → CSS `translate`),
-     * блик под курсором (--mx/--my) и копирование e-mail с защитой от двойного клика.
-     */
-    function initContactChips() {
-        const chips = Array.from(document.querySelectorAll('[data-chip]'));
-        if (chips.length === 0)
-            return;
-        const canHover = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
-        const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        if (canHover && !reduceMotion) {
-            for (const chip of chips) {
-                chip.addEventListener('pointermove', (e) => {
-                    const rect = chip.getBoundingClientRect();
-                    if (rect.width <= 0 || rect.height <= 0)
-                        return;
-                    const px = (e.clientX - rect.left) / rect.width;
-                    const py = (e.clientY - rect.top) / rect.height;
-                    chip.style.setProperty('--mx', `${(px * 100).toFixed(1)}%`);
-                    chip.style.setProperty('--my', `${(py * 100).toFixed(1)}%`);
-                    chip.style.setProperty('--mx-px', `${((px - 0.5) * 6).toFixed(2)}px`);
-                    chip.style.setProperty('--my-px', `${((py - 0.5) * 4).toFixed(2)}px`);
-                });
-                chip.addEventListener('pointerleave', () => {
-                    chip.style.setProperty('--mx-px', '0px');
-                    chip.style.setProperty('--my-px', '0px');
-                });
+    const contactPagerStage = document.getElementById('contact-pager-stage');
+    const contactPanel = document.getElementById('panel-contact');
+    if (contactPagerStage && contactPanel) {
+        try {
+            contactPager = new PagerScene({
+                host: contactPagerStage,
+                panel: contactPanel,
+                audio,
+                lang: currentLang,
+                onLinkHover: () => {
+                    targetHuePhase += 0.1;
+                },
+                onMotionChange: (active) => {
+                    if (active !== isPagerMotionActive) {
+                        isPagerMotionActive = active;
+                        syncBgLoopPolicy();
+                    }
+                },
+            });
+            contactPager.setTheme(isDark);
+            contactPager.setAccent(activePalette.cssAccent);
+            const initialContactVisible = Math.abs(pageProgress - CONTACT_PAGE_INDEX) < 0.995;
+            lastContactVisible = initialContactVisible;
+            contactPager.setVisible(initialContactVisible);
+            if (getActivePageIndex() === CONTACT_PAGE_INDEX) {
+                lastContactActive = true;
+                contactPager.setActive(true);
             }
         }
-        const copyBtn = document.querySelector('[data-copy-email]');
-        const copyLabel = copyBtn?.querySelector('[data-copy-label]');
-        if (!copyBtn || !copyLabel)
-            return;
-        // Всегда возвращаем исходный e-mail: при быстром двойном клике текст
-        // «Copied!» не должен залипнуть навсегда.
-        let copyTimer;
-        copyBtn.addEventListener('click', async () => {
-            const email = copyBtn.dataset.copyEmail ?? '';
-            if (!email)
-                return;
-            try {
-                await navigator.clipboard.writeText(email);
-            }
-            catch {
-                window.location.href = `mailto:${email}`;
-                return;
-            }
-            copyLabel.textContent = t(currentLang, 'contact.copied');
-            copyBtn.classList.add('is-copied');
-            window.clearTimeout(copyTimer);
-            copyTimer = window.setTimeout(() => {
-                copyLabel.textContent = email;
-                copyBtn.classList.remove('is-copied');
-            }, 1600);
-        });
+        catch {
+            contactPager = null;
+        }
     }
-    initContactChips();
     initScrambleElements(() => isDeckScrolling);
     syncDynamicLabels();
     langBtn?.addEventListener('click', () => {
@@ -1290,6 +1379,7 @@ function bootstrap() {
         syncDynamicLabels();
         syncHeaderAudioUI(audio.getState());
         renderMusicShelves(playlist.getTracks());
+        contactPager?.setLang(currentLang);
         langSwirlDir = -langSwirlDir;
         window.triggerSwirl?.(langSwirlDir * 1.15);
     });
@@ -1300,8 +1390,8 @@ function bootstrap() {
     let pendingPanelScrollPx = 0;
     let lastTime = performance.now();
     let tickRafId = 0;
-    // Лёгкий отклик WebGL-фона при наведении на интерактивные строки списка и чипы контактов (только мышь)
-    document.querySelectorAll('.ed-link, .contact-chip').forEach((row) => {
+    // Лёгкий отклик WebGL-фона при наведении на интерактивные строки списка (только мышь)
+    document.querySelectorAll('.ed-link').forEach((row) => {
         row.addEventListener('pointerenter', (e) => {
             if (e.pointerType !== 'mouse')
                 return;
@@ -1447,6 +1537,7 @@ function bootstrap() {
             window.setMouse?.(rawNx * GYRO_STRENGTH, rawNy * GYRO_STRENGTH);
             cassetteScene?.setTilt(rawNx, rawNy);
             photosScene?.setTilt(rawNx, rawNy);
+            contactPager?.setTilt(rawNx, rawNy);
         }
         const DeviceOrientationWithPerm = DeviceOrientationEvent;
         if (typeof DeviceOrientationWithPerm.requestPermission === 'function') {
@@ -1540,10 +1631,13 @@ function bootstrap() {
             }
         }
         const bands = audio.getAudioBands();
-        window.setAudio?.(bands.bass, bands.mid, bands.high, bands.pulse);
+        const audioAudible = !audio.isMuted() && audio.isPlaying;
+        const bgAudioActive = !isReducedMotion && audioAudible;
+        window.setAudio?.(bgAudioActive ? bands.bass : 0, bgAudioActive ? bands.mid : 0, bgAudioActive ? bands.high : 0, bgAudioActive ? bands.pulse : 0);
         cassetteScene?.setAudioBands(bands);
         photosScene?.setAudioBands(bands.bass, bands.mid, bands.high, bands.pulse);
-        if (bands.mid > 0.01 || bands.pulse > 0.01) {
+        contactPager?.setAudioBands(audioAudible ? bands : ZERO_AUDIO_BANDS);
+        if (bgAudioActive && (bands.mid > 0.01 || bands.pulse > 0.01)) {
             targetHuePhase += (bands.mid * 0.48 + bands.pulse * 0.95) * dt;
         }
         const hasAudioSpectrum = audio.fillSpectrumBars(cavaRaw);
@@ -1643,8 +1737,10 @@ function bootstrap() {
         const totalHue = currentHuePhase + pageProgress * 0.72;
         window.setHuePhase?.(totalHue);
         const nextAccent = updateAccentByPhase(activePalette.accentHue, totalHue, isDark, now);
-        if (nextAccent)
+        if (nextAccent) {
             cassetteScene?.setAccent(nextAccent);
+            contactPager?.setAccent(nextAccent);
+        }
         const deltaY = pendingPanelScrollPx;
         pendingPanelScrollPx = 0;
         const velocity = dt > 0 ? deltaY / dt : 0;

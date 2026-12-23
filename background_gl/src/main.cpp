@@ -2,22 +2,26 @@
 #include <GLFW/glfw3.h>
 #include <emscripten.h>
 #include <emscripten/html5.h>
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include "shaders.h"
 
-constexpr int FBO_SIZE = 256;
+// Компактный пропорциональный downscaled FBO для PASS 1 + PASS 2 (макс. сторона 384px, GL_LINEAR)
+constexpr int FBO_MAX_SIDE = 384;
+constexpr int FBO_MIN_SIDE = 128;
 
 GLFWwindow *window = nullptr;
 GLuint baseProg = 0, blurProg = 0, finalProg = 0;
 GLuint fbo[2] = {0, 0};
 GLuint fboTex[2] = {0, 0};
 GLuint quadVbo = 0;
+int fboWidth = 0, fboHeight = 0;
 
 // Uniform-локации
 struct {
-  GLint flow, time, seed, huePhase, darkMode, audioBass, audioMid, audioPulse,
-      audioRot, c0, c1, c2, c3;
+  GLint flow, time, seed, huePhase, darkMode, pageOffset, audioBass, audioMid,
+      audioPulse, audioRot, c0, c1, c2, c3;
 } uBase;
 
 struct {
@@ -27,7 +31,7 @@ struct {
 struct {
   GLint tex, flow, time, res, mouse, mouseVel, pageOffset, scrollPos,
       distortion, swirl, darkMode, audioBass, audioMid, audioHigh, audioPulse,
-      audioRot, audioStretch;
+      audioRot, audioStretch, reducedMotion;
 } uFinal;
 
 // Состояние анимации
@@ -41,6 +45,7 @@ float huePhase = 0.0f;
 float sceneSeed = 0.0f;
 float targetDarkMode = 0.0f, currentDarkMode = 0.0f;
 float targetPageOffset = 0.0f, currentPageOffset = 0.0f;
+float reducedMotionFlag = 0.0f;
 
 // Ленивый тягучий 2D-скролл (остаётся на месте, работает по X и Y)
 float targetScrollX = 0.0f, targetScrollY = 0.0f;
@@ -55,7 +60,7 @@ bool isTabHidden = false;
 bool isExternallyPaused = false;
 bool isMainLoopPaused = false;
 
-// Аудио-реактивность (вращение, пульс-увеличение, эластичное растяжение)
+// Аудио-реактивность (мягкое вращение, пульс-увеличение, эластичное растяжение)
 float targetAudioBass = 0.0f, targetAudioMid = 0.0f;
 float targetAudioHigh = 0.0f, targetAudioPulse = 0.0f;
 float audioBass = 0.0f, audioMid = 0.0f;
@@ -63,14 +68,14 @@ float audioHigh = 0.0f, audioPulse = 0.0f;
 float audioRotAngle = 0.0f, audioRotVel = 0.0f;
 float audioStretchPhase = 0.0f, audioStretchAngle = 0.0f, audioStretchAmt = 0.0f;
 
-float targetPalette[4][3] = {{0.985f, 0.984f, 0.992f},
-                             {0.945f, 0.840f, 0.905f},
-                             {0.815f, 0.910f, 0.980f},
-                             {0.880f, 0.840f, 0.970f}};
-float currentPalette[4][3] = {{0.985f, 0.984f, 0.992f},
-                              {0.945f, 0.840f, 0.905f},
-                              {0.815f, 0.910f, 0.980f},
-                              {0.880f, 0.840f, 0.970f}};
+float targetPalette[4][3] = {{0.925f, 0.918f, 0.900f},
+                             {0.840f, 0.720f, 0.790f},
+                             {0.680f, 0.790f, 0.875f},
+                             {0.770f, 0.735f, 0.865f}};
+float currentPalette[4][3] = {{0.925f, 0.918f, 0.900f},
+                              {0.840f, 0.720f, 0.790f},
+                              {0.680f, 0.790f, 0.875f},
+                              {0.770f, 0.735f, 0.865f}};
 
 GLuint compileShader(GLenum type, const char *source) {
   GLuint shader = glCreateShader(type);
@@ -111,13 +116,47 @@ GLuint createProgram(const char *vsSrc, const char *fsSrc) {
   return prog;
 }
 
+void ensureFboSize(int canvasW, int canvasH) {
+  if (canvasW <= 0 || canvasH <= 0)
+    return;
+  int targetW = FBO_MAX_SIDE;
+  int targetH = FBO_MAX_SIDE;
+  if (canvasW >= canvasH) {
+    targetW = FBO_MAX_SIDE;
+    targetH = std::max(
+        FBO_MIN_SIDE,
+        static_cast<int>(std::round(static_cast<float>(FBO_MAX_SIDE) *
+                                    static_cast<float>(canvasH) /
+                                    static_cast<float>(canvasW))));
+  } else {
+    targetH = FBO_MAX_SIDE;
+    targetW = std::max(
+        FBO_MIN_SIDE,
+        static_cast<int>(std::round(static_cast<float>(FBO_MAX_SIDE) *
+                                    static_cast<float>(canvasW) /
+                                    static_cast<float>(canvasH))));
+  }
+  if (targetW == fboWidth && targetH == fboHeight)
+    return;
+
+  fboWidth = targetW;
+  fboHeight = targetH;
+  for (int i = 0; i < 2; i++) {
+    glBindTexture(GL_TEXTURE_2D, fboTex[i]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fboWidth, fboHeight, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, nullptr);
+  }
+}
+
 void initFBOs() {
   glGenFramebuffers(2, fbo);
   glGenTextures(2, fboTex);
 
+  fboWidth = FBO_MAX_SIDE;
+  fboHeight = FBO_MAX_SIDE;
   for (int i = 0; i < 2; i++) {
     glBindTexture(GL_TEXTURE_2D, fboTex[i]);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, FBO_SIZE, FBO_SIZE, 0, GL_RGBA,
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fboWidth, fboHeight, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -158,6 +197,11 @@ void setPaused(int paused) {
 }
 
 EMSCRIPTEN_KEEPALIVE
+void setReducedMotion(int reduced) {
+  reducedMotionFlag = reduced != 0 ? 1.0f : 0.0f;
+}
+
+EMSCRIPTEN_KEEPALIVE
 void setDistortion(float value) {
   if (value > 0.7f)
     value = 0.7f;
@@ -195,7 +239,11 @@ EMSCRIPTEN_KEEPALIVE
 void setDarkMode(float dark) { targetDarkMode = dark > 0.5f ? 1.0f : 0.0f; }
 
 EMSCRIPTEN_KEEPALIVE
-void triggerSwirl(float strength) { swirlVelocity += strength * 2.8f; }
+void triggerSwirl(float strength) {
+  if (reducedMotionFlag > 0.5f)
+    return;
+  swirlVelocity += strength * 2.8f;
+}
 
 EMSCRIPTEN_KEEPALIVE
 void addScroll(float dx, float dy) {
@@ -230,6 +278,13 @@ void setAudio(float bass, float mid, float high, float pulse) {
       return 0.0f;
     return v > 1.0f ? 1.0f : v;
   };
+  if (reducedMotionFlag > 0.5f) {
+    targetAudioBass = 0.0f;
+    targetAudioMid = 0.0f;
+    targetAudioHigh = 0.0f;
+    targetAudioPulse = 0.0f;
+    return;
+  }
   targetAudioBass = clamp01(bass);
   targetAudioMid = clamp01(mid);
   targetAudioHigh = clamp01(high);
@@ -248,48 +303,49 @@ void renderFrame() {
   lastFrameMs = nowMs;
 
   float nowSec = static_cast<float>(nowMs / 1000.0);
+  float motionScale = reducedMotionFlag > 0.5f ? 0.0f : 1.0f;
 
-  // Органическое «дыхание» течения + быстрая атака / жидкое затухание аудио
   auto smoothAR = [dt](float current, float target, float attack, float release) {
     float rate = target > current ? attack : release;
     return current + (target - current) * (1.0f - std::exp(-rate * dt));
   };
 
-  audioBass = smoothAR(audioBass, targetAudioBass, 26.0f, 5.5f);
-  audioMid = smoothAR(audioMid, targetAudioMid, 16.0f, 4.8f);
-  audioHigh = smoothAR(audioHigh, targetAudioHigh, 20.0f, 6.5f);
-  audioPulse = smoothAR(audioPulse, targetAudioPulse, 34.0f, 4.5f);
+  audioBass = smoothAR(audioBass, targetAudioBass * motionScale, 26.0f, 5.5f);
+  audioMid = smoothAR(audioMid, targetAudioMid * motionScale, 16.0f, 4.8f);
+  audioHigh = smoothAR(audioHigh, targetAudioHigh * motionScale, 20.0f, 6.5f);
+  audioPulse = smoothAR(audioPulse, targetAudioPulse * motionScale, 34.0f, 4.5f);
 
-  float rotImpulse = audioBass * 0.55f + audioMid * 0.45f + audioPulse * 1.45f;
+  float rotImpulse = audioBass * 0.50f + audioMid * 0.40f + audioPulse * 1.25f;
   float rotDirWave = 0.72f + 0.55f * std::sin(nowSec * 0.21f);
   audioRotVel +=
       (rotImpulse * rotDirWave - audioRotVel) * (1.0f - std::exp(-6.0f * dt));
   audioRotAngle += audioRotVel * dt;
 
   audioStretchPhase +=
-      (0.9f + audioMid * 2.8f + audioHigh * 2.2f + audioPulse * 3.5f) * dt;
-  audioStretchAngle += (0.28f + audioMid * 0.9f) * dt;
+      (0.9f + audioMid * 2.4f + audioHigh * 1.9f + audioPulse * 3.0f) * dt;
+  audioStretchAngle += (0.28f + audioMid * 0.8f) * dt;
   float targetStretch =
-      (audioMid * 0.26f + audioBass * 0.14f + audioPulse * 0.24f) *
+      (audioMid * 0.20f + audioBass * 0.11f + audioPulse * 0.18f) *
       (0.45f + 0.55f * std::sin(audioStretchPhase));
   audioStretchAmt +=
       (targetStretch - audioStretchAmt) * (1.0f - std::exp(-11.0f * dt));
 
   float organicSpeed =
-      0.28f * std::sin(nowSec * 0.27f) + 0.14f * std::cos(nowSec * 0.63f);
+      (0.28f * std::sin(nowSec * 0.27f) + 0.14f * std::cos(nowSec * 0.63f)) *
+      motionScale;
 
   // Затухание вихря
   swirlVelocity *= std::exp(-3.2f * dt);
   currentSwirl += swirlVelocity * dt;
   currentSwirl *= std::exp(-2.4f * dt);
   currentPageOffset +=
-      (targetPageOffset - currentPageOffset) * (1.0f - std::exp(-2.0f * dt));
+      (targetPageOffset - currentPageOffset) * (1.0f - std::exp(-2.2f * dt));
 
-  flowTime += (organicSpeed + swirlVelocity * 0.35f + audioBass * 1.05f +
-               audioMid * 0.75f + audioPulse * 1.45f) *
+  flowTime += (organicSpeed + swirlVelocity * 0.35f +
+               (audioBass * 0.90f + audioMid * 0.62f + audioPulse * 1.22f) *
+                   motionScale) *
               dt;
 
-  // Плавные переходы состояния
   float smoothFast = 1.0f - std::exp(-7.0f * dt);
   float smoothSlow = 1.0f - std::exp(-3.0f * dt);
   float smoothMouse = 1.0f - std::exp(-2.6f * dt);
@@ -302,7 +358,6 @@ void renderFrame() {
   currentScrollX += (targetScrollX - currentScrollX) * smoothScroll;
   currentScrollY += (targetScrollY - currentScrollY) * smoothScroll;
 
-  // Скорость курсора для мягкого широкого натяжения фона
   float safeDt = dt > 0.008f ? dt : 0.008f;
   float vx = (targetMouseX - prevMouseX) / safeDt * 0.12f;
   float vy = (targetMouseY - prevMouseY) / safeDt * 0.12f;
@@ -320,19 +375,26 @@ void renderFrame() {
     }
   }
 
+  int width, height;
+  emscripten_get_canvas_element_size("#bg-canvas", &width, &height);
+  if (width <= 0 || height <= 0)
+    return;
+  ensureFboSize(width, height);
+
   glBindBuffer(GL_ARRAY_BUFFER, quadVbo);
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
 
-  // --- PASS 1: Рисуем цветовые пятна в fbo[0] ---
+  // --- PASS 1: Мягкие органичные цветовые пятна + диагональная aurora-лента в fbo[0] ---
   glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
-  glViewport(0, 0, FBO_SIZE, FBO_SIZE);
+  glViewport(0, 0, fboWidth, fboHeight);
   glUseProgram(baseProg);
   glUniform1f(uBase.flow, flowTime);
-  glUniform1f(uBase.time, nowSec);
+  glUniform1f(uBase.time, nowSec * motionScale);
   glUniform1f(uBase.seed, sceneSeed);
   glUniform1f(uBase.huePhase, huePhase);
   glUniform1f(uBase.darkMode, currentDarkMode);
+  glUniform1f(uBase.pageOffset, currentPageOffset);
   glUniform1f(uBase.audioBass, audioBass);
   glUniform1f(uBase.audioMid, audioMid);
   glUniform1f(uBase.audioPulse, audioPulse);
@@ -343,9 +405,10 @@ void renderFrame() {
   glUniform3fv(uBase.c3, 1, currentPalette[3]);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-  // --- PASS 2: 4 прохода Kawase Blur (Ping-Pong) ---
+  // --- PASS 2: 4 прохода Kawase Blur (Ping-Pong в пропорциональном downscaled FBO) ---
   glUseProgram(blurProg);
-  glUniform2f(uBlur.texelSize, 1.0f / FBO_SIZE, 1.0f / FBO_SIZE);
+  glUniform2f(uBlur.texelSize, 1.0f / static_cast<float>(fboWidth),
+              1.0f / static_cast<float>(fboHeight));
   glUniform1i(uBlur.tex, 0);
   glActiveTexture(GL_TEXTURE0);
 
@@ -360,11 +423,7 @@ void renderFrame() {
     srcIdx = dstIdx;
   }
 
-  // --- PASS 3: Финальный экран с Domain Warping, вихрем и хроматической волной
-  int width, height;
-  emscripten_get_canvas_element_size("#bg-canvas", &width, &height);
-  if (width <= 0 || height <= 0)
-    return;
+  // --- PASS 3: Финальный экран с чистым Domain Warping ---
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glViewport(0, 0, width, height);
 
@@ -388,6 +447,7 @@ void renderFrame() {
   glUniform1f(uFinal.audioPulse, audioPulse);
   glUniform1f(uFinal.audioRot, audioRotAngle);
   glUniform2f(uFinal.audioStretch, audioStretchAmt, audioStretchAngle);
+  glUniform1f(uFinal.reducedMotion, reducedMotionFlag);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
   glfwSwapBuffers(window);
@@ -417,6 +477,7 @@ int main() {
   sceneSeed = emscripten_random() * 100.0f;
   uBase.huePhase = glGetUniformLocation(baseProg, "u_huePhase");
   uBase.darkMode = glGetUniformLocation(baseProg, "u_darkMode");
+  uBase.pageOffset = glGetUniformLocation(baseProg, "u_pageOffset");
   uBase.audioBass = glGetUniformLocation(baseProg, "u_audioBass");
   uBase.audioMid = glGetUniformLocation(baseProg, "u_audioMid");
   uBase.audioPulse = glGetUniformLocation(baseProg, "u_audioPulse");
@@ -447,6 +508,7 @@ int main() {
   uFinal.audioPulse = glGetUniformLocation(finalProg, "u_audioPulse");
   uFinal.audioRot = glGetUniformLocation(finalProg, "u_audioRot");
   uFinal.audioStretch = glGetUniformLocation(finalProg, "u_audioStretch");
+  uFinal.reducedMotion = glGetUniformLocation(finalProg, "u_reducedMotion");
 
   GLfloat vertices[] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};
   glGenBuffers(1, &quadVbo);

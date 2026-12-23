@@ -51,10 +51,10 @@ export function generatePearlPalette(isDark = false): PearlPalette {
       hslToRgb(baseHue - 24, 35 + Math.random() * 15, 66 + Math.random() * 8),// светлый шёлковый блик
     ]
     : [
-      hslToRgb(baseHue, 10 + Math.random() * 8, 97.2 + Math.random() * 1.5),
-      hslToRgb(baseHue + 15, 58 + Math.random() * 16, 76 + Math.random() * 6),
-      hslToRgb(baseHue + 125, 60 + Math.random() * 16, 75 + Math.random() * 6),
-      hslToRgb(baseHue + 235, 55 + Math.random() * 16, 75 + Math.random() * 6),
+      hslToRgb(36 + (baseHue % 24) - 12, 16 + Math.random() * 6, 91.2 + Math.random() * 1.4), // тёплая минеральная бумага вместо стерильного белого
+      hslToRgb(baseHue + 12, 54 + Math.random() * 14, 64 + Math.random() * 6),                // плотный основной пигмент
+      hslToRgb(baseHue + 122, 56 + Math.random() * 14, 62 + Math.random() * 6),               // контрастная лента
+      hslToRgb(baseHue + 232, 50 + Math.random() * 14, 66 + Math.random() * 6),               // мягкий оптический акцент
     ];
 
   raw.sort((a, b) => (isDark ? getLuminance(a) - getLuminance(b) : getLuminance(b) - getLuminance(a)));
