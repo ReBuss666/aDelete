@@ -27,7 +27,8 @@ struct {
 struct {
   GLint tex, flow, time, res, mouse, mouseVel, pageOffset, scrollPos,
       distortion, swirl, darkMode, audioBass, audioMid, audioHigh, audioPulse,
-      audioRot, audioStretch;
+      audioRot, audioStretch, audioRipplePhase, photoFlowVel, photoFlowPos,
+      photoLoopPulse, pulseCenter, pulseWaves, reducedMotion;
 } uFinal;
 
 // Состояние анимации
@@ -41,6 +42,7 @@ float huePhase = 0.0f;
 float sceneSeed = 0.0f;
 float targetDarkMode = 0.0f, currentDarkMode = 0.0f;
 float targetPageOffset = 0.0f, currentPageOffset = 0.0f;
+float reducedMotionFlag = 0.0f;
 
 // Ленивый тягучий 2D-скролл (остаётся на месте, работает по X и Y)
 float targetScrollX = 0.0f, targetScrollY = 0.0f;
@@ -55,22 +57,35 @@ bool isTabHidden = false;
 bool isExternallyPaused = false;
 bool isMainLoopPaused = false;
 
-// Аудио-реактивность (вращение, пульс-увеличение, эластичное растяжение)
+// Аудио-реактивность (вращение, пульс-увеличение, эластичное растяжение, рябь в такт)
 float targetAudioBass = 0.0f, targetAudioMid = 0.0f;
 float targetAudioHigh = 0.0f, targetAudioPulse = 0.0f;
 float audioBass = 0.0f, audioMid = 0.0f;
 float audioHigh = 0.0f, audioPulse = 0.0f;
 float audioRotAngle = 0.0f, audioRotVel = 0.0f;
 float audioStretchPhase = 0.0f, audioStretchAngle = 0.0f, audioStretchAmt = 0.0f;
+float audioRipplePhase = 0.0f;
 
-float targetPalette[4][3] = {{0.985f, 0.984f, 0.992f},
-                             {0.945f, 0.840f, 0.905f},
-                             {0.815f, 0.910f, 0.980f},
-                             {0.880f, 0.840f, 0.970f}};
-float currentPalette[4][3] = {{0.985f, 0.984f, 0.992f},
-                              {0.945f, 0.840f, 0.905f},
-                              {0.815f, 0.910f, 0.980f},
-                              {0.880f, 0.840f, 0.970f}};
+// Реакция на скролл и закольцовывание галереи Photos
+float targetPhotoFlowVel = 0.0f;
+float currentPhotoFlowVel = 0.0f;
+float photoFlowPos = 0.0f;
+float photoLoopPulse = 0.0f;
+
+// Два независимых радиальных кольца давления от «бзз-бзз» пейджера (Contact)
+float pulseCenterX = 0.5f, pulseCenterY = 0.5f;
+float pulseAmpA = 0.0f, pulseRadA = 0.0f;
+float pulseAmpB = 0.0f, pulseRadB = 0.0f;
+int nextPulseSlot = 0;
+
+float targetPalette[4][3] = {{0.925f, 0.918f, 0.900f},
+                             {0.840f, 0.720f, 0.790f},
+                             {0.680f, 0.790f, 0.875f},
+                             {0.770f, 0.735f, 0.865f}};
+float currentPalette[4][3] = {{0.925f, 0.918f, 0.900f},
+                              {0.840f, 0.720f, 0.790f},
+                              {0.680f, 0.790f, 0.875f},
+                              {0.770f, 0.735f, 0.865f}};
 
 GLuint compileShader(GLenum type, const char *source) {
   GLuint shader = glCreateShader(type);
@@ -158,6 +173,17 @@ void setPaused(int paused) {
 }
 
 EMSCRIPTEN_KEEPALIVE
+void setReducedMotion(int reduced) {
+  reducedMotionFlag = reduced != 0 ? 1.0f : 0.0f;
+  if (reduced != 0) {
+    pulseAmpA = 0.0f;
+    pulseAmpB = 0.0f;
+    photoLoopPulse = 0.0f;
+    targetPhotoFlowVel = 0.0f;
+  }
+}
+
+EMSCRIPTEN_KEEPALIVE
 void setDistortion(float value) {
   if (value > 0.7f)
     value = 0.7f;
@@ -195,7 +221,11 @@ EMSCRIPTEN_KEEPALIVE
 void setDarkMode(float dark) { targetDarkMode = dark > 0.5f ? 1.0f : 0.0f; }
 
 EMSCRIPTEN_KEEPALIVE
-void triggerSwirl(float strength) { swirlVelocity += strength * 2.8f; }
+void triggerSwirl(float strength) {
+  if (reducedMotionFlag > 0.5f)
+    return;
+  swirlVelocity += strength * 2.8f;
+}
 
 EMSCRIPTEN_KEEPALIVE
 void addScroll(float dx, float dy) {
@@ -230,10 +260,66 @@ void setAudio(float bass, float mid, float high, float pulse) {
       return 0.0f;
     return v > 1.0f ? 1.0f : v;
   };
+  if (reducedMotionFlag > 0.5f) {
+    targetAudioBass = 0.0f;
+    targetAudioMid = 0.0f;
+    targetAudioHigh = 0.0f;
+    targetAudioPulse = 0.0f;
+    return;
+  }
   targetAudioBass = clamp01(bass);
   targetAudioMid = clamp01(mid);
   targetAudioHigh = clamp01(high);
   targetAudioPulse = clamp01(pulse);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void setPhotoFlow(float flowVel, float loopImpulse) {
+  if (reducedMotionFlag > 0.5f) {
+    targetPhotoFlowVel = 0.0f;
+    return;
+  }
+  if (!std::isfinite(flowVel))
+    flowVel = 0.0f;
+  if (flowVel > 2.2f)
+    flowVel = 2.2f;
+  if (flowVel < -2.2f)
+    flowVel = -2.2f;
+  targetPhotoFlowVel = flowVel;
+  if (std::isfinite(loopImpulse) && loopImpulse > 0.01f) {
+    float next = photoLoopPulse + loopImpulse;
+    photoLoopPulse = next > 1.0f ? 1.0f : next;
+  }
+}
+
+EMSCRIPTEN_KEEPALIVE
+void triggerPagerPulse(float strength, float cx, float cy) {
+  if (reducedMotionFlag > 0.5f)
+    return;
+  if (!std::isfinite(strength) || strength <= 0.0f)
+    return;
+  if (strength > 1.5f)
+    strength = 1.5f;
+  if (std::isfinite(cx))
+    pulseCenterX = cx < 0.05f ? 0.05f : (cx > 0.95f ? 0.95f : cx);
+  if (std::isfinite(cy))
+    pulseCenterY = cy < 0.05f ? 0.05f : (cy > 0.95f ? 0.95f : cy);
+
+  if (nextPulseSlot == 0) {
+    pulseAmpA = strength;
+    pulseRadA = 0.02f;
+    nextPulseSlot = 1;
+  } else {
+    pulseAmpB = strength;
+    pulseRadB = 0.02f;
+    nextPulseSlot = 0;
+  }
+}
+
+EMSCRIPTEN_KEEPALIVE
+void clearPagerPulse() {
+  pulseAmpA *= 0.25f;
+  pulseAmpB *= 0.25f;
 }
 }
 
@@ -248,48 +334,77 @@ void renderFrame() {
   lastFrameMs = nowMs;
 
   float nowSec = static_cast<float>(nowMs / 1000.0);
+  float motionScale = reducedMotionFlag > 0.5f ? 0.0f : 1.0f;
 
-  // Органическое «дыхание» течения + быстрая атака / жидкое затухание аудио
   auto smoothAR = [dt](float current, float target, float attack, float release) {
     float rate = target > current ? attack : release;
     return current + (target - current) * (1.0f - std::exp(-rate * dt));
   };
 
-  audioBass = smoothAR(audioBass, targetAudioBass, 26.0f, 5.5f);
-  audioMid = smoothAR(audioMid, targetAudioMid, 16.0f, 4.8f);
-  audioHigh = smoothAR(audioHigh, targetAudioHigh, 20.0f, 6.5f);
-  audioPulse = smoothAR(audioPulse, targetAudioPulse, 34.0f, 4.5f);
+  audioBass = smoothAR(audioBass, targetAudioBass * motionScale, 26.0f, 5.5f);
+  audioMid = smoothAR(audioMid, targetAudioMid * motionScale, 16.0f, 4.8f);
+  audioHigh = smoothAR(audioHigh, targetAudioHigh * motionScale, 20.0f, 6.5f);
+  audioPulse = smoothAR(audioPulse, targetAudioPulse * motionScale, 34.0f, 4.5f);
 
-  float rotImpulse = audioBass * 0.55f + audioMid * 0.45f + audioPulse * 1.45f;
+  float rotImpulse = audioBass * 0.52f + audioMid * 0.42f + audioPulse * 1.35f;
   float rotDirWave = 0.72f + 0.55f * std::sin(nowSec * 0.21f);
   audioRotVel +=
       (rotImpulse * rotDirWave - audioRotVel) * (1.0f - std::exp(-6.0f * dt));
   audioRotAngle += audioRotVel * dt;
 
+  audioRipplePhase +=
+      (3.4f + audioBass * 4.8f + audioPulse * 6.2f) * dt * motionScale;
+
   audioStretchPhase +=
-      (0.9f + audioMid * 2.8f + audioHigh * 2.2f + audioPulse * 3.5f) * dt;
-  audioStretchAngle += (0.28f + audioMid * 0.9f) * dt;
+      (0.9f + audioMid * 2.6f + audioHigh * 2.0f + audioPulse * 3.2f) * dt;
+  audioStretchAngle += (0.28f + audioMid * 0.85f) * dt;
   float targetStretch =
-      (audioMid * 0.26f + audioBass * 0.14f + audioPulse * 0.24f) *
+      (audioMid * 0.22f + audioBass * 0.12f + audioPulse * 0.20f) *
       (0.45f + 0.55f * std::sin(audioStretchPhase));
   audioStretchAmt +=
       (targetStretch - audioStretchAmt) * (1.0f - std::exp(-11.0f * dt));
 
+  // Сглаженный поток фото + фаза переката закольцовывания
+  currentPhotoFlowVel +=
+      (targetPhotoFlowVel * motionScale - currentPhotoFlowVel) *
+      (1.0f - std::exp(-6.5f * dt));
+  if (std::fabs(currentPhotoFlowVel) < 0.0005f)
+    currentPhotoFlowVel = 0.0f;
+  photoFlowPos += currentPhotoFlowVel * dt * 0.85f;
+  photoLoopPulse *= std::exp(-2.6f * dt);
+  if (photoLoopPulse < 0.002f)
+    photoLoopPulse = 0.0f;
+
+  // Два радиальных кольца давления от пейджера («бзз-бзз»)
+  if (pulseAmpA > 0.002f) {
+    pulseRadA += dt * 1.18f;
+    pulseAmpA *= std::exp(-2.85f * dt);
+  } else {
+    pulseAmpA = 0.0f;
+  }
+  if (pulseAmpB > 0.002f) {
+    pulseRadB += dt * 1.18f;
+    pulseAmpB *= std::exp(-2.85f * dt);
+  } else {
+    pulseAmpB = 0.0f;
+  }
+
   float organicSpeed =
-      0.28f * std::sin(nowSec * 0.27f) + 0.14f * std::cos(nowSec * 0.63f);
+      (0.28f * std::sin(nowSec * 0.27f) + 0.14f * std::cos(nowSec * 0.63f)) *
+      motionScale;
 
   // Затухание вихря
   swirlVelocity *= std::exp(-3.2f * dt);
   currentSwirl += swirlVelocity * dt;
   currentSwirl *= std::exp(-2.4f * dt);
   currentPageOffset +=
-      (targetPageOffset - currentPageOffset) * (1.0f - std::exp(-2.0f * dt));
+      (targetPageOffset - currentPageOffset) * (1.0f - std::exp(-2.2f * dt));
 
-  flowTime += (organicSpeed + swirlVelocity * 0.35f + audioBass * 1.05f +
-               audioMid * 0.75f + audioPulse * 1.45f) *
+  flowTime += (organicSpeed + swirlVelocity * 0.35f +
+               (audioBass * 0.95f + audioMid * 0.68f + audioPulse * 1.32f) *
+                   motionScale) *
               dt;
 
-  // Плавные переходы состояния
   float smoothFast = 1.0f - std::exp(-7.0f * dt);
   float smoothSlow = 1.0f - std::exp(-3.0f * dt);
   float smoothMouse = 1.0f - std::exp(-2.6f * dt);
@@ -302,7 +417,6 @@ void renderFrame() {
   currentScrollX += (targetScrollX - currentScrollX) * smoothScroll;
   currentScrollY += (targetScrollY - currentScrollY) * smoothScroll;
 
-  // Скорость курсора для мягкого широкого натяжения фона
   float safeDt = dt > 0.008f ? dt : 0.008f;
   float vx = (targetMouseX - prevMouseX) / safeDt * 0.12f;
   float vy = (targetMouseY - prevMouseY) / safeDt * 0.12f;
@@ -329,7 +443,7 @@ void renderFrame() {
   glViewport(0, 0, FBO_SIZE, FBO_SIZE);
   glUseProgram(baseProg);
   glUniform1f(uBase.flow, flowTime);
-  glUniform1f(uBase.time, nowSec);
+  glUniform1f(uBase.time, nowSec * motionScale);
   glUniform1f(uBase.seed, sceneSeed);
   glUniform1f(uBase.huePhase, huePhase);
   glUniform1f(uBase.darkMode, currentDarkMode);
@@ -360,7 +474,7 @@ void renderFrame() {
     srcIdx = dstIdx;
   }
 
-  // --- PASS 3: Финальный экран с Domain Warping, вихрем и хроматической волной
+  // --- PASS 3: Финальный экран с оптическими фигурами и реактивными волнами ---
   int width, height;
   emscripten_get_canvas_element_size("#bg-canvas", &width, &height);
   if (width <= 0 || height <= 0)
@@ -388,6 +502,13 @@ void renderFrame() {
   glUniform1f(uFinal.audioPulse, audioPulse);
   glUniform1f(uFinal.audioRot, audioRotAngle);
   glUniform2f(uFinal.audioStretch, audioStretchAmt, audioStretchAngle);
+  glUniform1f(uFinal.audioRipplePhase, audioRipplePhase);
+  glUniform1f(uFinal.photoFlowVel, currentPhotoFlowVel);
+  glUniform1f(uFinal.photoFlowPos, photoFlowPos);
+  glUniform1f(uFinal.photoLoopPulse, photoLoopPulse);
+  glUniform2f(uFinal.pulseCenter, pulseCenterX, pulseCenterY);
+  glUniform4f(uFinal.pulseWaves, pulseAmpA, pulseRadA, pulseAmpB, pulseRadB);
+  glUniform1f(uFinal.reducedMotion, reducedMotionFlag);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
   glfwSwapBuffers(window);
@@ -447,6 +568,13 @@ int main() {
   uFinal.audioPulse = glGetUniformLocation(finalProg, "u_audioPulse");
   uFinal.audioRot = glGetUniformLocation(finalProg, "u_audioRot");
   uFinal.audioStretch = glGetUniformLocation(finalProg, "u_audioStretch");
+  uFinal.audioRipplePhase = glGetUniformLocation(finalProg, "u_audioRipplePhase");
+  uFinal.photoFlowVel = glGetUniformLocation(finalProg, "u_photoFlowVel");
+  uFinal.photoFlowPos = glGetUniformLocation(finalProg, "u_photoFlowPos");
+  uFinal.photoLoopPulse = glGetUniformLocation(finalProg, "u_photoLoopPulse");
+  uFinal.pulseCenter = glGetUniformLocation(finalProg, "u_pulseCenter");
+  uFinal.pulseWaves = glGetUniformLocation(finalProg, "u_pulseWaves");
+  uFinal.reducedMotion = glGetUniformLocation(finalProg, "u_reducedMotion");
 
   GLfloat vertices[] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};
   glGenBuffers(1, &quadVbo);

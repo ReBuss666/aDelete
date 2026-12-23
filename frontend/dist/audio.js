@@ -973,6 +973,84 @@ export class AudioController {
         const vol = clamp(volume, 0.05, 1.5);
         const noise = this.getNoiseBuffer();
         const t0 = ctx.currentTime + 0.004;
+        if (kind === 'pager-beep') {
+            // Короткий пьезо-бип ретро-пейджера (~2040 Hz, ~40 мс, мягкий envelope без щелчка)
+            const osc = ctx.createOscillator();
+            osc.type = 'sine';
+            const baseFreq = 2040 + (Math.random() - 0.5) * 90;
+            osc.frequency.setValueAtTime(baseFreq, t0);
+            osc.frequency.setValueAtTime(baseFreq * 1.015, t0 + 0.016);
+            const overtone = ctx.createOscillator();
+            overtone.type = 'triangle';
+            overtone.frequency.setValueAtTime(baseFreq * 2, t0);
+            const filter = ctx.createBiquadFilter();
+            filter.type = 'bandpass';
+            filter.frequency.value = 2150;
+            filter.Q.value = 1.8;
+            const overGain = ctx.createGain();
+            overGain.gain.value = 0.16;
+            const env = ctx.createGain();
+            env.gain.setValueAtTime(0.0001, t0);
+            env.gain.linearRampToValueAtTime(0.11 * vol, t0 + 0.004);
+            env.gain.setValueAtTime(0.095 * vol, t0 + 0.022);
+            env.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.044);
+            osc.connect(filter);
+            overtone.connect(overGain);
+            overGain.connect(filter);
+            filter.connect(env);
+            env.connect(this.sfxGain);
+            osc.start(t0);
+            overtone.start(t0);
+            osc.stop(t0 + 0.048);
+            overtone.stop(t0 + 0.048);
+            osc.addEventListener('ended', () => {
+                osc.disconnect();
+                overtone.disconnect();
+                overGain.disconnect();
+                filter.disconnect();
+                env.disconnect();
+            });
+            return;
+        }
+        if (kind === 'pager-click') {
+            // Тихий тактильный клик резиновой/мембранной кнопки пейджера
+            const src = ctx.createBufferSource();
+            src.buffer = noise;
+            const band = ctx.createBiquadFilter();
+            band.type = 'bandpass';
+            band.frequency.value = 2900 * (0.94 + Math.random() * 0.12);
+            band.Q.value = 2.4;
+            const g = ctx.createGain();
+            g.gain.setValueAtTime(0.0001, t0);
+            g.gain.exponentialRampToValueAtTime(Math.max(0.0001, 0.075 * vol), t0 + 0.002);
+            g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.017);
+            src.connect(band);
+            band.connect(g);
+            g.connect(this.sfxGain);
+            src.start(t0, Math.random() * 0.5, 0.024);
+            src.addEventListener('ended', () => {
+                src.disconnect();
+                band.disconnect();
+                g.disconnect();
+            });
+            const osc = ctx.createOscillator();
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(340, t0);
+            osc.frequency.exponentialRampToValueAtTime(165, t0 + 0.018);
+            const og = ctx.createGain();
+            og.gain.setValueAtTime(0.0001, t0);
+            og.gain.exponentialRampToValueAtTime(Math.max(0.0001, 0.042 * vol), t0 + 0.002);
+            og.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.022);
+            osc.connect(og);
+            og.connect(this.sfxGain);
+            osc.start(t0);
+            osc.stop(t0 + 0.026);
+            osc.addEventListener('ended', () => {
+                osc.disconnect();
+                og.disconnect();
+            });
+            return;
+        }
         if (kind === 'scratch-up' || kind === 'scratch-down') {
             const up = kind === 'scratch-up';
             // 1) Ленточный шорох-свип (bandpass noise sweep)

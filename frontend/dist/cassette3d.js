@@ -4076,7 +4076,6 @@ export class CassetteScene {
     onContextLost = (e) => {
         e.preventDefault();
     };
-    // ───────────────────────────── подсказка ─────────────────────────────
     updateHintVisibility() {
         const hint = this.hint;
         if (!hint || this.hintShown || this.tracks.length === 0 || !this.visible)

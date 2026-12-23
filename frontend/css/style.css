@@ -765,9 +765,22 @@ html.is-photo-viewer-open .edge-scrubber {
 }
 
 .panel-shell-end {
-  min-height: calc(100svh - 80px);
-  padding-bottom: 18vh;
-  justify-content: space-between;
+  min-height: calc(100svh - 142px);
+  padding: 4px 0 18px;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.contact-quiet-title {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--ink-soft);
+  text-align: center;
+  line-height: 1.2;
+  pointer-events: none;
 }
 
 .section-head {
@@ -1483,46 +1496,6 @@ html.is-photo-viewer-open .edge-scrubber {
   display: none;
 }
 
-/* ==================== END COLOPHON ==================== */
-.end-colophon {
-  margin-top: 24px;
-  padding-top: 24px;
-  border-top: 1px solid var(--rule);
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 20px;
-}
-
-.end-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  color: var(--ink-faint);
-}
-
-.ed-back-btn {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  letter-spacing: 0.04em;
-  color: var(--ink-soft);
-  background: none;
-  border: 1px solid var(--rule);
-  border-radius: 999px;
-  padding: 9px 16px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: color 0.2s ease, border-color 0.2s ease;
-}
-
-.ed-back-btn:hover {
-  color: var(--ink);
-  border-color: var(--rule-strong);
-}
-
 /* ==================== TABLET / COMPACT HEADER ==================== */
 @media (max-width: 1080px) {
   .nav {
@@ -1562,11 +1535,6 @@ html.is-photo-viewer-open .edge-scrubber {
   .ed-arrow {
     grid-column: 3;
     grid-row: 1;
-  }
-
-  .end-colophon {
-    flex-direction: column;
-    align-items: flex-start;
   }
 }
 
@@ -1760,204 +1728,207 @@ html.is-photo-viewer-open .edge-scrubber {
   }
 }
 
-/* ==================== CONTACT CHIPS ==================== */
-.contact-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+/* ==================== 3D CONTACT PAGER & GLASS LINKS PILL ==================== */
+.pager-stage {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   gap: 10px;
 }
 
-@media (max-width: 560px) {
-  .contact-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.contact-chip {
-  /* Магнитное смещение живёт в `translate`, а reveal — в `transform` (.ed-reveal),
-     поэтому свойства не пересекаются и специфичность .panel.is-revealed не мешает. */
-  --mx: 50%;
-  --my: 50%;
-  --mx-px: 0px;
-  --my-px: 0px;
-
+.pager-canvas-wrap {
   position: relative;
-  isolation: isolate;
+  z-index: 2;
+  width: min(100%, 600px);
+  height: clamp(220px, 40svh, 370px);
   display: flex;
   align-items: center;
-  gap: 14px;
+  justify-content: center;
+  pointer-events: auto;
+}
+
+.pager-canvas {
+  position: relative;
+  z-index: 2;
+  display: block;
   width: 100%;
-  padding: 15px 16px;
-  border: 1px solid var(--rule);
-  border-radius: 16px;
-  background: transparent;
-  color: var(--ink);
-  font: inherit;
-  text-align: left;
-  text-decoration: none;
-  cursor: pointer;
-  overflow: hidden;
-  translate: 0 0;
-
-  /* opacity/transform — вход через .ed-reveal (со stagger-задержкой),
-     translate — магнитный отклик без какой-либо задержки (в т.ч. на unhover). */
-  transition-property: opacity, transform, translate, border-color, box-shadow;
-  transition-duration: 0.46s, 0.46s, 0.16s, 0.3s, 0.3s;
-  transition-timing-function:
-    cubic-bezier(0.22, 1, 0.36, 1),
-    cubic-bezier(0.22, 1, 0.36, 1),
-    ease-out,
-    ease,
-    ease;
-  transition-delay:
-    calc(var(--stagger, 0) * 55ms),
-    calc(var(--stagger, 0) * 55ms),
-    0s,
-    0s,
-    0s;
+  height: 100%;
+  pointer-events: auto;
+  touch-action: pan-x;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
-/* акцентная заливка, выезжающая снизу */
-.contact-chip::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  opacity: 0;
-  transform: translateY(42%) scale(1.06);
-  background: linear-gradient(
-    160deg,
-    color-mix(in srgb, var(--accent, var(--ink)) 18%, transparent),
-    color-mix(in srgb, var(--accent, var(--ink)) 5%, transparent)
-  );
-  transition: opacity 0.34s ease, transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-/* блик, следующий за курсором (--mx / --my ставит JS) */
-.contact-chip::after {
-  content: '';
-  position: absolute;
-  inset: -1px;
-  z-index: -1;
-  border-radius: inherit;
-  opacity: 0;
-  background: radial-gradient(
-    150px circle at var(--mx) var(--my),
-    color-mix(in srgb, var(--accent, var(--ink)) 30%, transparent),
-    transparent 72%
-  );
-  transition: opacity 0.26s ease;
-}
-
-.contact-chip__icon {
-  display: grid;
-  place-items: center;
-  flex: 0 0 auto;
-  width: 36px;
-  height: 36px;
-  border: 1px solid var(--rule);
-  border-radius: 10px;
-  color: var(--ink);
-  transition:
-    transform 0.42s cubic-bezier(0.22, 1, 0.36, 1),
-    color 0.28s ease,
-    border-color 0.28s ease,
-    box-shadow 0.3s ease;
-}
-
-.contact-chip__label {
+/* Стеклянная таблетка ссылок в визуальном языке подписи Photos (.photo-viewer-meta) */
+.pager-pill {
+  position: relative;
+  z-index: 3;
+  width: max-content;
+  max-width: min(92vw, 560px);
+  padding: 8px 18px;
+  border-radius: 999px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  min-width: 0;
+  align-items: center;
+  gap: 5px;
+
+  background: var(--glass-bg);
+  backdrop-filter: blur(20px) saturate(170%);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  border: 1px solid var(--glass-border);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-top),
+    0 8px 22px var(--glass-shadow);
 }
 
-.contact-chip__name {
-  font-family: var(--font-display);
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: -0.015em;
+.pager-pill.is-multiline {
+  border-radius: 22px;
+  padding: 9px 18px;
+  gap: 4px;
 }
 
-.contact-chip__handle {
+.pager-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 1px 9px;
+}
+
+.pager-pill-sep {
   font-family: var(--font-mono);
   font-size: 11px;
-  letter-spacing: 0.03em;
   color: var(--ink-faint);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  transition: color 0.28s ease;
+  opacity: 0.72;
+  user-select: none;
 }
 
-.contact-chip__arrow {
-  margin-left: auto;
+.pager-pill-link {
+  position: relative;
+  padding: 3px 2px;
+  border: none;
+  background: none;
   font-family: var(--font-mono);
-  font-size: 14px;
-  color: var(--ink-faint);
-  transition:
-    transform 0.42s cubic-bezier(0.22, 1, 0.36, 1),
-    color 0.28s ease;
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+  color: var(--ink-soft);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.2s ease;
+}
+
+.pager-pill-link::after {
+  content: '';
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  bottom: 0;
+  height: 1.5px;
+  border-radius: 1px;
+  background: var(--accent, var(--ink));
+  opacity: 0;
+  transform: scaleX(0.35);
+  transition: opacity 0.2s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @media (hover: hover) {
-  .contact-chip:hover {
-    translate: var(--mx-px) calc(-2px + var(--my-px));
-    border-color: color-mix(in srgb, var(--accent, var(--ink)) 55%, var(--rule));
-    box-shadow: 0 14px 34px color-mix(in srgb, var(--accent, var(--ink)) 10%, transparent);
-  }
-
-  .contact-chip:hover::before {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-
-  .contact-chip:hover::after {
-    opacity: 0.6;
-  }
-
-  .contact-chip:hover .contact-chip__icon {
-    transform: translateY(-2px) rotate(-5deg);
-    color: var(--accent, var(--ink));
-    border-color: color-mix(in srgb, var(--accent, var(--ink)) 45%, var(--rule));
-    box-shadow: 0 8px 20px color-mix(in srgb, var(--accent, var(--ink)) 22%, transparent);
-  }
-
-  .contact-chip:hover .contact-chip__handle {
-    color: var(--ink-soft);
-  }
-
-  .contact-chip:hover .contact-chip__arrow {
-    color: var(--accent, var(--ink));
-    transform: translate(3px, -3px);
+  .pager-pill-link:hover {
+    color: var(--ink);
   }
 }
 
-.contact-chip:active {
-  translate: var(--mx-px) 0;
+.pager-pill-link.is-active {
+  color: var(--ink);
 }
 
-.contact-chip:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--accent, var(--ink)) 70%, transparent);
+.pager-pill-link.is-active::after {
+  opacity: 0.92;
+  transform: scaleX(1);
+}
+
+.pager-pill-link:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--accent, var(--ink)) 65%, transparent);
   outline-offset: 3px;
+  border-radius: 4px;
 }
 
-/* состояние после копирования e-mail */
-.contact-chip--copy.is-copied .contact-chip__handle {
-  color: var(--accent, var(--ink));
+@media (max-width: 899px) {
+  .pager-canvas-wrap {
+    width: min(100%, 500px);
+    height: clamp(205px, 37svh, 320px);
+  }
+}
+
+@media (max-width: 639px) {
+  .panel-shell-end {
+    min-height: calc(100svh - 126px);
+    gap: 8px;
+    padding: 2px 0 12px;
+  }
+
+  .pager-stage {
+    gap: 8px;
+  }
+
+  .pager-canvas-wrap {
+    width: 100%;
+    height: clamp(185px, 33svh, 265px);
+  }
+
+  .pager-pill {
+    padding: 7px 14px;
+  }
+
+  .pager-pill.is-multiline {
+    border-radius: 20px;
+    padding: 8px 14px;
+    gap: 3px;
+  }
+
+  .pager-pill-row {
+    gap: 1px 7px;
+  }
+
+  .pager-pill-link {
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 440px) {
+  .pager-pill {
+    border-radius: 20px;
+  }
+}
+
+@media (max-width: 390px) {
+  .pager-canvas-wrap {
+    height: clamp(185px, 34svh, 250px);
+  }
+}
+
+@media (max-height: 500px) and (orientation: landscape) {
+  .panel-shell-end {
+    min-height: calc(100svh - 76px);
+    gap: 6px;
+    padding: 2px 0 8px;
+  }
+
+  .pager-stage {
+    gap: 6px;
+  }
+
+  .pager-canvas-wrap {
+    width: min(100%, 420px);
+    height: clamp(150px, 50svh, 220px);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .contact-chip,
-  .contact-chip::before,
-  .contact-chip::after,
-  .contact-chip__icon,
-  .contact-chip__arrow {
+  .pager-pill-link,
+  .pager-pill-link::after {
     transition: none;
-  }
-
-  .contact-chip:hover,
-  .contact-chip:active {
-    translate: 0 0;
   }
 }
