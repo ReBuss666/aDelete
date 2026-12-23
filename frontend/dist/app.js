@@ -14,6 +14,7 @@ const DECAY_SPEED = 6.5;
 const HUE_STIR_SENSITIVITY = 0.35;
 const HUE_IDLE_DRIFT = 0.07;
 const HUE_SMOOTH = 1.0;
+const ZERO_AUDIO_BANDS = { bass: 0, mid: 0, high: 0, pulse: 0 };
 function initScrambleElements(isDeckScrolling) {
     const elements = document.querySelectorAll('.scramble-title, .scramble-sub');
     elements.forEach((el) => {
@@ -39,6 +40,12 @@ function bootstrap() {
     let photosScene = null;
     let contactPager = null;
     let isModalFocused = false;
+    const reducedMotionMq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    let isReducedMotion = reducedMotionMq?.matches ?? false;
+    reducedMotionMq?.addEventListener('change', () => {
+        isReducedMotion = reducedMotionMq.matches;
+        window.setReducedMotion?.(isReducedMotion ? 1 : 0);
+    });
     function syncTheme(withSwirl = false) {
         document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
         applyPearlPalette(activePalette);
@@ -58,6 +65,7 @@ function bootstrap() {
     syncTheme(false);
     window.addEventListener('wasm-ready', () => {
         window.resizeGLCanvas?.();
+        window.setReducedMotion?.(isReducedMotion ? 1 : 0);
         syncTheme(false);
         syncBgLoopPolicy();
     });
@@ -382,6 +390,7 @@ function bootstrap() {
     let lastContactActive = null;
     let isMusicMotionActive = false;
     let isPagerMotionActive = false;
+    let isDeckScrollingBg = false;
     function syncBgLoopPolicy() {
         if (document.hidden) {
             window.setBgPaused?.(true);
@@ -391,15 +400,21 @@ function bootstrap() {
         const isMobile = (window.matchMedia?.('(pointer: coarse)').matches ?? false) ||
             Math.min(window.innerWidth, window.innerHeight) < 768;
         const has3DActive = Boolean(lastMusicVisible || lastPhotosVisible || lastContactVisible || isModalFocused);
-        // Разводим два WebGL-контекста: при активном скролле GRID / stow / шаффле или вращении 3D-пейджера снижаем FPS WASM-фона
-        if ((isMusicMotionActive && lastMusicVisible) || (isPagerMotionActive && lastContactVisible)) {
+        const heavyMotion = isDeckScrollingBg ||
+            (isMusicMotionActive && Boolean(lastMusicVisible)) ||
+            (isPagerMotionActive && Boolean(lastContactVisible));
+        // Разводим два WebGL-контекста: не даём фону молотить 60–120 FPS одновременно с 3D-сценами и свайпами
+        if (isReducedMotion) {
+            window.setBgTargetFps?.(15);
+        }
+        else if (heavyMotion) {
             window.setBgTargetFps?.(isMobile ? 15 : 20);
         }
-        else if (isMobile) {
-            window.setBgTargetFps?.(has3DActive ? 30 : 60);
+        else if (has3DActive) {
+            window.setBgTargetFps?.(isMobile ? 24 : 30);
         }
         else {
-            window.setBgTargetFps?.(has3DActive ? 60 : 0);
+            window.setBgTargetFps?.(isMobile ? 45 : 60);
         }
     }
     function syncMusicPageLifecycle() {
@@ -419,6 +434,10 @@ function bootstrap() {
         }
         let bgPolicyDirty = false;
         const isDeckMoving = Math.abs(pageProgress - Math.round(pageProgress)) > 0.004;
+        if (isDeckMoving !== isDeckScrollingBg) {
+            isDeckScrollingBg = isDeckMoving;
+            bgPolicyDirty = true;
+        }
         const musicDist = Math.abs(pageProgress - MUSIC_PAGE_INDEX);
         const photosDist = Math.abs(pageProgress - PHOTOS_PAGE_INDEX);
         const musicVisible = musicDist < 0.995 || (isDeckMoving && musicDist <= 1.15);
@@ -843,18 +862,8 @@ function bootstrap() {
         if (isModalFocused)
             return;
         const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
-        // Клавиатура ретро-пейджера, когда активна вкладка Contact
+        // Неконфликтующие клавиши 3D-пейджера при активном Contact (ArrowLeft/ArrowRight всегда листают вкладки сайта)
         if (current === CONTACT_PAGE_INDEX && contactPager) {
-            if (e.key === 'ArrowLeft') {
-                e.preventDefault();
-                contactPager.prev();
-                return;
-            }
-            if (e.key === 'ArrowRight') {
-                e.preventDefault();
-                contactPager.next();
-                return;
-            }
             if (e.code === 'KeyL') {
                 e.preventDefault();
                 if (!e.repeat)
@@ -1622,10 +1631,13 @@ function bootstrap() {
             }
         }
         const bands = audio.getAudioBands();
-        window.setAudio?.(bands.bass, bands.mid, bands.high, bands.pulse);
+        const audioAudible = !audio.isMuted() && audio.isPlaying;
+        const bgAudioActive = !isReducedMotion && audioAudible;
+        window.setAudio?.(bgAudioActive ? bands.bass : 0, bgAudioActive ? bands.mid : 0, bgAudioActive ? bands.high : 0, bgAudioActive ? bands.pulse : 0);
         cassetteScene?.setAudioBands(bands);
         photosScene?.setAudioBands(bands.bass, bands.mid, bands.high, bands.pulse);
-        if (bands.mid > 0.01 || bands.pulse > 0.01) {
+        contactPager?.setAudioBands(audioAudible ? bands : ZERO_AUDIO_BANDS);
+        if (bgAudioActive && (bands.mid > 0.01 || bands.pulse > 0.01)) {
             targetHuePhase += (bands.mid * 0.48 + bands.pulse * 0.95) * dt;
         }
         const hasAudioSpectrum = audio.fillSpectrumBars(cavaRaw);

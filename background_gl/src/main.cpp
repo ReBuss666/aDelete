@@ -2,22 +2,26 @@
 #include <GLFW/glfw3.h>
 #include <emscripten.h>
 #include <emscripten/html5.h>
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include "shaders.h"
 
-constexpr int FBO_SIZE = 256;
+// Компактный пропорциональный downscaled FBO для PASS 1 + PASS 2 (макс. сторона 384px, GL_LINEAR)
+constexpr int FBO_MAX_SIDE = 384;
+constexpr int FBO_MIN_SIDE = 128;
 
 GLFWwindow *window = nullptr;
 GLuint baseProg = 0, blurProg = 0, finalProg = 0;
 GLuint fbo[2] = {0, 0};
 GLuint fboTex[2] = {0, 0};
 GLuint quadVbo = 0;
+int fboWidth = 0, fboHeight = 0;
 
 // Uniform-локации
 struct {
-  GLint flow, time, seed, huePhase, darkMode, audioBass, audioMid, audioPulse,
-      audioRot, c0, c1, c2, c3;
+  GLint flow, time, seed, huePhase, darkMode, pageOffset, audioBass, audioMid,
+      audioPulse, audioRot, c0, c1, c2, c3;
 } uBase;
 
 struct {
@@ -27,8 +31,7 @@ struct {
 struct {
   GLint tex, flow, time, res, mouse, mouseVel, pageOffset, scrollPos,
       distortion, swirl, darkMode, audioBass, audioMid, audioHigh, audioPulse,
-      audioRot, audioStretch, audioRipplePhase, photoFlowVel, photoFlowPos,
-      photoLoopPulse, pulseCenter, pulseWaves, reducedMotion;
+      audioRot, audioStretch, reducedMotion;
 } uFinal;
 
 // Состояние анимации
@@ -57,26 +60,13 @@ bool isTabHidden = false;
 bool isExternallyPaused = false;
 bool isMainLoopPaused = false;
 
-// Аудио-реактивность (вращение, пульс-увеличение, эластичное растяжение, рябь в такт)
+// Аудио-реактивность (мягкое вращение, пульс-увеличение, эластичное растяжение)
 float targetAudioBass = 0.0f, targetAudioMid = 0.0f;
 float targetAudioHigh = 0.0f, targetAudioPulse = 0.0f;
 float audioBass = 0.0f, audioMid = 0.0f;
 float audioHigh = 0.0f, audioPulse = 0.0f;
 float audioRotAngle = 0.0f, audioRotVel = 0.0f;
 float audioStretchPhase = 0.0f, audioStretchAngle = 0.0f, audioStretchAmt = 0.0f;
-float audioRipplePhase = 0.0f;
-
-// Реакция на скролл и закольцовывание галереи Photos
-float targetPhotoFlowVel = 0.0f;
-float currentPhotoFlowVel = 0.0f;
-float photoFlowPos = 0.0f;
-float photoLoopPulse = 0.0f;
-
-// Два независимых радиальных кольца давления от «бзз-бзз» пейджера (Contact)
-float pulseCenterX = 0.5f, pulseCenterY = 0.5f;
-float pulseAmpA = 0.0f, pulseRadA = 0.0f;
-float pulseAmpB = 0.0f, pulseRadB = 0.0f;
-int nextPulseSlot = 0;
 
 float targetPalette[4][3] = {{0.925f, 0.918f, 0.900f},
                              {0.840f, 0.720f, 0.790f},
@@ -126,13 +116,47 @@ GLuint createProgram(const char *vsSrc, const char *fsSrc) {
   return prog;
 }
 
+void ensureFboSize(int canvasW, int canvasH) {
+  if (canvasW <= 0 || canvasH <= 0)
+    return;
+  int targetW = FBO_MAX_SIDE;
+  int targetH = FBO_MAX_SIDE;
+  if (canvasW >= canvasH) {
+    targetW = FBO_MAX_SIDE;
+    targetH = std::max(
+        FBO_MIN_SIDE,
+        static_cast<int>(std::round(static_cast<float>(FBO_MAX_SIDE) *
+                                    static_cast<float>(canvasH) /
+                                    static_cast<float>(canvasW))));
+  } else {
+    targetH = FBO_MAX_SIDE;
+    targetW = std::max(
+        FBO_MIN_SIDE,
+        static_cast<int>(std::round(static_cast<float>(FBO_MAX_SIDE) *
+                                    static_cast<float>(canvasW) /
+                                    static_cast<float>(canvasH))));
+  }
+  if (targetW == fboWidth && targetH == fboHeight)
+    return;
+
+  fboWidth = targetW;
+  fboHeight = targetH;
+  for (int i = 0; i < 2; i++) {
+    glBindTexture(GL_TEXTURE_2D, fboTex[i]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fboWidth, fboHeight, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, nullptr);
+  }
+}
+
 void initFBOs() {
   glGenFramebuffers(2, fbo);
   glGenTextures(2, fboTex);
 
+  fboWidth = FBO_MAX_SIDE;
+  fboHeight = FBO_MAX_SIDE;
   for (int i = 0; i < 2; i++) {
     glBindTexture(GL_TEXTURE_2D, fboTex[i]);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, FBO_SIZE, FBO_SIZE, 0, GL_RGBA,
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fboWidth, fboHeight, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -175,12 +199,6 @@ void setPaused(int paused) {
 EMSCRIPTEN_KEEPALIVE
 void setReducedMotion(int reduced) {
   reducedMotionFlag = reduced != 0 ? 1.0f : 0.0f;
-  if (reduced != 0) {
-    pulseAmpA = 0.0f;
-    pulseAmpB = 0.0f;
-    photoLoopPulse = 0.0f;
-    targetPhotoFlowVel = 0.0f;
-  }
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -272,55 +290,6 @@ void setAudio(float bass, float mid, float high, float pulse) {
   targetAudioHigh = clamp01(high);
   targetAudioPulse = clamp01(pulse);
 }
-
-EMSCRIPTEN_KEEPALIVE
-void setPhotoFlow(float flowVel, float loopImpulse) {
-  if (reducedMotionFlag > 0.5f) {
-    targetPhotoFlowVel = 0.0f;
-    return;
-  }
-  if (!std::isfinite(flowVel))
-    flowVel = 0.0f;
-  if (flowVel > 2.2f)
-    flowVel = 2.2f;
-  if (flowVel < -2.2f)
-    flowVel = -2.2f;
-  targetPhotoFlowVel = flowVel;
-  if (std::isfinite(loopImpulse) && loopImpulse > 0.01f) {
-    float next = photoLoopPulse + loopImpulse;
-    photoLoopPulse = next > 1.0f ? 1.0f : next;
-  }
-}
-
-EMSCRIPTEN_KEEPALIVE
-void triggerPagerPulse(float strength, float cx, float cy) {
-  if (reducedMotionFlag > 0.5f)
-    return;
-  if (!std::isfinite(strength) || strength <= 0.0f)
-    return;
-  if (strength > 1.5f)
-    strength = 1.5f;
-  if (std::isfinite(cx))
-    pulseCenterX = cx < 0.05f ? 0.05f : (cx > 0.95f ? 0.95f : cx);
-  if (std::isfinite(cy))
-    pulseCenterY = cy < 0.05f ? 0.05f : (cy > 0.95f ? 0.95f : cy);
-
-  if (nextPulseSlot == 0) {
-    pulseAmpA = strength;
-    pulseRadA = 0.02f;
-    nextPulseSlot = 1;
-  } else {
-    pulseAmpB = strength;
-    pulseRadB = 0.02f;
-    nextPulseSlot = 0;
-  }
-}
-
-EMSCRIPTEN_KEEPALIVE
-void clearPagerPulse() {
-  pulseAmpA *= 0.25f;
-  pulseAmpB *= 0.25f;
-}
 }
 
 void renderFrame() {
@@ -346,48 +315,20 @@ void renderFrame() {
   audioHigh = smoothAR(audioHigh, targetAudioHigh * motionScale, 20.0f, 6.5f);
   audioPulse = smoothAR(audioPulse, targetAudioPulse * motionScale, 34.0f, 4.5f);
 
-  float rotImpulse = audioBass * 0.52f + audioMid * 0.42f + audioPulse * 1.35f;
+  float rotImpulse = audioBass * 0.50f + audioMid * 0.40f + audioPulse * 1.25f;
   float rotDirWave = 0.72f + 0.55f * std::sin(nowSec * 0.21f);
   audioRotVel +=
       (rotImpulse * rotDirWave - audioRotVel) * (1.0f - std::exp(-6.0f * dt));
   audioRotAngle += audioRotVel * dt;
 
-  audioRipplePhase +=
-      (3.4f + audioBass * 4.8f + audioPulse * 6.2f) * dt * motionScale;
-
   audioStretchPhase +=
-      (0.9f + audioMid * 2.6f + audioHigh * 2.0f + audioPulse * 3.2f) * dt;
-  audioStretchAngle += (0.28f + audioMid * 0.85f) * dt;
+      (0.9f + audioMid * 2.4f + audioHigh * 1.9f + audioPulse * 3.0f) * dt;
+  audioStretchAngle += (0.28f + audioMid * 0.8f) * dt;
   float targetStretch =
-      (audioMid * 0.22f + audioBass * 0.12f + audioPulse * 0.20f) *
+      (audioMid * 0.20f + audioBass * 0.11f + audioPulse * 0.18f) *
       (0.45f + 0.55f * std::sin(audioStretchPhase));
   audioStretchAmt +=
       (targetStretch - audioStretchAmt) * (1.0f - std::exp(-11.0f * dt));
-
-  // Сглаженный поток фото + фаза переката закольцовывания
-  currentPhotoFlowVel +=
-      (targetPhotoFlowVel * motionScale - currentPhotoFlowVel) *
-      (1.0f - std::exp(-6.5f * dt));
-  if (std::fabs(currentPhotoFlowVel) < 0.0005f)
-    currentPhotoFlowVel = 0.0f;
-  photoFlowPos += currentPhotoFlowVel * dt * 0.85f;
-  photoLoopPulse *= std::exp(-2.6f * dt);
-  if (photoLoopPulse < 0.002f)
-    photoLoopPulse = 0.0f;
-
-  // Два радиальных кольца давления от пейджера («бзз-бзз»)
-  if (pulseAmpA > 0.002f) {
-    pulseRadA += dt * 1.18f;
-    pulseAmpA *= std::exp(-2.85f * dt);
-  } else {
-    pulseAmpA = 0.0f;
-  }
-  if (pulseAmpB > 0.002f) {
-    pulseRadB += dt * 1.18f;
-    pulseAmpB *= std::exp(-2.85f * dt);
-  } else {
-    pulseAmpB = 0.0f;
-  }
 
   float organicSpeed =
       (0.28f * std::sin(nowSec * 0.27f) + 0.14f * std::cos(nowSec * 0.63f)) *
@@ -401,7 +342,7 @@ void renderFrame() {
       (targetPageOffset - currentPageOffset) * (1.0f - std::exp(-2.2f * dt));
 
   flowTime += (organicSpeed + swirlVelocity * 0.35f +
-               (audioBass * 0.95f + audioMid * 0.68f + audioPulse * 1.32f) *
+               (audioBass * 0.90f + audioMid * 0.62f + audioPulse * 1.22f) *
                    motionScale) *
               dt;
 
@@ -434,19 +375,26 @@ void renderFrame() {
     }
   }
 
+  int width, height;
+  emscripten_get_canvas_element_size("#bg-canvas", &width, &height);
+  if (width <= 0 || height <= 0)
+    return;
+  ensureFboSize(width, height);
+
   glBindBuffer(GL_ARRAY_BUFFER, quadVbo);
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
 
-  // --- PASS 1: Рисуем цветовые пятна в fbo[0] ---
+  // --- PASS 1: Мягкие органичные цветовые пятна + диагональная aurora-лента в fbo[0] ---
   glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
-  glViewport(0, 0, FBO_SIZE, FBO_SIZE);
+  glViewport(0, 0, fboWidth, fboHeight);
   glUseProgram(baseProg);
   glUniform1f(uBase.flow, flowTime);
   glUniform1f(uBase.time, nowSec * motionScale);
   glUniform1f(uBase.seed, sceneSeed);
   glUniform1f(uBase.huePhase, huePhase);
   glUniform1f(uBase.darkMode, currentDarkMode);
+  glUniform1f(uBase.pageOffset, currentPageOffset);
   glUniform1f(uBase.audioBass, audioBass);
   glUniform1f(uBase.audioMid, audioMid);
   glUniform1f(uBase.audioPulse, audioPulse);
@@ -457,9 +405,10 @@ void renderFrame() {
   glUniform3fv(uBase.c3, 1, currentPalette[3]);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-  // --- PASS 2: 4 прохода Kawase Blur (Ping-Pong) ---
+  // --- PASS 2: 4 прохода Kawase Blur (Ping-Pong в пропорциональном downscaled FBO) ---
   glUseProgram(blurProg);
-  glUniform2f(uBlur.texelSize, 1.0f / FBO_SIZE, 1.0f / FBO_SIZE);
+  glUniform2f(uBlur.texelSize, 1.0f / static_cast<float>(fboWidth),
+              1.0f / static_cast<float>(fboHeight));
   glUniform1i(uBlur.tex, 0);
   glActiveTexture(GL_TEXTURE0);
 
@@ -474,11 +423,7 @@ void renderFrame() {
     srcIdx = dstIdx;
   }
 
-  // --- PASS 3: Финальный экран с оптическими фигурами и реактивными волнами ---
-  int width, height;
-  emscripten_get_canvas_element_size("#bg-canvas", &width, &height);
-  if (width <= 0 || height <= 0)
-    return;
+  // --- PASS 3: Финальный экран с чистым Domain Warping ---
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glViewport(0, 0, width, height);
 
@@ -502,12 +447,6 @@ void renderFrame() {
   glUniform1f(uFinal.audioPulse, audioPulse);
   glUniform1f(uFinal.audioRot, audioRotAngle);
   glUniform2f(uFinal.audioStretch, audioStretchAmt, audioStretchAngle);
-  glUniform1f(uFinal.audioRipplePhase, audioRipplePhase);
-  glUniform1f(uFinal.photoFlowVel, currentPhotoFlowVel);
-  glUniform1f(uFinal.photoFlowPos, photoFlowPos);
-  glUniform1f(uFinal.photoLoopPulse, photoLoopPulse);
-  glUniform2f(uFinal.pulseCenter, pulseCenterX, pulseCenterY);
-  glUniform4f(uFinal.pulseWaves, pulseAmpA, pulseRadA, pulseAmpB, pulseRadB);
   glUniform1f(uFinal.reducedMotion, reducedMotionFlag);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
@@ -538,6 +477,7 @@ int main() {
   sceneSeed = emscripten_random() * 100.0f;
   uBase.huePhase = glGetUniformLocation(baseProg, "u_huePhase");
   uBase.darkMode = glGetUniformLocation(baseProg, "u_darkMode");
+  uBase.pageOffset = glGetUniformLocation(baseProg, "u_pageOffset");
   uBase.audioBass = glGetUniformLocation(baseProg, "u_audioBass");
   uBase.audioMid = glGetUniformLocation(baseProg, "u_audioMid");
   uBase.audioPulse = glGetUniformLocation(baseProg, "u_audioPulse");
@@ -568,12 +508,6 @@ int main() {
   uFinal.audioPulse = glGetUniformLocation(finalProg, "u_audioPulse");
   uFinal.audioRot = glGetUniformLocation(finalProg, "u_audioRot");
   uFinal.audioStretch = glGetUniformLocation(finalProg, "u_audioStretch");
-  uFinal.audioRipplePhase = glGetUniformLocation(finalProg, "u_audioRipplePhase");
-  uFinal.photoFlowVel = glGetUniformLocation(finalProg, "u_photoFlowVel");
-  uFinal.photoFlowPos = glGetUniformLocation(finalProg, "u_photoFlowPos");
-  uFinal.photoLoopPulse = glGetUniformLocation(finalProg, "u_photoLoopPulse");
-  uFinal.pulseCenter = glGetUniformLocation(finalProg, "u_pulseCenter");
-  uFinal.pulseWaves = glGetUniformLocation(finalProg, "u_pulseWaves");
   uFinal.reducedMotion = glGetUniformLocation(finalProg, "u_reducedMotion");
 
   GLfloat vertices[] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};

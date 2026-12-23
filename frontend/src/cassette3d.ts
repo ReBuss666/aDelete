@@ -910,12 +910,17 @@ async function loadCoverBitmap(url: string): Promise<CoverImageSource | null> {
   });
 }
 
-function makeCanvasTexture(canvas: HTMLCanvasElement, anisotropy: number): THREE.CanvasTexture {
+function makeCanvasTexture(
+  canvas: HTMLCanvasElement,
+  anisotropy: number,
+  useMipmaps = false
+): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  // Отключаем синхронный gl.generateMipmap() при texImage2D — убирает 15–30 мс GPU-спайки при скролле GRID
-  tex.generateMipmaps = false;
-  tex.minFilter = THREE.LinearFilter;
+  // Для слотов сетки GRID mipmaps выключены (без GPU-спайков при скролле),
+  // для наклейки активной кассеты в деке включаем mipmaps + trilinear + anisotropy
+  tex.generateMipmaps = useMipmaps;
+  tex.minFilter = useMipmaps ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
   tex.magFilter = THREE.LinearFilter;
   tex.anisotropy = anisotropy;
   return tex;
@@ -1162,16 +1167,16 @@ export class CassetteScene {
 
     this.renderer = new THREE.WebGLRenderer({
       alpha: true,
-      antialias: !this.isMobile,
+      antialias: true,
       powerPreference: 'high-performance',
     });
     this.renderer.shadowMap.enabled = false;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.25 : 1.5));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.NeutralToneMapping;
     this.renderer.toneMappingExposure = 1.0;
-    this.anisotropy = this.isMobile ? 1 : Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+    this.anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
 
     this.canvas = this.renderer.domElement;
     this.canvas.className = 'music-canvas';
@@ -1250,6 +1255,7 @@ export class CassetteScene {
       if (this.running) this.layout();
     });
     this.resizeObserver.observe(this.host);
+    window.visualViewport?.addEventListener('resize', this.onViewportResize, { passive: true });
 
     this.unsubscribeAudio = this.audio.subscribe((s) => this.onAudioState(s));
 
@@ -1785,6 +1791,7 @@ export class CassetteScene {
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
     window.removeEventListener('pointermove', this.onWindowPointerMove);
     window.removeEventListener('blur', this.onWindowBlur);
+    window.visualViewport?.removeEventListener('resize', this.onViewportResize);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
 
     this.pool.forEach((e) => this.disposeEntity(e));
@@ -2496,13 +2503,13 @@ export class CassetteScene {
       track,
       trackIndex,
       labelCanvas,
-      labelTex: makeCanvasTexture(labelCanvas, this.anisotropy),
+      labelTex: makeCanvasTexture(labelCanvas, this.anisotropy, trackIndex === this.activeIndex),
       jcardCanvas,
-      jcardTex: makeCanvasTexture(jcardCanvas, this.anisotropy),
+      jcardTex: makeCanvasTexture(jcardCanvas, this.anisotropy, false),
       spineCanvas,
-      spineTex: makeCanvasTexture(spineCanvas, this.anisotropy),
+      spineTex: makeCanvasTexture(spineCanvas, this.anisotropy, false),
       backCanvas,
-      backTex: makeCanvasTexture(backCanvas, this.anisotropy),
+      backTex: makeCanvasTexture(backCanvas, this.anisotropy, false),
       coverUrl: '',
       coverImage: null,
       themeDark: this.isDark,
@@ -2560,6 +2567,12 @@ export class CassetteScene {
       this.onTrackVisible?.(track);
     }
     const entry = this.acquireTrackTextures(track, trackIndex, busy);
+    if (trackIndex === this.activeIndex && !entry.labelTex.generateMipmaps) {
+      entry.labelTex.generateMipmaps = true;
+      entry.labelTex.minFilter = THREE.LinearMipmapLinearFilter;
+      entry.labelTex.anisotropy = this.anisotropy;
+      entry.labelTex.needsUpdate = true;
+    }
     e.texEntry = entry;
     if (e.mats.label.map !== entry.labelTex) {
       const hadMap = e.mats.label.map !== null;
@@ -2828,6 +2841,11 @@ export class CassetteScene {
   private drawDetailTextures(entry: CachedTrackTextures): void {
     entry.detailDirty = false;
     entry.themeDark = this.isDark;
+    if (entry.trackIndex === this.activeIndex && !entry.labelTex.generateMipmaps) {
+      entry.labelTex.generateMipmaps = true;
+      entry.labelTex.minFilter = THREE.LinearMipmapLinearFilter;
+      entry.labelTex.anisotropy = this.anisotropy;
+    }
     this.drawLabel(entry);
     this.drawSpine(entry);
     entry.labelTex.needsUpdate = true;
@@ -3185,6 +3203,11 @@ export class CassetteScene {
     this.computeGridLayout(this.viewW, gridAvailH, gridCenterY);
   }
 
+  private readonly onViewportResize = (): void => {
+    this.layoutPending = true;
+    if (this.running) this.layout();
+  };
+
   private layout(): void {
     this.layoutPending = false;
     const rect = this.host.getBoundingClientRect();
@@ -3198,7 +3221,7 @@ export class CassetteScene {
     this.canvasHeight = rect.height;
 
     this.isMobile = detectMobileProfile();
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.25 : 1.5));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
     this.renderer.setSize(w, h, false);
 
     const header = document.querySelector<HTMLElement>('.header');

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { AudioController } from './audio.js';
+import type { AudioBands, AudioController } from './audio.js';
 import { t, type Lang } from './i18n.js';
 
 type PagerButtonId = 'prev' | 'next' | 'light' | 'action';
@@ -155,18 +155,215 @@ const OPENING_FLASH_MS = 1050;
 const COPIED_FLASH_MS = 1500;
 const SCREEN_CLICK_MAX_PX = 6;
 
+// Последовательность входящего «бзз-бзз»: 160 мс ON → 110 мс пауза → 160 мс ON
+const BUZZ_P1_END_MS = 160;
+const BUZZ_P2_START_MS = 270;
+const BUZZ_P2_END_MS = 430;
+const BUZZ_TOTAL_MS = 950;
+const BUZZ_COOLDOWN_MS = 2200;
+
 const LCD_CANVAS_W = 1024;
 const LCD_CANVAS_H = 256;
 const FACE_CANVAS_W = 1024;
 const FACE_CANVAS_H = 560;
+const BACK_CANVAS_W = 1024;
+const BACK_CANVAS_H = 640;
 
-// Ровная фронтальная базовая поза (без крена) + деликатный 3D-параллакс ±5°
+// Ровная фронтальная базовая поза + еле заметное парение (±1.5°) + деликатный параллакс ±5°
 const BASE_ROT_X = -0.015;
 const BASE_ROT_Y = 0;
+const IDLE_BREATH_X = THREE.MathUtils.degToRad(1.35);
+const IDLE_BREATH_Y = THREE.MathUtils.degToRad(1.5);
+const IDLE_FLOAT_Y = 0.018;
 const PARALLAX_MAX_Y = THREE.MathUtils.degToRad(5);
 const PARALLAX_MAX_X = THREE.MathUtils.degToRad(4.5);
-const DRAG_MAX_Y = THREE.MathUtils.degToRad(34);
-const DRAG_MAX_X = THREE.MathUtils.degToRad(24);
+const DRAG_MAX_X = THREE.MathUtils.degToRad(30);
+const DRAG_SENS_Y = 0.0082;
+const DRAG_SENS_X = 0.0056;
+const FLIP_THRESHOLD_RAD = THREE.MathUtils.degToRad(115);
+
+/**
+ * Настоящая матрица QR-кода (Version 3, 29×29, ECC Level Q) для https://youtu.be/dQw4w9WgXcQ.
+ * Сгенерирована и проверена декодером (zbarimg → https://youtu.be/dQw4w9WgXcQ).
+ */
+const RICKROLL_QR_MATRIX: readonly string[] = [
+  '11111110010011110000101111111',
+  '10000010100100111110001000001',
+  '10111010111001100010001011101',
+  '10111010011100010100101011101',
+  '10111010001011000111001011101',
+  '10000010001101000001101000001',
+  '11111110101010101010101111111',
+  '00000000001111001111000000000',
+  '01110110000000111000000000110',
+  '10101001100010110011101011001',
+  '11110111000111011110101010110',
+  '10010001101111100001000100001',
+  '10000111100101111101010101011',
+  '00001100110100010011001101101',
+  '11110010100101000111100111011',
+  '01010100111010100110000011001',
+  '01111110111011011111010011011',
+  '01100101001101001001111101000',
+  '10110111101100111000101011000',
+  '00011100100110000111011001100',
+  '01100110111111101101111110110',
+  '00000000110001101011100011011',
+  '11111110001101000101101010100',
+  '10000010100011011010100010011',
+  '10111010001111110010111111100',
+  '10111010111101101011000011110',
+  '10111010110001111110100100101',
+  '10000010100111101010100010010',
+  '11111110000011010011111101010',
+];
+
+// ── параметры тканевых брелоков (jet tags) на боковом металлическом кольце ──
+const TAG_LENGTH = 7.15; // реальный 12–13 см jet tag, заметно свисает ниже корпуса пейджера
+const TAG_WIDTH = 1.56; // пропорция ~1:4.58 (+30% по ширине, +36% по длине)
+const TAG_THICKNESS = 0.115; // плотная вышитая тесьма (~0.016 от длины)
+const TAG_CORNER_RADIUS = TAG_WIDTH * 0.22; // скругление всех 4 углов срезает белые уголки фото
+const TAG_GROMMET_TOP_OFFSET = TAG_LENGTH * 0.046; // центр металлического люверса совпадает с отверстием на фото
+const TAG_UV_INSET_X = 0.05; // 5% ужатие UV от левого/правого края текстуры (4–6%)
+const TAG_UV_INSET_Y = 0.028; // 2.8% ужатие UV от верхнего/нижнего края текстуры (2.5–3.5%)
+const TAG_BODY_V_SEGS = 6; // 6 вертикальных сегментов для живого изгиба ткани
+const TAG_CORNER_SEGS = 5; // плавная дуга скругления верхних/нижних углов
+
+// Адаптивный множитель яркости ткани по теме (убирает пересвет/выбеленность рядом с корпусом)
+const TAG_FACE_ALBEDO_DARK = 0x989794;
+const TAG_FACE_ALBEDO_LIGHT = 0xd6d3cd;
+
+// Ограничители коллизий лент между собой и с правым торцом акрилового корпуса
+const TAG_BODY_WALL_ROT_Z_BLACK = 0.035;
+const TAG_BODY_WALL_ROT_Z_PINK = 0.06;
+const TAG_MAX_OUTWARD_ROT_Z_BLACK = 0.44;
+const TAG_MAX_OUTWARD_ROT_Z_PINK = 0.50;
+const TAG_DEPTH_OVERLAP_Z = 0.34;
+const TAG_MIN_DEPTH_GAP_X = 0.048; // минимальный угловой зазор по глубине при перекрытии
+const TAG_COLLISION_RESTITUTION = 0.3; // мягкий неупругий обмен скоростью плотной ткани
+const TAG_CLOSE_MAX_TWIST_Y = THREE.MathUtils.degToRad(16); // ±16° пока ленты рядом, чтобы ребро не протыкало соседку
+const TAG_FREE_MAX_TWIST_Y = THREE.MathUtils.degToRad(38); // естественное подкручивание без переворота на 180° на месте
+
+interface JetTagConfig {
+  readonly id: 'black' | 'pink';
+  readonly frontUrl: string;
+  readonly backUrl: string;
+  readonly edgeColorDark: number;
+  readonly edgeColorLight: number;
+  readonly fallbackFaceColor: number;
+  readonly pivotPos: readonly [number, number, number];
+  readonly restRotX: number;
+  readonly restRotY: number;
+  readonly restRotZ: number;
+  readonly minWallRotZ: number;
+  readonly maxOutRotZ: number;
+  readonly staticCurlZ: number;
+  readonly stiffZ: number;
+  readonly dampZ: number;
+  readonly stiffX: number;
+  readonly dampX: number;
+  readonly stiffY: number;
+  readonly dampY: number;
+  readonly inertiaScale: number;
+}
+
+// ── физически честная 90°-цепочка крепления: ушко (XZ) → большое кольцо (XY) → звено (YZ) → люверсы (XY) ──
+const LUG_Y = 2.18;
+const LUG_Z = -0.06;
+const LUG_ROOT_X = PW / 2 - 0.12; // 5.18 — встык с правым акриловым торцом (PW/2 = 5.30)
+const LUG_HOLE_OFFSET_X = 0.4; // центр вертикального отверстия x = 5.58 (вне акрила)
+const LUG_HOLE_RADIUS = 0.145;
+
+const BIG_RING_R = 0.56;
+const BIG_RING_TUBE = 0.056;
+const BIG_RING_CY = -0.08;
+const BIG_RING_CX = Math.sqrt(BIG_RING_R * BIG_RING_R - BIG_RING_CY * BIG_RING_CY);
+
+const JUMP_RING_X = 0.64; // точка сцепления на нижней дуге большого кольца
+const JUMP_RING_R = 0.46; // > TAG_GROMMET_TOP_OFFSET (0.329) — ткань не задевает ни звено, ни большое кольцо
+const JUMP_RING_TUBE = 0.044;
+const BIG_RING_BOT_Y_AT_JUMP =
+  BIG_RING_CY - Math.sqrt(BIG_RING_R * BIG_RING_R - (JUMP_RING_X - BIG_RING_CX) * (JUMP_RING_X - BIG_RING_CX));
+// Верхняя внутренняя дуга звена YZ плотно сцеплена с нижней горизонтальной дугой большого кольца XY
+const JUMP_RING_CY = BIG_RING_BOT_Y_AT_JUMP + BIG_RING_TUBE + JUMP_RING_TUBE - JUMP_RING_R;
+
+const TAG_LAYER_Z = 0.21; // слои брелоков ±0.21 (зазор 0.42 ≈ 3.65× толщины ленты)
+// Точная высота нижней дуги звена YZ в плоскостях Z = ±0.21 — центры люверсов и пивоты обоих брелоков
+const TAG_PIVOT_Y = JUMP_RING_CY - Math.sqrt(JUMP_RING_R * JUMP_RING_R - TAG_LAYER_Z * TAG_LAYER_Z);
+
+const JET_TAG_CONFIGS: readonly JetTagConfig[] = [
+  {
+    id: 'black',
+    frontUrl: '../assets/pager/black-front.webp',
+    backUrl: '../assets/pager/black-back.webp',
+    edgeColorDark: 0x121215,
+    edgeColorLight: 0x19191d,
+    fallbackFaceColor: 0x202126,
+    // Передний слой (+Z = +0.21) строго на нижней дуге перпендикулярного звена YZ
+    pivotPos: [JUMP_RING_X, TAG_PIVOT_Y, TAG_LAYER_Z],
+    // Отрицательный rotX слегка подаёт свисающий конец вперёд (+Z)
+    restRotX: -0.036,
+    restRotY: 0.08,
+    restRotZ: 0.09,
+    minWallRotZ: TAG_BODY_WALL_ROT_Z_BLACK,
+    maxOutRotZ: TAG_MAX_OUTWARD_ROT_Z_BLACK,
+    staticCurlZ: 0.042,
+    stiffZ: 22,
+    dampZ: 2.55,
+    stiffX: 27,
+    dampX: 3.1,
+    stiffY: 13.5,
+    dampY: 2.05,
+    inertiaScale: 1.0,
+  },
+  {
+    id: 'pink',
+    frontUrl: '../assets/pager/pink-front.webp',
+    backUrl: '../assets/pager/pink-back.webp',
+    edgeColorDark: 0x8a716f,
+    edgeColorLight: 0xb19592,
+    fallbackFaceColor: 0xa48d8a,
+    // Задний слой (-Z = -0.21) строго на нижней дуге звена YZ + веерное разведение по rotZ
+    pivotPos: [JUMP_RING_X, TAG_PIVOT_Y, -TAG_LAYER_Z],
+    // Положительный rotX слегка уводит свисающий конец назад (-Z)
+    restRotX: 0.04,
+    restRotY: -0.1,
+    restRotZ: 0.3,
+    minWallRotZ: TAG_BODY_WALL_ROT_Z_PINK,
+    maxOutRotZ: TAG_MAX_OUTWARD_ROT_Z_PINK,
+    staticCurlZ: -0.046,
+    stiffZ: 27,
+    dampZ: 2.2,
+    stiffX: 31,
+    dampX: 2.75,
+    stiffY: 16,
+    dampY: 1.85,
+    inertiaScale: 1.16,
+  },
+];
+
+interface JetTagState {
+  readonly cfg: JetTagConfig;
+  readonly pivot: THREE.Group;
+  readonly ribbonGeo: THREE.BufferGeometry;
+  readonly restPos: Float32Array;
+  readonly frontMat: THREE.MeshStandardMaterial;
+  readonly backMat: THREE.MeshStandardMaterial;
+  readonly edgeMat: THREE.MeshStandardMaterial;
+  frontLoaded: boolean;
+  backLoaded: boolean;
+  swingZ: number;
+  velZ: number;
+  swingX: number;
+  velX: number;
+  twistY: number;
+  velY: number;
+  bendX: number;
+  bendZ: number;
+  lastBendX: number;
+  lastBendZ: number;
+  lastBrushMs: number;
+}
 
 const LCD_VERT = /* glsl */ `
 varying vec2 vUv;
@@ -242,6 +439,12 @@ function clamp(v: number, lo: number, hi: number): number {
 
 function damp(current: number, target: number, rate: number, dt: number): number {
   return current + (target - current) * (1 - Math.exp(-rate * dt));
+}
+
+function wrapAnglePi(a: number): number {
+  let x = (a + Math.PI) % (Math.PI * 2);
+  if (x < 0) x += Math.PI * 2;
+  return x - Math.PI;
 }
 
 function formatClockParts(date: Date): { hh: string; mm: string } {
@@ -373,6 +576,264 @@ function normalizeUVs(geo: THREE.BufferGeometry): void {
     uv[i * 2 + 1] = (pos.getY(i) - box.min.y) / h;
   }
   geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+}
+
+/**
+ * Геометрия тканевого брелока со скруглёнными углами, 6 вертикальными сегментами
+ * для живого изгиба ткани, UV-ужатием от краёв и 3 группами материалов:
+ *  - group 0: лицевая сторона (+Z)
+ *  - group 1: оборотная сторона (-Z, не отзеркалена при повороте на 180° вокруг Y)
+ *  - group 2: замкнутый боковой торец вышитой окантовки
+ */
+function buildJetTagGeometry(
+  w: number,
+  h: number,
+  thickness: number,
+  cornerRadius: number,
+  grommetTopOffset: number,
+  bodyVSegs: number,
+  cornerSegs: number,
+  uvInsetX: number,
+  uvInsetY: number
+): { geo: THREE.BufferGeometry; restPos: Float32Array } {
+  const hw = w * 0.5;
+  const ht = thickness * 0.5;
+  const yTop = grommetTopOffset;
+  const yBot = grommetTopOffset - h;
+  const cr = Math.min(cornerRadius, hw * 0.92, h * 0.18);
+
+  // Горизонтальные срезы снизу вверх по точному контуру скруглённого прямоугольника
+  const rows: Array<{ y: number; halfW: number }> = [];
+  for (let i = 0; i <= cornerSegs; i++) {
+    const a = (i / cornerSegs) * (Math.PI * 0.5);
+    rows.push({
+      y: yBot + cr * (1 - Math.cos(a)),
+      halfW: hw - cr + cr * Math.sin(a),
+    });
+  }
+  const midStart = yBot + cr;
+  const midEnd = yTop - cr;
+  for (let i = 1; i < bodyVSegs; i++) {
+    const t = i / bodyVSegs;
+    rows.push({
+      y: midStart + t * (midEnd - midStart),
+      halfW: hw,
+    });
+  }
+  for (let i = 0; i <= cornerSegs; i++) {
+    const a = (i / cornerSegs) * (Math.PI * 0.5);
+    rows.push({
+      y: midEnd + cr * Math.sin(a),
+      halfW: hw - cr + cr * Math.cos(a),
+    });
+  }
+
+  const pos: number[] = [];
+  const nor: number[] = [];
+  const uvs: number[] = [];
+
+  const pushVert = (
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    u: number,
+    v: number
+  ): void => {
+    pos.push(x, y, z);
+    nor.push(nx, ny, nz);
+    uvs.push(u, v);
+  };
+
+  const mapFrontU = (x: number): number => uvInsetX + ((x + hw) / w) * (1 - 2 * uvInsetX);
+  const mapBackU = (x: number): number => uvInsetX + (1 - (x + hw) / w) * (1 - 2 * uvInsetX);
+  const mapV = (y: number): number => uvInsetY + ((y - yBot) / h) * (1 - 2 * uvInsetY);
+
+  // ── Group 0: лицевая грань (+Z) ──
+  const frontStart = 0;
+  for (let j = 0; j < rows.length - 1; j++) {
+    const r0 = rows[j];
+    const r1 = rows[j + 1];
+    if (!r0 || !r1) continue;
+    const xs0 = [-r0.halfW, 0, r0.halfW];
+    const xs1 = [-r1.halfW, 0, r1.halfW];
+    for (let c = 0; c < 2; c++) {
+      const x00 = xs0[c] ?? 0;
+      const x10 = xs0[c + 1] ?? 0;
+      const x01 = xs1[c] ?? 0;
+      const x11 = xs1[c + 1] ?? 0;
+      const v0 = mapV(r0.y);
+      const v1 = mapV(r1.y);
+
+      pushVert(x00, r0.y, ht, 0, 0, 1, mapFrontU(x00), v0);
+      pushVert(x10, r0.y, ht, 0, 0, 1, mapFrontU(x10), v0);
+      pushVert(x11, r1.y, ht, 0, 0, 1, mapFrontU(x11), v1);
+
+      pushVert(x00, r0.y, ht, 0, 0, 1, mapFrontU(x00), v0);
+      pushVert(x11, r1.y, ht, 0, 0, 1, mapFrontU(x11), v1);
+      pushVert(x01, r1.y, ht, 0, 0, 1, mapFrontU(x01), v1);
+    }
+  }
+  const frontCount = pos.length / 3 - frontStart;
+
+  // ── Group 1: оборотная грань (-Z) ──
+  const backStart = pos.length / 3;
+  for (let j = 0; j < rows.length - 1; j++) {
+    const r0 = rows[j];
+    const r1 = rows[j + 1];
+    if (!r0 || !r1) continue;
+    const xs0 = [-r0.halfW, 0, r0.halfW];
+    const xs1 = [-r1.halfW, 0, r1.halfW];
+    for (let c = 0; c < 2; c++) {
+      const x00 = xs0[c] ?? 0;
+      const x10 = xs0[c + 1] ?? 0;
+      const x01 = xs1[c] ?? 0;
+      const x11 = xs1[c + 1] ?? 0;
+      const v0 = mapV(r0.y);
+      const v1 = mapV(r1.y);
+
+      pushVert(x00, r0.y, -ht, 0, 0, -1, mapBackU(x00), v0);
+      pushVert(x11, r1.y, -ht, 0, 0, -1, mapBackU(x11), v1);
+      pushVert(x10, r0.y, -ht, 0, 0, -1, mapBackU(x10), v0);
+
+      pushVert(x00, r0.y, -ht, 0, 0, -1, mapBackU(x00), v0);
+      pushVert(x01, r1.y, -ht, 0, 0, -1, mapBackU(x01), v1);
+      pushVert(x11, r1.y, -ht, 0, 0, -1, mapBackU(x11), v1);
+    }
+  }
+  const backCount = pos.length / 3 - backStart;
+
+  // ── Group 2: боковой торец вышитой окантовки (замкнутый CCW периметр) ──
+  const edgeStart = pos.length / 3;
+  const perim: Array<{ x: number; y: number }> = [];
+  const firstRow = rows[0];
+  const lastRow = rows[rows.length - 1];
+  if (firstRow && lastRow) {
+    perim.push({ x: -firstRow.halfW, y: firstRow.y });
+    perim.push({ x: firstRow.halfW, y: firstRow.y });
+    for (let j = 1; j < rows.length; j++) {
+      const r = rows[j];
+      if (r) perim.push({ x: r.halfW, y: r.y });
+    }
+    perim.push({ x: -lastRow.halfW, y: lastRow.y });
+    for (let j = rows.length - 2; j >= 0; j--) {
+      const r = rows[j];
+      if (r) perim.push({ x: -r.halfW, y: r.y });
+    }
+  }
+
+  let totalPerimLen = 0;
+  for (let i = 0; i < perim.length - 1; i++) {
+    const p0 = perim[i];
+    const p1 = perim[i + 1];
+    if (p0 && p1) totalPerimLen += Math.hypot(p1.x - p0.x, p1.y - p0.y);
+  }
+  const invPerim = totalPerimLen > 1e-6 ? 1 / totalPerimLen : 1;
+
+  let accum = 0;
+  for (let i = 0; i < perim.length - 1; i++) {
+    const p0 = perim[i];
+    const p1 = perim[i + 1];
+    if (!p0 || !p1) continue;
+    const dx = p1.x - p0.x;
+    const dy = p1.y - p0.y;
+    const segLen = Math.hypot(dx, dy);
+    if (segLen < 1e-6) continue;
+    const enx = dy / segLen;
+    const eny = -dx / segLen;
+    const u0 = accum * invPerim * 10;
+    const u1 = (accum + segLen) * invPerim * 10;
+    accum += segLen;
+
+    pushVert(p0.x, p0.y, ht, enx, eny, 0, u0, 1);
+    pushVert(p0.x, p0.y, -ht, enx, eny, 0, u0, 0);
+    pushVert(p1.x, p1.y, -ht, enx, eny, 0, u1, 0);
+
+    pushVert(p0.x, p0.y, ht, enx, eny, 0, u0, 1);
+    pushVert(p1.x, p1.y, -ht, enx, eny, 0, u1, 0);
+    pushVert(p1.x, p1.y, ht, enx, eny, 0, u1, 1);
+  }
+  const edgeCount = pos.length / 3 - edgeStart;
+
+  const posArr = new Float32Array(pos);
+  const restPos = new Float32Array(pos);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(nor), 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
+  geo.addGroup(frontStart, frontCount, 0);
+  geo.addGroup(backStart, backCount, 1);
+  geo.addGroup(edgeStart, edgeCount, 2);
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+
+  return { geo, restPos };
+}
+
+/** Процедурная микрофактура плотной вышивки/плетения (bumpMap + roughnessMap) на крохотном offscreen canvas. */
+function createFabricMicroTextures(anisotropy: number): {
+  bumpMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+} {
+  const size = 128;
+  const bumpCanvas = document.createElement('canvas');
+  bumpCanvas.width = size;
+  bumpCanvas.height = size;
+  const bCtx = bumpCanvas.getContext('2d');
+
+  const roughCanvas = document.createElement('canvas');
+  roughCanvas.width = size;
+  roughCanvas.height = size;
+  const rCtx = roughCanvas.getContext('2d');
+
+  if (bCtx && rCtx) {
+    const bImg = bCtx.createImageData(size, size);
+    const rImg = rCtx.createImageData(size, size);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const twill = Math.sin(((x + y * 2) / size) * Math.PI * 32) * 0.5 + 0.5;
+        const weft = Math.sin((y / size) * Math.PI * 48) * 0.5 + 0.5;
+        const warp = Math.sin((x / size) * Math.PI * 48) * 0.5 + 0.5;
+        const hash = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+        const grain = hash - Math.floor(hash);
+
+        const weave = clamp(twill * 0.52 + weft * 0.22 + warp * 0.16 + grain * 0.1, 0, 1);
+        const bByte = Math.round(weave * 255);
+        // При material.roughness = 0.96 даёт плотный матовый текстиль в диапазоне ~0.86–0.92
+        const rByte = Math.round(226 + (1 - weave) * 18);
+
+        const idx = (y * size + x) * 4;
+        bImg.data[idx] = bByte;
+        bImg.data[idx + 1] = bByte;
+        bImg.data[idx + 2] = bByte;
+        bImg.data[idx + 3] = 255;
+
+        rImg.data[idx] = rByte;
+        rImg.data[idx + 1] = rByte;
+        rImg.data[idx + 2] = rByte;
+        rImg.data[idx + 3] = 255;
+      }
+    }
+    bCtx.putImageData(bImg, 0, 0);
+    rCtx.putImageData(rImg, 0, 0);
+  }
+
+  const setup = (canvas: HTMLCanvasElement): THREE.CanvasTexture => {
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(3, 13);
+    tex.anisotropy = anisotropy;
+    return tex;
+  };
+
+  return {
+    bumpMap: setup(bumpCanvas),
+    roughnessMap: setup(roughCanvas),
+  };
 }
 
 function mergeColored(
@@ -561,8 +1022,9 @@ function drawPixelIconBell(ctx: CanvasRenderingContext2D, x: number, y: number, 
 /**
  * 05 // Contact — лёгкий 3D-пейджер на Three.js в линейке гаджетов cassette3d.ts.
  *
- * Бюджет рендера: 11 draw calls (≤ 12), 0 shadowMap, 0 MeshPhysicalMaterial,
- * 0 draw calls и полная остановка rAF вне вкладки Contact или при скрытой вкладке браузера.
+ * Бюджет рендера: 21 draw calls (≤ 22 с двумя тканевыми брелоками и люверсами),
+ * 0 shadowMap, 0 MeshPhysicalMaterial, 0 draw calls и полная остановка rAF
+ * вне вкладки Contact или при скрытой вкладке браузера.
  */
 export class PagerScene {
   private readonly host: HTMLElement;
@@ -590,27 +1052,40 @@ export class PagerScene {
   private readonly keyLight: THREE.DirectionalLight;
   private readonly rimLight: THREE.DirectionalLight;
 
+  // Иерархия вращения: внешний pagerPivot (экранный pitch X + roll Z + позиция) → внутренний pagerRoot (чистый yaw Y)
+  private readonly pagerPivot = new THREE.Group();
   private readonly pagerRoot = new THREE.Group();
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly materials: THREE.Material[] = [];
+  private readonly extraTextures: THREE.Texture[] = [];
 
   private readonly internalsMat: THREE.MeshStandardMaterial;
   private readonly faceplateMat: THREE.MeshStandardMaterial;
+  private readonly backplateMat: THREE.MeshStandardMaterial;
   private readonly screwsMat: THREE.MeshStandardMaterial;
   private readonly buttonMat: THREE.MeshStandardMaterial;
   private readonly lcdMat: THREE.ShaderMaterial;
   private readonly lcdGlassMat: THREE.MeshStandardMaterial;
   private readonly acrylicMat: THREE.MeshStandardMaterial;
   private readonly acrylicEdgesMat: THREE.LineBasicMaterial;
+  private readonly ledMat: THREE.MeshStandardMaterial;
   private readonly hitboxMat: THREE.MeshBasicMaterial;
+  private readonly lanyardRingPivot = new THREE.Group();
+  private readonly jetTags: JetTagState[] = [];
+  private tagTexturesRequested = false;
 
   private readonly faceplateCanvas: HTMLCanvasElement;
   private readonly faceplateTex: THREE.CanvasTexture;
+  private readonly backplateCanvas: HTMLCanvasElement;
+  private readonly backplateTex: THREE.CanvasTexture;
   private readonly lcdCanvas: HTMLCanvasElement;
   private readonly lcdTex: THREE.CanvasTexture;
 
   private readonly hitBodyMeshes: THREE.Object3D[] = [];
   private readonly hitScreenMeshes: THREE.Object3D[] = [];
+  private readonly hitBackMeshes: THREE.Object3D[] = [];
+  private readonly hitTagMeshes: THREE.Object3D[] = [];
+  private readonly hitTagMap = new Map<THREE.Object3D, number>();
   private readonly hitButtonMap = new Map<THREE.Object3D, PagerButtonId>();
   private readonly buttonMeshes: Record<PagerButtonId, THREE.Mesh>;
   private readonly colorGroups: Array<{
@@ -646,6 +1121,7 @@ export class PagerScene {
   private colonOn = true;
   private lcdDirty = true;
   private faceplateDirty = true;
+  private backplateDirty = true;
   private refreshFade = 0;
   private refreshing = false;
 
@@ -664,16 +1140,51 @@ export class PagerScene {
 
   private rotX = BASE_ROT_X;
   private rotY = BASE_ROT_Y;
+  private prevRotX = BASE_ROT_X;
+  private prevRotY = BASE_ROT_Y;
+  private ringSwingZ = 0;
+  private ringVelZ = 0;
+  private ringSwingX = 0;
+  private ringVelX = 0;
+
+  // Входящий вызов «бзз-бзз»
+  private buzzStartMs = -1e9;
+  private lastBuzzAtMs = -1e9;
+  private buzzPulse2Kicked = false;
+  private ledGlow = 0.08;
+
+  // Адаптивный onset-детектор ритм-секции (кик/снейр) + короткая физическая пружина отдачи
+  private rawBass = 0;
+  private rawHigh = 0;
+  private rawPulse = 0;
+  private fastBass = 0;
+  private avgBass = 0;
+  private prevHigh = 0;
+  private avgHigh = 0;
+  private lastBeatMs = -1e9;
+  private beatSign = 1;
+  private beatRecoilPos = 0;
+  private beatRecoilVel = 0;
+  private beatRollPos = 0;
+  private beatRollVel = 0;
+
   private dragRotX = 0;
   private dragRotY = 0;
   private dragTargetX = 0;
   private dragTargetY = 0;
+  private isFlippedBack = false;
+  private flipRestY = 0;
+  private camCurrentX = 0;
+  private camNarrowShift = 0;
+  private camBaseY = -1.48;
+  private camDist = 22.0;
   private dragPointerId = -1;
   private dragStartX = 0;
   private dragStartY = 0;
   private dragLastX = 0;
   private dragLastY = 0;
   private dragStartedOnScreen = false;
+  private dragStartedOnBack = false;
   private dragMoved = false;
   private isDraggingBody = false;
 
@@ -683,7 +1194,13 @@ export class PagerScene {
   private activeBtnDownY = 0;
   private hoveredBtnId: PagerButtonId | null = null;
   private hoveredScreen = false;
+  private hoveredBack = false;
   private hoveredBody = false;
+  private hoveredTagIndex: number | null = null;
+  private lastHoverMoveX = 0;
+  private lastHoverMoveY = 0;
+  private lastHoverMoveMs = 0;
+  private hasLastHoverMove = false;
 
   private readonly raycaster = new THREE.Raycaster();
   private readonly ndc = new THREE.Vector2();
@@ -725,18 +1242,20 @@ export class PagerScene {
       this.cleanups.push(() => hoverMq.removeEventListener('change', syncCaps));
     }
 
-    // ── Renderer 1-в-1 в стандарте cassette3d.ts ──
+    // ── Renderer 1-в-1 в стандарте cassette3d.ts (MSAA + чёткий pixelRatio до 2.0 на мобилках и десктопе) ──
     this.renderer = new THREE.WebGLRenderer({
       alpha: true,
-      antialias: !this.isMobile,
+      antialias: true,
       powerPreference: 'high-performance',
     });
     this.renderer.shadowMap.enabled = false;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.25 : 1.5));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.NeutralToneMapping;
     this.renderer.toneMappingExposure = 1.0;
+
+    const maxAniso = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
 
     this.canvas = this.renderer.domElement;
     this.canvas.className = 'pager-canvas';
@@ -761,22 +1280,36 @@ export class PagerScene {
     this.rimLight.position.set(-10, -5, -8);
     this.scene.add(this.hemi, this.keyLight, this.rimLight);
 
-    // ── Текстуры (обновляются строго по событию!) ──
+    // ── Текстуры (обновляются строго по событию; mipmaps + anisotropy для чёткого текста на мобилках) ──
     this.faceplateCanvas = document.createElement('canvas');
     this.faceplateCanvas.width = FACE_CANVAS_W;
     this.faceplateCanvas.height = FACE_CANVAS_H;
     this.faceplateTex = new THREE.CanvasTexture(this.faceplateCanvas);
     this.faceplateTex.colorSpace = THREE.SRGBColorSpace;
-    this.faceplateTex.anisotropy = this.isMobile ? 1 : Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+    this.faceplateTex.generateMipmaps = true;
+    this.faceplateTex.minFilter = THREE.LinearMipmapLinearFilter;
+    this.faceplateTex.magFilter = THREE.LinearFilter;
+    this.faceplateTex.anisotropy = maxAniso;
+
+    this.backplateCanvas = document.createElement('canvas');
+    this.backplateCanvas.width = BACK_CANVAS_W;
+    this.backplateCanvas.height = BACK_CANVAS_H;
+    this.backplateTex = new THREE.CanvasTexture(this.backplateCanvas);
+    this.backplateTex.colorSpace = THREE.SRGBColorSpace;
+    this.backplateTex.generateMipmaps = true;
+    this.backplateTex.minFilter = THREE.LinearMipmapLinearFilter;
+    this.backplateTex.magFilter = THREE.LinearFilter;
+    this.backplateTex.anisotropy = maxAniso;
 
     this.lcdCanvas = document.createElement('canvas');
     this.lcdCanvas.width = LCD_CANVAS_W;
     this.lcdCanvas.height = LCD_CANVAS_H;
     this.lcdTex = new THREE.CanvasTexture(this.lcdCanvas);
     this.lcdTex.colorSpace = THREE.NoColorSpace;
-    this.lcdTex.minFilter = THREE.LinearFilter;
+    this.lcdTex.generateMipmaps = true;
+    this.lcdTex.minFilter = THREE.LinearMipmapLinearFilter;
     this.lcdTex.magFilter = THREE.LinearFilter;
-    this.lcdTex.generateMipmaps = false;
+    this.lcdTex.anisotropy = maxAniso;
 
     // ── Материалы (лёгкий MeshStandardMaterial + ShaderMaterial, без MeshPhysicalMaterial) ──
     this.internalsMat = new THREE.MeshStandardMaterial({
@@ -790,6 +1323,13 @@ export class PagerScene {
       roughness: 0.52,
       metalness: 0.04,
       envMapIntensity: 0.55,
+    });
+    // Тыльная крышка: чистый матовый пластик (roughness 0.84, metalness 0 — мягкий свет и ноль бликов на QR)
+    this.backplateMat = new THREE.MeshStandardMaterial({
+      map: this.backplateTex,
+      roughness: 0.84,
+      metalness: 0,
+      envMapIntensity: 0.18,
     });
     this.screwsMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
@@ -839,8 +1379,16 @@ export class PagerScene {
     this.acrylicEdgesMat = new THREE.LineBasicMaterial({
       color: 0x20222a,
       transparent: true,
-      opacity: 0.24,
+      opacity: 0.28,
       depthWrite: false,
+    });
+    this.ledMat = new THREE.MeshStandardMaterial({
+      color: 0x3b0b0e,
+      emissive: new THREE.Color(0xff2922),
+      emissiveIntensity: 0.08,
+      roughness: 0.16,
+      metalness: 0.1,
+      envMapIntensity: 1.2,
     });
     // Невидимый материал хитбоксов кнопок: 0 draw calls (Three.js не рисует material.visible=false), но Raycaster ловит
     this.hitboxMat = new THREE.MeshBasicMaterial({ visible: false });
@@ -848,19 +1396,23 @@ export class PagerScene {
     this.materials.push(
       this.internalsMat,
       this.faceplateMat,
+      this.backplateMat,
       this.screwsMat,
       this.buttonMat,
       this.lcdMat,
       this.lcdGlassMat,
       this.acrylicMat,
       this.acrylicEdgesMat,
+      this.ledMat,
       this.hitboxMat
     );
 
-    // ── Сборка 3D-геометрии (11 draw calls) ──
+    // ── Сборка 3D-геометрии (22 draw calls) ──
     this.buttonMeshes = this.buildPagerModel();
-    this.pagerRoot.rotation.set(this.rotX, this.rotY, 0);
-    this.scene.add(this.pagerRoot);
+    this.pagerPivot.rotation.set(this.rotX, 0, 0);
+    this.pagerRoot.rotation.set(0, this.rotY, 0);
+    this.pagerPivot.add(this.pagerRoot);
+    this.scene.add(this.pagerPivot);
 
     this.bindEvents();
 
@@ -880,11 +1432,13 @@ export class PagerScene {
     void document.fonts?.ready.then(() => {
       if (this.disposed) return;
       this.faceplateDirty = true;
+      this.backplateDirty = true;
       this.lcdDirty = true;
     });
 
     this.syncPillSelection();
     this.redrawFaceplate();
+    this.redrawBackplate();
     this.redrawLcd();
     this.layout();
   }
@@ -1006,7 +1560,7 @@ export class PagerScene {
       curveSegments: segs,
     });
     coreBack.translate(0, 0, CORE_Z_MIN);
-    intParts.push({ geo: coreBack, dark: 0x1a1c22, light: 0xdad6cc });
+    intParts.push({ geo: coreBack, dark: 0x1a1c22, light: 0xd1cbc0 });
 
     // Передняя рамка ядра вокруг реального сквозного выреза LCD-ниши (даёт реальную глубину 0.31u)
     const coreFrontShape = roundedRectShape(CORE_W, CORE_H, 0.42);
@@ -1018,14 +1572,14 @@ export class PagerScene {
       curveSegments: segs,
     });
     coreFront.translate(0, 0, LCD_RECESS_Z);
-    intParts.push({ geo: coreFront, dark: 0x12141a, light: 0x262930 });
+    intParts.push({ geo: coreFront, dark: 0x12141a, light: 0x22252d });
 
     // Боковые ребристые насечки на левом и правом торцах ядра (видны сквозь полупрозрачный акрил!)
     for (const side of [-1, 1]) {
       for (let i = -3; i <= 3; i++) {
         const rib = new THREE.BoxGeometry(0.11, 0.14, 0.72);
         rib.translate(side * (CORE_W / 2 + 0.03), i * 0.42, -0.08);
-        intParts.push({ geo: rib, dark: 0x2a2e38, light: 0xc2bdb2 });
+        intParts.push({ geo: rib, dark: 0x2a2e38, light: 0xb5aea0 });
       }
     }
 
@@ -1035,8 +1589,8 @@ export class PagerScene {
     const seamBot = new THREE.BoxGeometry(CORE_W - 0.6, 0.05, 0.06);
     seamBot.translate(0, -CORE_H / 2 - 0.02, -0.08);
     intParts.push(
-      { geo: seamTop, dark: 0x303440, light: 0xb7b2a6 },
-      { geo: seamBot, dark: 0x303440, light: 0xb7b2a6 }
+      { geo: seamTop, dark: 0x303440, light: 0xa8a194 },
+      { geo: seamBot, dark: 0x303440, light: 0xa8a194 }
     );
 
     // Аккуратные прорези-окантовки вокруг 4 физических кнопок
@@ -1054,7 +1608,7 @@ export class PagerScene {
         curveSegments: isPill ? segs : 6,
       });
       collar.translate(bx, BTN_Y, FACE_Z - 0.015);
-      intParts.push({ geo: collar, dark: 0x0b0c10, light: 0xbfbab0 });
+      intParts.push({ geo: collar, dark: 0x0b0c10, light: 0xa8a194 });
     }
 
     const internalsGeo = this.mergeThemed(intParts);
@@ -1091,7 +1645,7 @@ export class PagerScene {
     this.pagerRoot.add(lcdMesh);
     this.hitBodyMeshes.push(lcdMesh);
 
-    // 4. 4 настоящих 3D-винта со шлицем «+» по углам акрилового корпуса (1 draw call)
+    // 4. 4 настоящих 3D-винта «+» + металлическая проушина под шнурок + оправа LED (1 draw call!)
     const screwParts: Array<{ geo: THREE.BufferGeometry; color: THREE.ColorRepresentation }> = [];
     const screwSegs = this.isMobile ? 10 : 18;
     const screwSpots: Array<[number, number]> = [
@@ -1112,6 +1666,39 @@ export class PagerScene {
       slotB.translate(sx, sy, 0.842);
       screwParts.push({ geo: slotA, color: 0x25272d }, { geo: slotB, color: 0x25272d });
     }
+
+    // Горизонтальная проушина (ушко в плоскости XZ, вертикальное отверстие вдоль оси Y) встык с правым торцом
+    const lugShape = new THREE.Shape();
+    lugShape.moveTo(0, -0.32);
+    lugShape.lineTo(LUG_HOLE_OFFSET_X - 0.04, -0.28);
+    lugShape.absarc(LUG_HOLE_OFFSET_X, 0, 0.28, -Math.PI / 2, Math.PI / 2, false);
+    lugShape.lineTo(0, 0.32);
+    lugShape.closePath();
+    const lugHole = new THREE.Path();
+    lugHole.absarc(LUG_HOLE_OFFSET_X, 0, LUG_HOLE_RADIUS, 0, Math.PI * 2, true);
+    lugShape.holes.push(lugHole);
+    const lugDepthY = 0.22;
+    const lugGeo = new THREE.ExtrudeGeometry(lugShape, {
+      depth: lugDepthY,
+      bevelEnabled: !this.isMobile,
+      bevelThickness: 0.024,
+      bevelSize: 0.022,
+      bevelSegments: 1,
+      curveSegments: 14,
+    });
+    lugGeo.translate(0, 0, -lugDepthY * 0.5);
+    lugGeo.rotateX(Math.PI / 2);
+    lugGeo.translate(LUG_ROOT_X, LUG_Y, LUG_Z);
+    screwParts.push({ geo: lugGeo, color: 0xc4c8d0 });
+
+    // Тонкая металлическая оправа микро-LED в левом верхнем углу лицевой панели
+    const ledX = -4.22;
+    const ledY = 2.06;
+    const ledCollar = new THREE.CylinderGeometry(0.135, 0.145, 0.055, this.isMobile ? 12 : 20);
+    ledCollar.rotateX(Math.PI / 2);
+    ledCollar.translate(ledX, ledY, FACE_Z + 0.02);
+    screwParts.push({ geo: ledCollar, color: 0xbec2ca });
+
     const screwsGeo = mergeColored(screwParts);
     this.geometries.push(screwsGeo);
     const screwsMesh = new THREE.Mesh(screwsGeo, this.screwsMat);
@@ -1119,6 +1706,52 @@ export class PagerScene {
     screwsMesh.matrixAutoUpdate = false;
     screwsMesh.updateMatrix();
     this.pagerRoot.add(screwsMesh);
+
+    // 4b. Большое кольцо (плоскость XY, левая дуга проходит строго сквозь вертикальное отверстие ушка)
+    //     + перпендикулярное соединительное звено (плоскость YZ, нижняя дуга проходит сквозь оба люверса) — 1 draw call
+    this.lanyardRingPivot.position.set(LUG_ROOT_X + LUG_HOLE_OFFSET_X, LUG_Y, LUG_Z);
+    const bigRingGeo = new THREE.TorusGeometry(
+      BIG_RING_R,
+      BIG_RING_TUBE,
+      this.isMobile ? 10 : 14,
+      this.isMobile ? 24 : 34
+    );
+    bigRingGeo.translate(BIG_RING_CX, BIG_RING_CY, 0);
+
+    const jumpRingGeo = new THREE.TorusGeometry(
+      JUMP_RING_R,
+      JUMP_RING_TUBE,
+      this.isMobile ? 10 : 12,
+      this.isMobile ? 22 : 30
+    );
+    jumpRingGeo.rotateY(Math.PI / 2);
+    jumpRingGeo.translate(JUMP_RING_X, JUMP_RING_CY, 0);
+
+    const ringColoredGeo = mergeColored([
+      { geo: bigRingGeo, color: 0xd4d8e0 },
+      { geo: jumpRingGeo, color: 0xcbd0da },
+    ]);
+    this.geometries.push(ringColoredGeo);
+    const lanyardRingMesh = new THREE.Mesh(ringColoredGeo, this.screwsMat);
+    lanyardRingMesh.renderOrder = 4;
+    lanyardRingMesh.matrixAutoUpdate = false;
+    lanyardRingMesh.updateMatrix();
+    this.lanyardRingPivot.add(lanyardRingMesh);
+    this.pagerRoot.add(this.lanyardRingPivot);
+
+    // 4b-tags. Два тканевых брелока (jet tags) с металлическими люверсами на боковом кольце (+8 draw calls)
+    this.buildJetTags();
+
+    // 4c. Физическая выпуклая микро-линза LED-диода (+1 draw call — всего 13 draw calls ≤ 15!)
+    const ledLensGeo = new THREE.SphereGeometry(0.095, this.isMobile ? 10 : 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.56);
+    ledLensGeo.rotateX(Math.PI / 2);
+    ledLensGeo.translate(ledX, ledY, FACE_Z + 0.035);
+    this.geometries.push(ledLensGeo);
+    const ledLensMesh = new THREE.Mesh(ledLensGeo, this.ledMat);
+    ledLensMesh.renderOrder = 5;
+    ledLensMesh.matrixAutoUpdate = false;
+    ledLensMesh.updateMatrix();
+    this.pagerRoot.add(ledLensMesh);
 
     // 5–8. 4 физические 3D-кнопки (◄, ►, овальная ●, правая скошенная зелёная —) — 4 draw calls
     const makeArrowGlyph = (dir: -1 | 1): THREE.BufferGeometry => {
@@ -1150,7 +1783,7 @@ export class PagerScene {
         curveSegments: segs,
       });
       const geo = this.mergeThemed([
-        { geo: cap, dark: 0x282b34, light: 0xeeebe4 },
+        { geo: cap, dark: 0x282b34, light: 0xe6e0d5 },
         { geo: accentGeo, dark: accentDark, light: accentLight },
       ]);
       this.geometries.push(geo);
@@ -1245,11 +1878,11 @@ export class PagerScene {
 
     const backShape = roundedRectShape(PW - bevel * 2 - 0.06, PH - bevel * 2 - 0.06, 0.6);
     const acrylicBack = new THREE.ExtrudeGeometry(backShape, {
-      depth: 0.14,
+      depth: 0.12,
       bevelEnabled: false,
       curveSegments: segs,
     });
-    acrylicBack.translate(0, 0, -0.92);
+    acrylicBack.translate(0, 0, -0.9);
 
     const acrylicGeo = mergePlain([acrylicFrame, acrylicBack]);
     this.geometries.push(acrylicGeo);
@@ -1259,6 +1892,22 @@ export class PagerScene {
     acrylicShellMesh.updateMatrix();
     this.pagerRoot.add(acrylicShellMesh);
     this.hitBodyMeshes.push(acrylicShellMesh);
+
+    // 10b. Задняя крышка в стиле aDelete с батарейным отсеком и рабочим QR-кодом (+1 draw call)
+    // Поворот на π вокруг Y разворачивает нормаль строго наружу (-Z) и даёт незеркальную UV при развороте на 180°
+    const backplateShape = roundedRectShape(CORE_W - 0.18, CORE_H - 0.18, 0.34);
+    const backplateGeo = new THREE.ShapeGeometry(backplateShape, segs);
+    normalizeUVs(backplateGeo);
+    backplateGeo.rotateY(Math.PI);
+    backplateGeo.translate(0, 0, -0.925);
+    this.geometries.push(backplateGeo);
+    const backplateMesh = new THREE.Mesh(backplateGeo, this.backplateMat);
+    backplateMesh.renderOrder = 2;
+    backplateMesh.matrixAutoUpdate = false;
+    backplateMesh.updateMatrix();
+    this.pagerRoot.add(backplateMesh);
+    this.hitBackMeshes.push(backplateMesh);
+    this.hitBodyMeshes.push(backplateMesh);
 
     // 11. Чёткие грани акрилового корпуса (1 draw call — как caseTrayEdges в cassette3d.ts)
     const edgesGeo = new THREE.EdgesGeometry(acrylicGeo, 26);
@@ -1277,6 +1926,265 @@ export class PagerScene {
     };
   }
 
+  private buildJetTags(): void {
+    const anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+    const { bumpMap, roughnessMap } = createFabricMicroTextures(anisotropy);
+    bumpMap.generateMipmaps = true;
+    bumpMap.minFilter = THREE.LinearMipmapLinearFilter;
+    bumpMap.magFilter = THREE.LinearFilter;
+    roughnessMap.generateMipmaps = true;
+    roughnessMap.minFilter = THREE.LinearMipmapLinearFilter;
+    roughnessMap.magFilter = THREE.LinearFilter;
+    this.extraTextures.push(bumpMap, roughnessMap);
+
+    // Общая геометрия металлического люверса (+18% пропорционально укрупнённым лентам)
+    const grommetSegs = this.isMobile ? 12 : 20;
+    const grommetHalfZ = TAG_THICKNESS * 0.5 + 0.01;
+    const gFront = new THREE.TorusGeometry(0.172, 0.052, this.isMobile ? 8 : 12, grommetSegs);
+    gFront.translate(0, 0, grommetHalfZ);
+    const gBack = new THREE.TorusGeometry(0.172, 0.052, this.isMobile ? 8 : 12, grommetSegs);
+    gBack.translate(0, 0, -grommetHalfZ);
+    const gHole = new THREE.CylinderGeometry(0.124, 0.124, TAG_THICKNESS + 0.024, grommetSegs, 1, false);
+    gHole.rotateX(Math.PI / 2);
+    const sharedGrommetGeo = mergeColored([
+      { geo: gFront, color: 0xd4d8e0 },
+      { geo: gBack, color: 0xd4d8e0 },
+      { geo: gHole, color: 0x15171c },
+    ]);
+    this.geometries.push(sharedGrommetGeo);
+
+    JET_TAG_CONFIGS.forEach((cfg, idx) => {
+      const pivot = new THREE.Group();
+      pivot.position.set(cfg.pivotPos[0], cfg.pivotPos[1], cfg.pivotPos[2]);
+      pivot.rotation.set(cfg.restRotX, cfg.restRotY, cfg.restRotZ);
+
+      const { geo: ribbonGeo, restPos } = buildJetTagGeometry(
+        TAG_WIDTH,
+        TAG_LENGTH,
+        TAG_THICKNESS,
+        TAG_CORNER_RADIUS,
+        TAG_GROMMET_TOP_OFFSET,
+        TAG_BODY_V_SEGS,
+        TAG_CORNER_SEGS,
+        TAG_UV_INSET_X,
+        TAG_UV_INSET_Y
+      );
+      this.geometries.push(ribbonGeo);
+
+      const frontMat = new THREE.MeshStandardMaterial({
+        color: cfg.fallbackFaceColor,
+        roughness: 0.95,
+        metalness: 0,
+        bumpMap,
+        bumpScale: 0.028,
+        roughnessMap,
+        envMapIntensity: 0.24,
+      });
+      const backMat = new THREE.MeshStandardMaterial({
+        color: cfg.fallbackFaceColor,
+        roughness: 0.95,
+        metalness: 0,
+        bumpMap,
+        bumpScale: 0.028,
+        roughnessMap,
+        envMapIntensity: 0.24,
+      });
+      const edgeMat = new THREE.MeshStandardMaterial({
+        color: this.isDark ? cfg.edgeColorDark : cfg.edgeColorLight,
+        roughness: 0.95,
+        metalness: 0,
+        bumpMap,
+        bumpScale: 0.022,
+        roughnessMap,
+        envMapIntensity: 0.22,
+      });
+
+      this.materials.push(frontMat, backMat, edgeMat);
+
+      const ribbonMesh = new THREE.Mesh(ribbonGeo, [frontMat, backMat, edgeMat]);
+      ribbonMesh.renderOrder = 4;
+      pivot.add(ribbonMesh);
+
+      const grommetMesh = new THREE.Mesh(sharedGrommetGeo, this.screwsMat);
+      grommetMesh.renderOrder = 4;
+      grommetMesh.matrixAutoUpdate = false;
+      grommetMesh.updateMatrix();
+      pivot.add(grommetMesh);
+
+      this.lanyardRingPivot.add(pivot);
+      this.hitTagMeshes.push(ribbonMesh, grommetMesh);
+      this.hitTagMap.set(ribbonMesh, idx);
+      this.hitTagMap.set(grommetMesh, idx);
+
+      const state: JetTagState = {
+        cfg,
+        pivot,
+        ribbonGeo,
+        restPos,
+        frontMat,
+        backMat,
+        edgeMat,
+        frontLoaded: false,
+        backLoaded: false,
+        swingZ: 0,
+        velZ: 0,
+        swingX: 0,
+        velX: 0,
+        twistY: 0,
+        velY: 0,
+        bendX: 0,
+        bendZ: cfg.staticCurlZ,
+        lastBendX: 0,
+        lastBendZ: 0,
+        lastBrushMs: -1e9,
+      };
+      this.applyTagBend(state, 0, cfg.staticCurlZ, true);
+      this.jetTags.push(state);
+    });
+  }
+
+  /**
+   * Ленивая загрузка и компактный асинхронный декод текстур брелоков (макс. сторона 896px десктоп / 768px мобилка)
+   * с mipmaps + LinearMipmapLinearFilter + anisotropy до 4 для резкой вышивки без лесенок и муара.
+   */
+  private ensureTagTexturesLoaded(): void {
+    if (this.tagTexturesRequested || this.disposed) return;
+    this.tagTexturesRequested = true;
+
+    const maxDim = this.isMobile ? 768 : 896;
+    const anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+
+    const loadCompactTexture = (
+      url: string,
+      mat: THREE.MeshStandardMaterial,
+      state: JetTagState,
+      isFront: boolean
+    ): void => {
+      const img = new Image();
+      img.decoding = 'async';
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (this.disposed) return;
+        const srcW = Math.max(1, img.naturalWidth || img.width);
+        const srcH = Math.max(1, img.naturalHeight || img.height);
+        const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+        const dstW = Math.max(1, Math.round(srcW * scale));
+        const dstH = Math.max(1, Math.round(srcH * scale));
+
+        let tex: THREE.Texture;
+        if (scale < 0.99) {
+          const canvas = document.createElement('canvas');
+          canvas.width = dstW;
+          canvas.height = dstH;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(img, 0, 0, dstW, dstH);
+            tex = new THREE.CanvasTexture(canvas);
+          } else {
+            tex = new THREE.Texture(img);
+            tex.needsUpdate = true;
+          }
+        } else {
+          tex = new THREE.Texture(img);
+          tex.needsUpdate = true;
+        }
+
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.generateMipmaps = true;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.anisotropy = anisotropy;
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        this.extraTextures.push(tex);
+
+        mat.map = tex;
+        if (isFront) state.frontLoaded = true;
+        else state.backLoaded = true;
+        this.syncTagMaterialsTheme();
+        mat.needsUpdate = true;
+      };
+      img.src = url;
+    };
+
+    for (const tag of this.jetTags) {
+      loadCompactTexture(tag.cfg.frontUrl, tag.frontMat, tag, true);
+      loadCompactTexture(tag.cfg.backUrl, tag.backMat, tag, false);
+    }
+  }
+
+  private syncTagMaterialsTheme(): void {
+    const faceTint = this.isDark ? TAG_FACE_ALBEDO_DARK : TAG_FACE_ALBEDO_LIGHT;
+    for (const tag of this.jetTags) {
+      tag.frontMat.color.setHex(tag.frontLoaded ? faceTint : tag.cfg.fallbackFaceColor);
+      tag.backMat.color.setHex(tag.backLoaded ? faceTint : tag.cfg.fallbackFaceColor);
+      tag.edgeMat.color.setHex(this.isDark ? tag.cfg.edgeColorDark : tag.cfg.edgeColorLight);
+    }
+  }
+
+  private applyTagBend(tag: JetTagState, bendX: number, bendZ: number, force = false): void {
+    if (!force && Math.abs(bendX - tag.lastBendX) < 0.0008 && Math.abs(bendZ - tag.lastBendZ) < 0.0008) {
+      return;
+    }
+    tag.lastBendX = bendX;
+    tag.lastBendZ = bendZ;
+
+    const posAttr = tag.ribbonGeo.getAttribute('position') as THREE.BufferAttribute | undefined;
+    if (!posAttr) return;
+    const arr = posAttr.array as Float32Array;
+    const rest = tag.restPos;
+    const invLen = 1 / TAG_LENGTH;
+    const count = posAttr.count;
+
+    for (let i = 0; i < count; i++) {
+      const k = i * 3;
+      const rx = rest[k] ?? 0;
+      const ry = rest[k + 1] ?? 0;
+      const rz = rest[k + 2] ?? 0;
+      const s = clamp(-ry * invLen, 0, 1);
+      const s2 = s * s;
+      arr[k] = rx + bendX * s2;
+      arr[k + 1] = ry;
+      arr[k + 2] = rz + bendZ * s2;
+    }
+    posAttr.needsUpdate = true;
+  }
+
+  private flickTag(index: number, dirX: number, dirY: number, isClick: boolean): void {
+    if (this.reducedMotion) return;
+    const tag = this.jetTags[index];
+    if (!tag) return;
+
+    const sign = dirX === 0 ? (index === 0 ? -1 : 1) : Math.sign(dirX);
+    if (isClick) {
+      // Физический щелчок и раскачивание на кольце (без неестественного переворота на 180° на месте)
+      if (index === 0) {
+        tag.velZ += 2.1;
+        tag.velX -= 1.35;
+        tag.velY += 2.2;
+      } else {
+        tag.velZ += 3.1;
+        tag.velX += 1.25;
+        tag.velY -= 2.4;
+      }
+      this.ringVelZ += sign * 1.25;
+      this.ringVelX += 0.7;
+
+      const other = this.jetTags[index === 0 ? 1 : 0];
+      if (other) {
+        other.velZ += index === 0 ? 1.85 : -0.95;
+        other.velX += index === 0 ? 0.55 : -0.55;
+      }
+    } else {
+      tag.velZ += clamp(dirX * 0.0036, -4.4, 4.4);
+      tag.velY += clamp(dirX * 0.0028, -3.4, 3.4);
+      tag.velX += clamp(dirY * 0.0024, -2.6, 2.6);
+      this.ringVelZ += clamp(dirX * 0.001, -1.3, 1.3);
+    }
+  }
+
   private redrawFaceplate(): void {
     this.faceplateDirty = false;
     const ctx = this.faceplateCanvas.getContext('2d');
@@ -1286,32 +2194,32 @@ export class PagerScene {
     const h = FACE_CANVAS_H;
     const dark = this.isDark;
 
-    // Плоский матовый пластик лицевой панели (графит в Dark, тёплый молочно-кремовый в Light)
+    // Плоский матовый пластик / тёплая керамика лицевой панели
     const grad = ctx.createLinearGradient(0, 0, 0, h);
     if (dark) {
       grad.addColorStop(0, '#1e2027');
       grad.addColorStop(1, '#15171c');
     } else {
-      grad.addColorStop(0, '#f1eee7');
-      grad.addColorStop(1, '#e4e0d6');
+      grad.addColorStop(0, '#e8e2d7');
+      grad.addColorStop(1, '#d8d1c3');
     }
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
 
     // Тончайшая внутренняя hairline-рамка по периметру
-    ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(18, 20, 26, 0.1)';
+    ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(18, 20, 26, 0.16)';
     ctx.lineWidth = 2;
     ctx.strokeRect(10, 10, w - 20, h - 20);
 
-    // Брендинг aDELETE слева сверху и индекс PG-04 · 900MHZ справа сверху
+    // Брендинг aDELETE (чуть правее физического LED-диода) и индекс PG-10 · 900MHZ справа
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    ctx.fillStyle = dark ? '#ccb688' : '#2c2f37';
+    ctx.fillStyle = dark ? '#ccb688' : '#24272f';
     ctx.font = '700 26px "Bricolage Grotesque", -apple-system, sans-serif';
-    this.drawTrackedText(ctx, 'aDELETE', 76, 56, 5.5);
+    this.drawTrackedText(ctx, 'aDELETE', 108, 56, 5.5);
 
     ctx.textAlign = 'right';
-    ctx.fillStyle = dark ? 'rgba(235, 238, 246, 0.44)' : 'rgba(28, 30, 38, 0.48)';
+    ctx.fillStyle = dark ? 'rgba(235, 238, 246, 0.44)' : 'rgba(24, 26, 34, 0.56)';
     ctx.font = '500 18px "JetBrains Mono", monospace';
     const specText = `PG-${String(this.contacts.length).padStart(2, '0')} · 900MHZ`;
     ctx.fillText(specText, w - 76, 57);
@@ -1319,7 +2227,7 @@ export class PagerScene {
     // Едва заметные микро-подписи над прорезями кнопок
     ctx.textAlign = 'center';
     ctx.font = '500 14px "JetBrains Mono", monospace';
-    ctx.fillStyle = dark ? 'rgba(235, 238, 246, 0.28)' : 'rgba(28, 30, 38, 0.34)';
+    ctx.fillStyle = dark ? 'rgba(235, 238, 246, 0.28)' : 'rgba(24, 26, 34, 0.42)';
     const faceW = CORE_W - 0.18;
     const toCanvasX = (worldX: number): number => ((worldX / faceW) + 0.5) * w;
     ctx.fillText('PREV', toCanvasX(-3.12), 344);
@@ -1328,6 +2236,210 @@ export class PagerScene {
     ctx.fillText('OPEN', toCanvasX(3.1), 344);
 
     this.faceplateTex.needsUpdate = true;
+  }
+
+  /**
+   * Тыльная крышка пейджера (1024×640) в чистом индустриальном минимализме (Teenage Engineering / cassette3d.ts):
+   *  - слева (со стороны брелоков на 180°): тонкий 1px контур батарейного отсека с микро-насечкой + сдержанная маркировка
+   *  - справа (свободно от брелоков): утопленная матовая бумажная наклейка DIAG // LINK + рабочий QR-код
+   */
+  private redrawBackplate(): void {
+    this.backplateDirty = false;
+    const ctx = this.backplateCanvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = BACK_CANVAS_W;
+    const h = BACK_CANVAS_H;
+    const dark = this.isDark;
+
+    const pathRoundedRect = (x: number, y: number, rw: number, rh: number, r: number): void => {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + rw - r, y);
+      ctx.quadraticCurveTo(x + rw, y, x + rw, y + r);
+      ctx.lineTo(x + rw, y + rh - r);
+      ctx.quadraticCurveTo(x + rw, y + rh, x + rw - r, y + rh);
+      ctx.lineTo(x + r, y + rh);
+      ctx.quadraticCurveTo(x, y + rh, x, y + rh - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    };
+
+    // Ровное матовое шасси (графит в Dark / тёплый матовый камень-крем в Light)
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    if (dark) {
+      grad.addColorStop(0, '#1c1e24');
+      grad.addColorStop(1, '#16181d');
+    } else {
+      grad.addColorStop(0, '#e8e3d9');
+      grad.addColorStop(1, '#ded8cc');
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Тонкий 1px технологический шов по периметру
+    const seamCol = dark ? 'rgba(255, 255, 255, 0.085)' : 'rgba(20, 22, 28, 0.13)';
+    const seamSoft = dark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(20, 22, 28, 0.09)';
+    const inkStrong = dark ? 'rgba(235, 238, 246, 0.62)' : 'rgba(24, 26, 34, 0.68)';
+    const inkMuted = dark ? 'rgba(235, 238, 246, 0.36)' : 'rgba(24, 26, 34, 0.44)';
+
+    pathRoundedRect(20.5, 20.5, w - 41, h - 41, 22);
+    ctx.strokeStyle = seamCol;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // 4 аккуратные тыльные стойки угловых винтов (тонкие концентрические кольца в углах)
+    const bossSpots: Array<[number, number]> = [
+      [54, 54],
+      [w - 54, 54],
+      [54, h - 54],
+      [w - 54, h - 54],
+    ];
+    for (const [bx, by] of bossSpots) {
+      ctx.beginPath();
+      ctx.arc(bx, by, 13, 0, Math.PI * 2);
+      ctx.strokeStyle = seamSoft;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(bx, by, 5, 0, Math.PI * 2);
+      ctx.fillStyle = dark ? 'rgba(0, 0, 0, 0.34)' : 'rgba(20, 22, 28, 0.10)';
+      ctx.fill();
+      ctx.strokeStyle = seamCol;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    // ── ЛЕВАЯ ЧАСТЬ: лаконичный 1px отсек батареи + минималистичная моноширинная маркировка ──
+    const bayX = 76.5;
+    const bayY = 86.5;
+    const bayW = 414;
+    const bayH = 318;
+
+    pathRoundedRect(bayX, bayY, bayW, bayH, 14);
+    ctx.strokeStyle = seamCol;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Крохотная тактильная насечка сдвига (3 тонкие риски + микро-шеврон ›) на левом крае отсека
+    const notchX = bayX + 26;
+    const notchMidY = bayY + bayH * 0.5;
+    ctx.fillStyle = dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(20, 22, 28, 0.18)';
+    for (let i = 0; i < 3; i++) {
+      ctx.fillRect(notchX + i * 7, notchMidY - 18, 2, 36);
+    }
+    ctx.strokeStyle = inkMuted;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(notchX + 28, notchMidY - 4.5);
+    ctx.lineTo(notchX + 33, notchMidY);
+    ctx.lineTo(notchX + 28, notchMidY + 4.5);
+    ctx.stroke();
+
+    // Тонкая горизонтальная линия сетки + сдержанная заводская типографика снизу слева
+    const specX = 78;
+    ctx.strokeStyle = seamSoft;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(specX, 440.5);
+    ctx.lineTo(bayX + bayW - 2, 440.5);
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = inkStrong;
+    ctx.font = '600 17px "JetBrains Mono", monospace';
+    this.drawTrackedText(ctx, `aDELETE // PG-${String(this.contacts.length).padStart(2, '0')}`, specX, 474, 1.4);
+
+    ctx.fillStyle = inkMuted;
+    ctx.font = '500 14.5px "JetBrains Mono", monospace';
+    ctx.fillText('900 MHZ · 1×AAA 1.5V', specX, 508);
+    ctx.fillText('BISHKEK / KG', specX, 536);
+
+    // ── ПРАВАЯ ЧАСТЬ: аккуратное углубление + компактная матовая наклейка DIAG // LINK + QR ──
+    const qrModules = RICKROLL_QR_MATRIX.length; // 29
+    const quietZone = 4;
+    const totalModules = qrModules + quietZone * 2; // 37
+    const cellPx = 9; // строго целые пиксели: 261×261 QR + 36px quiet zone → 333×333
+    const totalBoxPx = totalModules * cellPx; // 333
+
+    const stW = 374;
+    const stH = 440;
+    const stX = Math.round(w - 86 - stW); // 564..938 — строго справа, вдали от брелоков
+    const stY = Math.round((h - stH) * 0.5); // 100..540
+
+    // Тонкая фрезерованная выемка под наклейку (посадка в корпус, не «висящая бумажка»)
+    pathRoundedRect(stX - 5.5, stY - 5.5, stW + 11, stH + 11, 14);
+    ctx.fillStyle = dark ? 'rgba(0, 0, 0, 0.28)' : 'rgba(20, 22, 28, 0.055)';
+    ctx.fill();
+    ctx.strokeStyle = seamCol;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Ровная матовая бумажная наклейка тёплого оттенка #eceae4 (всегда светлая в Dark и Light)
+    pathRoundedRect(stX, stY, stW, stH, 10);
+    ctx.fillStyle = '#eceae4';
+    ctx.fill();
+    ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(20, 22, 28, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Крохотная техническая подпись DIAG // LINK сверху наклейки
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#4c4e55';
+    ctx.font = '600 12.5px "JetBrains Mono", monospace';
+    ctx.fillText('DIAG // LINK', stX + 20, stY + 28);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#7c7e84';
+    ctx.font = '500 12px "JetBrains Mono", monospace';
+    ctx.fillText(`PG-${String(this.contacts.length).padStart(2, '0')}`, stX + stW - 20, stY + 28);
+
+    ctx.strokeStyle = 'rgba(17, 18, 21, 0.11)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(stX + 20, stY + 46.5);
+    ctx.lineTo(stX + stW - 20, stY + 46.5);
+    ctx.stroke();
+
+    // Пиксельно резкий QR-код (quiet zone = 4 модуля = 36px со всех 4 сторон)
+    const boxLeft = Math.round(stX + (stW - totalBoxPx) * 0.5);
+    const boxTop = Math.round(stY + 56);
+    ctx.fillStyle = '#eceae4';
+    ctx.fillRect(boxLeft, boxTop, totalBoxPx, totalBoxPx);
+
+    const qrOriginX = boxLeft + quietZone * cellPx;
+    const qrOriginY = boxTop + quietZone * cellPx;
+    ctx.fillStyle = '#111215';
+    for (let r = 0; r < qrModules; r++) {
+      const rowStr = RICKROLL_QR_MATRIX[r];
+      if (!rowStr) continue;
+      for (let c = 0; c < qrModules; c++) {
+        if (rowStr.charCodeAt(c) === 49) {
+          ctx.fillRect(qrOriginX + c * cellPx, qrOriginY + r * cellPx, cellPx, cellPx);
+        }
+      }
+    }
+
+    // Минимальный технический индекс в самом низу наклейки (за пределами quiet zone)
+    ctx.strokeStyle = 'rgba(17, 18, 21, 0.09)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(stX + 20, stY + stH - 42.5);
+    ctx.lineTo(stX + stW - 20, stY + stH - 42.5);
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#686a71';
+    ctx.font = '500 11.5px "JetBrains Mono", monospace';
+    ctx.fillText('SN 00-AD-26', stX + 20, stY + stH - 22);
+    ctx.textAlign = 'right';
+    ctx.fillText('REV 2.4', stX + stW - 20, stY + stH - 22);
+
+    this.backplateTex.needsUpdate = true;
   }
 
   private drawTrackedText(
@@ -1436,8 +2548,8 @@ export class PagerScene {
       const touch = e.touches[0];
       if (e.touches.length !== 1 || !touch) return;
       const hit = this.raycastAt(touch.clientX, touch.clientY);
-      if (hit.button) {
-        // Изолируем касание по 3D-кнопке от глобального свайпа/pull-down в app.ts
+      if (hit.button || hit.tagIndex !== null) {
+        // Изолируем касание по 3D-кнопке или брелоку от глобального свайпа/pull-down в app.ts
         e.stopPropagation();
       }
     };
@@ -1474,7 +2586,7 @@ export class PagerScene {
         return;
       }
 
-      if (hit.screen || hit.body) {
+      if (hit.screen || hit.back || hit.body) {
         if (e.pointerType === 'mouse') {
           e.preventDefault();
           e.stopPropagation();
@@ -1485,14 +2597,28 @@ export class PagerScene {
         this.dragStartY = e.clientY;
         this.dragLastX = e.clientX;
         this.dragLastY = e.clientY;
+        this.dragTargetX = this.dragRotX;
+        this.dragTargetY = this.dragRotY;
         this.dragStartedOnScreen = hit.screen;
-        this.dragMoved = !hit.screen;
+        this.dragStartedOnBack = hit.back;
+        this.dragMoved = !hit.screen && !hit.back;
         this.updateCursor();
         try {
           this.canvas.setPointerCapture(e.pointerId);
         } catch {
           /* ignore */
         }
+        return;
+      }
+
+      if (hit.tagIndex !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        // Щелчок/тап по брелоку — просто физический толчок и раскачивание на кольце
+        const rect = this.canvas.getBoundingClientRect();
+        const pivotFrac = this.isFlippedBack ? 0.28 : 0.72;
+        const relX = rect.width > 0 ? (e.clientX - (rect.left + rect.width * pivotFrac)) / (rect.width * 0.25) : 0;
+        this.flickTag(hit.tagIndex, relX >= 0 ? 1 : -1, 0, true);
       }
     };
 
@@ -1510,21 +2636,49 @@ export class PagerScene {
           this.dragMoved = true;
           this.updateCursor();
         }
-        this.dragTargetY = clamp(this.dragTargetY + dx * 0.0068, -DRAG_MAX_Y, DRAG_MAX_Y);
-        this.dragTargetX = clamp(this.dragTargetX + dy * 0.0058, -DRAG_MAX_X, DRAG_MAX_X);
+        // Одинаковая сенса на 0° и 180° без ветвлений и инверсии: экранный pitch X (внешний pagerPivot) + свободный yaw Y
+        this.dragTargetY = clamp(
+          this.dragTargetY + dx * DRAG_SENS_Y,
+          this.flipRestY - Math.PI * 1.35,
+          this.flipRestY + Math.PI * 1.35
+        );
+        this.dragTargetX = clamp(this.dragTargetX + dy * DRAG_SENS_X, -DRAG_MAX_X, DRAG_MAX_X);
         return;
       }
 
       if (e.pointerType === 'mouse' && this.activeBtnPointerId === -1) {
+        const now = performance.now();
         const hit = this.raycastAt(e.clientX, e.clientY);
+
+        // Резкое проведение курсором по брелоку качает ленту в направлении движения мыши
+        if (hit.tagIndex !== null && !this.reducedMotion && this.hasLastHoverMove) {
+          const dtMove = Math.max((now - this.lastHoverMoveMs) / 1000, 0.008);
+          const vx = (e.clientX - this.lastHoverMoveX) / dtMove;
+          const vy = (e.clientY - this.lastHoverMoveY) / dtMove;
+          const speed = Math.hypot(vx, vy);
+          const tag = this.jetTags[hit.tagIndex];
+          if (tag && speed > 115 && now - tag.lastBrushMs > 55) {
+            tag.lastBrushMs = now;
+            this.flickTag(hit.tagIndex, vx, vy, false);
+          }
+        }
+        this.lastHoverMoveX = e.clientX;
+        this.lastHoverMoveY = e.clientY;
+        this.lastHoverMoveMs = now;
+        this.hasLastHoverMove = true;
+
         if (
           hit.button !== this.hoveredBtnId ||
           hit.screen !== this.hoveredScreen ||
-          hit.body !== this.hoveredBody
+          hit.back !== this.hoveredBack ||
+          hit.body !== this.hoveredBody ||
+          hit.tagIndex !== this.hoveredTagIndex
         ) {
           this.hoveredBtnId = hit.button;
           this.hoveredScreen = hit.screen;
+          this.hoveredBack = hit.back;
           this.hoveredBody = hit.body;
+          this.hoveredTagIndex = hit.tagIndex;
           this.updateCursor();
         }
       }
@@ -1556,20 +2710,64 @@ export class PagerScene {
 
       if (this.isDraggingBody && this.dragPointerId === e.pointerId) {
         const startedOnScreen = this.dragStartedOnScreen;
+        const startedOnBack = this.dragStartedOnBack;
         const moved = this.dragMoved;
         const totalDist = Math.hypot(e.clientX - this.dragStartX, e.clientY - this.dragStartY);
         this.isDraggingBody = false;
         this.dragPointerId = -1;
         this.dragStartedOnScreen = false;
+        this.dragStartedOnBack = false;
         this.dragMoved = false;
         this.dragTargetX = 0;
-        this.dragTargetY = 0;
+
         if (this.canvas.hasPointerCapture(e.pointerId)) {
           try {
             this.canvas.releasePointerCapture(e.pointerId);
           } catch {
             /* ignore */
           }
+        }
+
+        // Короткий клик по задней крышке (когда зафиксирована спинкой) — плавный возврат лицом в 0°
+        if (!isCancel && startedOnBack && this.isFlippedBack && !moved && totalDist < SCREEN_CLICK_MAX_PX) {
+          this.isFlippedBack = false;
+          this.flipRestY = 0;
+          this.dragTargetY = 0;
+          this.updateCursor();
+          return;
+        }
+
+        // Фиксация на 180° при развороте > ~115°, иначе мягкий пружинный возврат в 0°
+        const wrappedY = wrapAnglePi(this.dragTargetY);
+        if (Math.abs(wrappedY) >= FLIP_THRESHOLD_RAD) {
+          this.isFlippedBack = true;
+          const nearestHalfTurn = Math.round((this.dragTargetY - Math.PI) / (Math.PI * 2)) * Math.PI * 2 + Math.PI;
+          const altHalfTurn = nearestHalfTurn - Math.PI * 2;
+          const snapY =
+            Math.abs(this.dragTargetY - nearestHalfTurn) <= Math.abs(this.dragTargetY - altHalfTurn)
+              ? nearestHalfTurn
+              : altHalfTurn;
+          // Нормализуем углы в [-π, +π] без видимого скачка
+          const shift = snapY > Math.PI + 0.01 ? -Math.PI * 2 : snapY < -Math.PI - 0.01 ? Math.PI * 2 : 0;
+          if (shift !== 0) {
+            this.dragRotY += shift;
+            this.rotY += shift;
+            this.prevRotY += shift;
+          }
+          this.flipRestY = snapY + shift;
+          this.dragTargetY = this.flipRestY;
+        } else {
+          // Сворачиваем полный оборот на кратчайший путь к 0°
+          const turns = Math.round(this.dragTargetY / (Math.PI * 2));
+          if (turns !== 0) {
+            const shift = -turns * Math.PI * 2;
+            this.dragRotY += shift;
+            this.rotY += shift;
+            this.prevRotY += shift;
+          }
+          this.isFlippedBack = false;
+          this.flipRestY = 0;
+          this.dragTargetY = 0;
         }
         this.updateCursor();
 
@@ -1589,7 +2787,8 @@ export class PagerScene {
       if (rect.width <= 0 || rect.height <= 0) return;
       const cx = rect.left + rect.width * 0.5;
       const cy = rect.top + rect.height * 0.5;
-      this.pointerNormX = clamp((e.clientX - cx) / (rect.width * 0.85), -1, 1);
+      const refW = Math.min(rect.width, 760);
+      this.pointerNormX = clamp((e.clientX - cx) / (refW * 0.85), -1, 1);
       this.pointerNormY = clamp((e.clientY - cy) / (rect.height * 0.95), -1, 1);
       this.pointerInside = true;
     };
@@ -1598,7 +2797,10 @@ export class PagerScene {
       this.pointerInside = false;
       this.hoveredBtnId = null;
       this.hoveredScreen = false;
+      this.hoveredBack = false;
       this.hoveredBody = false;
+      this.hoveredTagIndex = null;
+      this.hasLastHoverMove = false;
       this.updateCursor();
     };
 
@@ -1643,6 +2845,7 @@ export class PagerScene {
     window.addEventListener('pointercancel', onWindowPointerCancel);
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('resize', onResize, { passive: true });
+    window.visualViewport?.addEventListener('resize', onResize, { passive: true });
     document.addEventListener('visibilitychange', onVisibilityChange);
 
     this.cleanups.push(() => {
@@ -1658,6 +2861,7 @@ export class PagerScene {
       window.removeEventListener('pointercancel', onWindowPointerCancel);
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('resize', onResize);
+      window.visualViewport?.removeEventListener('resize', onResize);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     });
   }
@@ -1665,36 +2869,62 @@ export class PagerScene {
   private raycastAt(
     clientX: number,
     clientY: number
-  ): { button: PagerButtonId | null; screen: boolean; body: boolean } {
+  ): { button: PagerButtonId | null; screen: boolean; back: boolean; body: boolean; tagIndex: number | null } {
     // Живой getBoundingClientRect() (вызывается только по событиям указателя, никогда в rAF) —
     // исключает устаревший rect.left после горизонтального скролла #deck к Contact.
     const rect = this.canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return { button: null, screen: false, body: false };
+    if (rect.width <= 0 || rect.height <= 0) {
+      return { button: null, screen: false, back: false, body: false, tagIndex: null };
+    }
 
     this.ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     this.ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
 
-    this.pagerRoot.updateMatrixWorld(true);
+    this.pagerPivot.updateMatrixWorld(true);
     this.raycaster.setFromCamera(this.ndc, this.camera);
 
-    // 1. Проверяем строго 4 кнопки (с их невидимыми хитбоксами, recursive: true) ДО экрана и корпуса
-    const btnObjects = Object.values(this.buttonMeshes);
-    const btnHits = this.raycaster.intersectObjects(btnObjects, true);
-    const firstBtn = btnHits[0]?.object;
-    if (firstBtn) {
-      const id = this.hitButtonMap.get(firstBtn) ?? null;
-      if (id) return { button: id, screen: false, body: true };
-    }
+    const isShowingBack = Math.abs(wrapAnglePi(this.rotY)) > Math.PI * 0.5;
 
-    // 2. Стекло LCD-экрана (клик < 6px копирует contact.copyValue, драг вращает корпус)
-    const screenHits = this.raycaster.intersectObjects(this.hitScreenMeshes, false);
-    if (screenHits.length > 0) {
-      return { button: null, screen: true, body: true };
+    if (!isShowingBack) {
+      // 1. Проверяем строго 4 кнопки (с их невидимыми хитбоксами, recursive: true) ДО экрана, корпуса и брелоков
+      const btnObjects = Object.values(this.buttonMeshes);
+      const btnHits = this.raycaster.intersectObjects(btnObjects, true);
+      const firstBtn = btnHits[0]?.object;
+      if (firstBtn) {
+        const id = this.hitButtonMap.get(firstBtn) ?? null;
+        if (id) return { button: id, screen: false, back: false, body: true, tagIndex: null };
+      }
+
+      // 2. Стекло LCD-экрана (клик < 6px копирует contact.copyValue, драг вращает корпус)
+      const screenHits = this.raycaster.intersectObjects(this.hitScreenMeshes, false);
+      if (screenHits.length > 0) {
+        return { button: null, screen: true, back: false, body: true, tagIndex: null };
+      }
+    } else {
+      // На тыльной стороне (180°) короткий клик по крышке возвращает пейджер лицом в 0°
+      const backHits = this.raycaster.intersectObjects(this.hitBackMeshes, false);
+      if (backHits.length > 0) {
+        return { button: null, screen: false, back: true, body: true, tagIndex: null };
+      }
     }
 
     // 3. Остальной корпус пейджера
     const bodyHits = this.raycaster.intersectObjects(this.hitBodyMeshes, false);
-    return { button: null, screen: false, body: bodyHits.length > 0 };
+    if (bodyHits.length > 0) {
+      return { button: null, screen: false, back: false, body: true, tagIndex: null };
+    }
+
+    // 4. Тканевые брелоки на боковом кольце (клик/проведение качает ленту)
+    const tagHits = this.raycaster.intersectObjects(this.hitTagMeshes, false);
+    const firstTag = tagHits[0]?.object;
+    if (firstTag) {
+      const idx = this.hitTagMap.get(firstTag);
+      if (idx !== undefined) {
+        return { button: null, screen: false, back: false, body: false, tagIndex: idx };
+      }
+    }
+
+    return { button: null, screen: false, back: false, body: false, tagIndex: null };
   }
 
   private updateCursor(): void {
@@ -1715,7 +2945,10 @@ export class PagerScene {
     } else if (this.hoveredScreen) {
       this.canvas.style.cursor = 'pointer';
       this.canvas.title = t(this.lang, 'pager.screenCopyAria');
-    } else if (this.hoveredBody) {
+    } else if (this.hoveredTagIndex !== null) {
+      this.canvas.style.cursor = 'pointer';
+      this.canvas.removeAttribute('title');
+    } else if (this.hoveredBack || this.hoveredBody) {
       this.canvas.style.cursor = 'grab';
       this.canvas.removeAttribute('title');
     } else {
@@ -1726,8 +2959,10 @@ export class PagerScene {
 
   private layout(): void {
     this.layoutPending = false;
-    const w = Math.max(1, Math.round(this.stageWrap.clientWidth));
-    const h = Math.max(1, Math.round(this.stageWrap.clientHeight));
+    const rect = this.stageWrap.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width || this.stageWrap.clientWidth));
+    const h = Math.max(1, Math.round(rect.height || this.stageWrap.clientHeight));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
     if (w !== this.viewW || h !== this.viewH) {
       this.viewW = w;
       this.viewH = h;
@@ -1737,14 +2972,19 @@ export class PagerScene {
     const aspect = w / Math.max(1, h);
     this.camera.aspect = aspect;
 
-    // Ровное фронтальное кадрирование 3D-пейджера с запасом под повороты при осмотре
+    // Симметричное кадрирование вокруг X = 0 с полным запасом под корпус и оба качающихся брелока на 0° и 180°
     const vFovRad = THREE.MathUtils.degToRad(this.camera.fov);
-    const fitW = PW * 1.16;
-    const fitH = PH * 1.3;
+    const fitH = PH * 1.72;
+    const fitW = aspect < 1.85 ? 19.6 : 21.4;
     const distH = fitH / (2 * Math.tan(vFovRad / 2));
     const distW = fitW / (2 * Math.tan(vFovRad / 2) * Math.max(0.5, aspect));
-    this.camera.position.set(0, 0, Math.max(distH, distW, 18.2));
-    this.camera.lookAt(0, 0, 0);
+    this.camBaseY = -1.48;
+    this.camDist = Math.max(distH, distW, 22.0);
+    // На десктопе строго X = 0 (полная ширина канваса не режет брелоки), на узких телефонах — мягкая доводка
+    this.camNarrowShift = aspect < 1.85 ? clamp((1.85 - aspect) * 1.15, 0, 0.85) : 0;
+    this.camCurrentX = Math.cos(this.rotY) * this.camNarrowShift;
+    this.camera.position.set(this.camCurrentX, this.camBaseY, this.camDist);
+    this.camera.lookAt(this.camCurrentX, this.camBaseY, 0);
     this.camera.updateProjectionMatrix();
   }
 
@@ -1755,9 +2995,28 @@ export class PagerScene {
     this.visible = visible;
     if (visible) {
       this.layoutPending = true;
+      this.ensureTagTexturesLoaded();
     } else {
       this.pointerInside = false;
+      this.stopIncomingBuzz();
+      this.isFlippedBack = false;
+      this.flipRestY = 0;
+      this.dragRotX = 0;
+      this.dragRotY = 0;
+      this.rotX = BASE_ROT_X;
+      this.rotY = BASE_ROT_Y;
+      this.prevRotX = BASE_ROT_X;
+      this.prevRotY = BASE_ROT_Y;
+      this.camCurrentX = this.camNarrowShift;
       this.releaseAllHolds();
+      this.fastBass = 0;
+      this.avgBass = 0;
+      this.prevHigh = 0;
+      this.avgHigh = 0;
+      this.beatRecoilPos = 0;
+      this.beatRecoilVel = 0;
+      this.beatRollPos = 0;
+      this.beatRollVel = 0;
       if (this.motionActive) {
         this.motionActive = false;
         this.onMotionChange?.(false);
@@ -1772,9 +3031,13 @@ export class PagerScene {
     if (active) {
       this.startClock();
       this.startWelcome();
+      this.triggerIncomingBuzz();
     } else {
       this.stopClock();
       this.clearTimers();
+      this.stopIncomingBuzz();
+      this.isFlippedBack = false;
+      this.flipRestY = 0;
       this.releaseAllHolds();
       this.statusFlashKey = null;
       this.refreshing = false;
@@ -1784,26 +3047,28 @@ export class PagerScene {
 
   public setTheme(isDark: boolean): void {
     this.isDark = isDark;
-    this.hemi.intensity = isDark ? 0.56 : 0.95;
-    this.hemi.groundColor.set(isDark ? 0x101016 : 0x4a4a55);
-    this.keyLight.intensity = isDark ? 1.32 : 1.68;
+    this.hemi.intensity = isDark ? 0.56 : 0.92;
+    this.hemi.groundColor.set(isDark ? 0x101016 : 0x48443d);
+    this.keyLight.intensity = isDark ? 1.32 : 1.62;
 
-    // Полупрозрачный дымчатый акрил в Dark / матовый прозрачный акрил в Light
-    this.acrylicMat.color.set(isDark ? 0xcad0de : 0xffffff);
-    this.acrylicMat.opacity = isDark ? 0.24 : 0.3;
-    this.acrylicEdgesMat.color.set(isDark ? 0xe5e9f5 : 0x20222a);
-    this.acrylicEdgesMat.opacity = isDark ? 0.3 : 0.22;
+    // Полупрозрачный дымчатый акрил в Dark / тёплый матовый акрил с чёткими гранями в Light
+    this.acrylicMat.color.set(isDark ? 0xcad0de : 0xf7f4ec);
+    this.acrylicMat.opacity = isDark ? 0.24 : 0.34;
+    this.acrylicEdgesMat.color.set(isDark ? 0xe5e9f5 : 0x1b1d24);
+    this.acrylicEdgesMat.opacity = isDark ? 0.3 : 0.3;
 
     this.internalsMat.color.set(0xffffff);
-    this.screwsMat.color.set(isDark ? 0xd8dce4 : 0xffffff);
+    this.screwsMat.color.set(isDark ? 0xd8dce4 : 0xe8e5de);
     this.buttonMat.color.set(0xffffff);
     this.lcdGlassMat.opacity = isDark ? 0.14 : 0.16;
     this.applyThemedVertexColors();
+    this.syncTagMaterialsTheme();
 
     const uDark = this.lcdMat.uniforms['uDark'];
     if (uDark) uDark.value = isDark ? 1 : 0;
 
     this.faceplateDirty = true;
+    this.backplateDirty = true;
     this.lcdDirty = true;
   }
 
@@ -1825,6 +3090,12 @@ export class PagerScene {
     this.gyroX = clamp(x, -1, 1);
     this.gyroY = clamp(y, -1, 1);
     this.gyroAt = performance.now();
+  }
+
+  public setAudioBands(bands: AudioBands): void {
+    this.rawBass = clamp(bands.bass, 0, 1);
+    this.rawHigh = clamp(bands.high, 0, 1);
+    this.rawPulse = clamp(bands.pulse, 0, 1);
   }
 
   public setLang(lang: Lang): void {
@@ -1931,9 +3202,10 @@ export class PagerScene {
     this.isDraggingBody = false;
     this.dragPointerId = -1;
     this.dragStartedOnScreen = false;
+    this.dragStartedOnBack = false;
     this.dragMoved = false;
     this.dragTargetX = 0;
-    this.dragTargetY = 0;
+    this.dragTargetY = this.flipRestY;
     this.updateCursor();
   }
 
@@ -2049,6 +3321,34 @@ export class PagerScene {
     }
   }
 
+  private triggerIncomingBuzz(): void {
+    const now = performance.now();
+    if (now - this.lastBuzzAtMs < BUZZ_COOLDOWN_MS) return;
+    this.lastBuzzAtMs = now;
+    this.buzzStartMs = now;
+    this.buzzPulse2Kicked = false;
+
+    // Звук мотора уважает mute и состояние AudioContext, никогда не запускает фоновую музыку
+    this.audio.playSfx('pager-buzz', 0.92);
+
+    if (!this.reducedMotion) {
+      this.ringVelZ += 4.2;
+      this.ringVelX += 2.1;
+      for (let i = 0; i < this.jetTags.length; i++) {
+        const tag = this.jetTags[i];
+        if (!tag) continue;
+        tag.velZ += (2.5 + i * 0.9) * tag.cfg.inertiaScale;
+        tag.velX += i === 0 ? -1.4 : 1.6;
+        tag.velY += i === 0 ? 3.8 : -4.6;
+      }
+    }
+  }
+
+  private stopIncomingBuzz(): void {
+    this.buzzStartMs = -1e9;
+    this.buzzPulse2Kicked = false;
+  }
+
   // ───────────────────────────── цикл рендера ─────────────────────────────
 
   private syncLoop(): void {
@@ -2078,29 +3378,322 @@ export class PagerScene {
 
     if (this.layoutPending) this.layout();
     if (this.faceplateDirty) this.redrawFaceplate();
+    if (this.backplateDirty) this.redrawBackplate();
     if (this.lcdDirty) this.redrawLcd();
+
+    // Входящий «бзз-бзз»: два коротких импульса (0..160 мс и 270..430 мс)
+    const buzzAge = now - this.buzzStartMs;
+    const inPulse1 = buzzAge >= 0 && buzzAge <= BUZZ_P1_END_MS;
+    const inPulse2 = buzzAge >= BUZZ_P2_START_MS && buzzAge <= BUZZ_P2_END_MS;
+    const isBuzzing = inPulse1 || inPulse2;
+    if (inPulse2 && !this.buzzPulse2Kicked && !this.reducedMotion) {
+      this.buzzPulse2Kicked = true;
+      this.ringVelZ -= 4.8;
+      this.ringVelX += 2.4;
+      for (let i = 0; i < this.jetTags.length; i++) {
+        const tag = this.jetTags[i];
+        if (!tag) continue;
+        tag.velZ += (i === 0 ? -1.8 : 2.9) * tag.cfg.inertiaScale;
+        tag.velX += i === 0 ? -1.4 : 1.7;
+        tag.velY += i === 0 ? -4.2 : 5.0;
+      }
+    }
 
     // Плавный ручной поворот при перетаскивании + пружинный возврат
     const dragRate = this.isDraggingBody ? 16 : 7.2;
     this.dragRotX = damp(this.dragRotX, this.dragTargetX, dragRate, dt);
     this.dragRotY = damp(this.dragRotY, this.dragTargetY, dragRate, dt);
 
-    // Спокойный 3D-параллакс ±5° от курсора / мягкого гироскопа, строго без крена (rotation.z = 0)
+    // Адаптивный flux/onset-детектор по низам (кик) + снейр-акцент (без sin(time)-покачивания)
+    if (!this.reducedMotion) {
+      const hasSignal = this.rawBass > 0.004 || this.rawHigh > 0.004 || this.rawPulse > 0.004;
+      const prevFastBass = this.fastBass;
+      const bassRate = this.rawBass > this.fastBass ? 52 : 18;
+      this.fastBass = damp(this.fastBass, hasSignal ? this.rawBass : 0, bassRate, dt);
+      this.avgBass = damp(this.avgBass, hasSignal ? this.fastBass : 0, hasSignal ? 2.8 : 8, dt);
+      this.avgHigh = damp(this.avgHigh, hasSignal ? this.rawHigh : 0, hasSignal ? 3.2 : 8, dt);
+
+      const bassFlux = Math.max(0, this.fastBass - prevFastBass);
+      const bassExcess = this.fastBass - this.avgBass * 1.15;
+      const highFlux = Math.max(0, this.rawHigh - this.prevHigh);
+      const highExcess = this.rawHigh - this.avgHigh * 1.32;
+      this.prevHigh = this.rawHigh;
+
+      if (hasSignal && now - this.lastBeatMs >= 100) {
+        const isKick =
+          this.fastBass > 0.13 &&
+          (bassExcess > 0.042 || (this.rawPulse > 0.24 && bassFlux > 0.01));
+        const isSnare =
+          !isKick &&
+          this.rawHigh > 0.16 &&
+          highExcess > 0.078 &&
+          highFlux > 0.036;
+
+        if (isKick || isSnare) {
+          this.lastBeatMs = now;
+          this.beatSign = -this.beatSign;
+
+          const strength = isKick
+            ? clamp(Math.max(bassExcess * 3.2 + bassFlux * 2.4, this.rawPulse * 0.92), 0.36, 1)
+            : clamp(highExcess * 2.2 + highFlux * 1.8, 0.24, 0.55);
+
+          // Резкий импульс в короткую упругую пружину отдачи (возврат ~130–150 мс)
+          this.beatRecoilVel += (isKick ? 11.4 : 6.2) * strength;
+          this.beatRollVel += this.beatSign * (isKick ? 0.66 : 0.42) * strength;
+
+          // Пробрасываем тот же удар в боковое металлическое кольцо и оба тканевых брелока
+          this.ringVelZ += this.beatSign * (isKick ? 3.1 : 1.7) * strength;
+          this.ringVelX += (isKick ? 2.1 : 1.1) * strength;
+          for (let i = 0; i < this.jetTags.length; i++) {
+            const tag = this.jetTags[i];
+            if (!tag) continue;
+            tag.velZ += this.beatSign * (2.2 + i * 0.6) * strength * tag.cfg.inertiaScale;
+            tag.velX += (i === 0 ? -1.35 : 1.35) * strength;
+            tag.velY += this.beatSign * (2.2 + i * 0.75) * strength;
+          }
+        }
+      }
+
+      // Короткая упругая пружина корпуса (stiffness 280 / damping 24 → быстрый чистый возврат без вязкости)
+      this.beatRecoilVel += (-this.beatRecoilPos * 280 - this.beatRecoilVel * 24) * dt;
+      this.beatRecoilPos = clamp(this.beatRecoilPos + this.beatRecoilVel * dt, -0.35, 1.15);
+      if (Math.abs(this.beatRecoilPos) < 0.0006 && Math.abs(this.beatRecoilVel) < 0.004) {
+        this.beatRecoilPos = 0;
+        this.beatRecoilVel = 0;
+      }
+
+      this.beatRollVel += (-this.beatRollPos * 215 - this.beatRollVel * 21) * dt;
+      this.beatRollPos = clamp(this.beatRollPos + this.beatRollVel * dt, -0.055, 0.055);
+      if (Math.abs(this.beatRollPos) < 0.0003 && Math.abs(this.beatRollVel) < 0.003) {
+        this.beatRollPos = 0;
+        this.beatRollVel = 0;
+      }
+    } else {
+      this.fastBass = 0;
+      this.avgBass = 0;
+      this.prevHigh = 0;
+      this.avgHigh = 0;
+      this.beatRecoilPos = 0;
+      this.beatRecoilVel = 0;
+      this.beatRollPos = 0;
+      this.beatRollVel = 0;
+    }
+
+    // Еле заметное органичное парение (±1.5°) + деликатный параллакс ±5° + прямая пружина отдачи бита
     let targetX = BASE_ROT_X + this.dragRotX;
     let targetY = BASE_ROT_Y + this.dragRotY;
+    let posX = 0;
+    let posY = 0;
+    let posZ = 0;
+    let vibRotX = 0;
+    let vibRotY = 0;
+    let vibRotZ = 0;
 
     if (!this.reducedMotion) {
       const hasGyro = now - this.gyroAt < 1800;
       const px = this.pointerInside ? this.pointerNormX : hasGyro ? this.gyroX * 0.5 : 0;
       const py = this.pointerInside ? this.pointerNormY : hasGyro ? this.gyroY * 0.5 : 0;
-      targetY += px * PARALLAX_MAX_Y;
-      targetX += py * PARALLAX_MAX_X;
+
+      // Внешний pitch X (pagerPivot) и внутренний yaw Y (pagerRoot) работают одинаково на 0° и на 180°
+      targetY += px * PARALLAX_MAX_Y + Math.sin(this.elapsed * 0.52 + 1.15) * IDLE_BREATH_Y;
+      targetX += py * PARALLAX_MAX_X + Math.sin(this.elapsed * 0.68) * IDLE_BREATH_X;
+
+      // Прямой тактильный отклик пружины отдачи без повторного сглаживания
+      posY = Math.sin(this.elapsed * 0.92) * IDLE_FLOAT_Y - this.beatRecoilPos * 0.068;
+      posZ = this.beatRecoilPos * 0.24;
+      vibRotX = this.beatRecoilPos * 0.044;
+      vibRotY = this.beatRollPos * 0.42;
+      vibRotZ = this.beatRollPos;
+
+      if (isBuzzing) {
+        const localT = inPulse1 ? buzzAge / BUZZ_P1_END_MS : (buzzAge - BUZZ_P2_START_MS) / (BUZZ_P2_END_MS - BUZZ_P2_START_MS);
+        const env = Math.sin(clamp(localT, 0, 1) * Math.PI);
+        const w1 = now * 0.36;
+        const w2 = now * 0.43;
+        posX = Math.sin(w1) * 0.056 * env;
+        posY += Math.cos(w2) * 0.042 * env;
+        posZ += Math.sin(w1 * 1.18 + 0.9) * 0.03 * env;
+        vibRotX += Math.cos(w2 * 0.95) * 0.012 * env;
+        vibRotY += Math.sin(w1 * 0.88) * 0.013 * env;
+        vibRotZ += Math.sin(w2 * 1.12) * 0.014 * env;
+      }
     }
 
+    this.prevRotX = this.rotX;
+    this.prevRotY = this.rotY;
     this.rotX = damp(this.rotX, targetX, 8.0, dt);
     this.rotY = damp(this.rotY, targetY, 8.0, dt);
-    this.pagerRoot.rotation.set(this.rotX, this.rotY, 0);
-    this.pagerRoot.position.y = 0;
+    // Внешний экранный наклон/крен/позиция (X/Z) + внутренний поворот корпуса (Y) → ноль инверсии на 180°
+    this.pagerPivot.rotation.set(this.rotX + vibRotX, 0, vibRotZ);
+    this.pagerPivot.position.set(posX, posY, posZ);
+    this.pagerRoot.rotation.set(0, this.rotY + vibRotY, 0);
+
+    // Симметричная камера (0 на широких экранах; на узких мобилках плавная подстройка без обрезки брелоков)
+    const targetCamX = Math.cos(this.rotY) * this.camNarrowShift;
+    if (Math.abs(targetCamX - this.camCurrentX) > 0.001) {
+      this.camCurrentX = damp(this.camCurrentX, targetCamX, 8.5, dt);
+      this.camera.position.set(this.camCurrentX, this.camBaseY, this.camDist);
+      this.camera.lookAt(this.camCurrentX, this.camBaseY, 0);
+    }
+
+    // Вторичное маятниковое покачивание металлического кольца и двух тканевых брелоков
+    if (!this.reducedMotion) {
+      const safeDt = Math.max(dt, 0.004);
+      const dRotY = clamp((this.rotY - this.prevRotY) / safeDt, -3.5, 3.5);
+      const dRotX = clamp((this.rotX - this.prevRotX) / safeDt, -3.5, 3.5);
+      const buzzDriveZ = isBuzzing ? Math.sin(now * 0.28) * 26 : 0;
+      const buzzDriveX = isBuzzing ? Math.cos(now * 0.31) * 18 : 0;
+
+      this.ringVelZ += (-this.ringSwingZ * 62 - this.ringVelZ * 5.2 - dRotY * 6.5 + buzzDriveZ) * dt;
+      this.ringSwingZ = clamp(this.ringSwingZ + this.ringVelZ * dt, -0.45, 0.45);
+
+      this.ringVelX += (-this.ringSwingX * 54 - this.ringVelX * 4.8 + dRotX * 5.5 + buzzDriveX) * dt;
+      this.ringSwingX = clamp(this.ringSwingX + this.ringVelX * dt, -0.35, 0.35);
+
+      this.lanyardRingPivot.rotation.set(this.ringSwingX, 0, this.ringSwingZ);
+
+      // Пружинная физика маятника + лёгкое подкручивание по Y + живой изгиб ткани для каждого брелока
+      for (let i = 0; i < this.jetTags.length; i++) {
+        const tag = this.jetTags[i];
+        if (!tag) continue;
+        const cfg = tag.cfg;
+        const phase = i * 1.45;
+        const idleZ = Math.sin(this.elapsed * (0.88 + i * 0.17) + phase) * 0.22;
+        const idleY = Math.cos(this.elapsed * (0.64 + i * 0.13) + phase) * 0.32;
+        const tagBuzzZ = isBuzzing ? Math.sin(now * (0.33 + i * 0.05) + phase) * 15 : 0;
+        const tagBuzzX = isBuzzing ? Math.cos(now * (0.29 + i * 0.04) + phase) * 11 : 0;
+        const tagBuzzY = isBuzzing ? Math.sin(now * (0.22 + i * 0.05) + phase) * 16 : 0;
+
+        // Инерция от вращения корпуса пейджера, параллакса и качания кольца
+        const driveZ = (-dRotY * 3.6 - this.ringVelZ * 0.95) * cfg.inertiaScale + idleZ + tagBuzzZ;
+        const driveX = (dRotX * 3.2 - this.ringVelX * 0.85) * cfg.inertiaScale + tagBuzzX;
+        const driveY = (dRotY * 4.4 + this.ringVelZ * 0.72) * cfg.inertiaScale + idleY + tagBuzzY;
+
+        tag.velZ += (-tag.swingZ * cfg.stiffZ - tag.velZ * cfg.dampZ + driveZ) * dt;
+        tag.velX += (-tag.swingX * cfg.stiffX - tag.velX * cfg.dampX + driveX) * dt;
+        tag.velY += (-tag.twistY * cfg.stiffY - tag.velY * cfg.dampY + driveY) * dt;
+
+        tag.swingZ += tag.velZ * dt;
+        tag.swingX = clamp(tag.swingX + tag.velX * dt, -0.34, 0.34);
+        tag.twistY += tag.velY * dt;
+
+        // 1. Односторонний упор о правый торец акрилового корпуса пейджера + внешний лимит кадра
+        const totalZ = cfg.restRotZ + tag.swingZ;
+        if (totalZ < cfg.minWallRotZ) {
+          tag.swingZ = cfg.minWallRotZ - cfg.restRotZ;
+          if (tag.velZ < 0) {
+            tag.velZ = -tag.velZ * TAG_COLLISION_RESTITUTION;
+          }
+          tag.velY *= 0.68;
+        } else if (totalZ > cfg.maxOutRotZ) {
+          tag.swingZ = cfg.maxOutRotZ - cfg.restRotZ;
+          if (tag.velZ > 0) {
+            tag.velZ = -tag.velZ * 0.25;
+          }
+        }
+      }
+
+      // 2. Коллизия двух брелоков по глубине (rotX), веерному порядку и ограничению скручивания (rotY)
+      const blackTag = this.jetTags[0];
+      const pinkTag = this.jetTags[1];
+      if (blackTag && pinkTag) {
+        let blackZ = blackTag.cfg.restRotZ + blackTag.swingZ;
+        let pinkZ = pinkTag.cfg.restRotZ + pinkTag.swingZ;
+
+        // Мягкое подталкивание в веерной плоскости rotZ, чтобы передний и задний не схлопывались в одну линию
+        const fanGap = pinkZ - blackZ;
+        if (fanGap < 0.085) {
+          const push = (0.085 - fanGap) * 16;
+          blackTag.velZ -= push * dt;
+          pinkTag.velZ += push * dt;
+        }
+
+        // При перекрытии по rotZ держим строгий угловой зазор по глубине rotX (black спереди: blackX < pinkX)
+        const sepZ = Math.abs(pinkZ - blackZ);
+        if (sepZ < TAG_DEPTH_OVERLAP_Z) {
+          const blackX = blackTag.cfg.restRotX + blackTag.swingX;
+          const pinkX = pinkTag.cfg.restRotX + pinkTag.swingX;
+          const depthGap = pinkX - blackX;
+          if (depthGap < TAG_MIN_DEPTH_GAP_X) {
+            const pen = TAG_MIN_DEPTH_GAP_X - depthGap;
+            blackTag.swingX = clamp(blackTag.swingX - pen * 0.46, -0.36, 0.34);
+            pinkTag.swingX = clamp(pinkTag.swingX + pen * 0.54, -0.34, 0.36);
+
+            // Мягкий неупругий обмен скоростью (restitution ≈ 0.30) — одна лента физически толкает другую
+            const relVelX = pinkTag.velX - blackTag.velX;
+            if (relVelX < 0) {
+              const impulse = -(1 + TAG_COLLISION_RESTITUTION) * relVelX * 0.5;
+              blackTag.velX -= impulse * 0.92;
+              pinkTag.velX += impulse * 1.08;
+              // Лёгкое касательное трение ткани при контакте
+              const avgVelZ = (blackTag.velZ + pinkTag.velZ) * 0.5;
+              blackTag.velZ += (avgVelZ - blackTag.velZ) * 0.16;
+              pinkTag.velZ += (avgVelZ - pinkTag.velZ) * 0.16;
+            }
+          }
+        }
+
+        // Повторно держим упор о корпус, если столкновение толкнуло чёрный брелок влево
+        blackZ = blackTag.cfg.restRotZ + blackTag.swingZ;
+        if (blackZ < blackTag.cfg.minWallRotZ) {
+          blackTag.swingZ = blackTag.cfg.minWallRotZ - blackTag.cfg.restRotZ;
+          if (blackTag.velZ < 0) blackTag.velZ = -blackTag.velZ * TAG_COLLISION_RESTITUTION;
+        }
+
+        // 3. Ограничение скручивания по Y: ±16° пока ленты рядом, до ±38° при расхождении (без 180° переворота на месте)
+        const twistFreedom = clamp((sepZ - 0.22) / 0.2, 0, 1);
+        const maxTotalTwistY = TAG_CLOSE_MAX_TWIST_Y + twistFreedom * (TAG_FREE_MAX_TWIST_Y - TAG_CLOSE_MAX_TWIST_Y);
+        for (const tag of [blackTag, pinkTag]) {
+          const totalY = tag.cfg.restRotY + tag.twistY;
+          if (totalY > maxTotalTwistY) {
+            tag.twistY = maxTotalTwistY - tag.cfg.restRotY;
+            if (tag.velY > 0) tag.velY = -tag.velY * 0.22;
+          } else if (totalY < -maxTotalTwistY) {
+            tag.twistY = -maxTotalTwistY - tag.cfg.restRotY;
+            if (tag.velY < 0) tag.velY = -tag.velY * 0.22;
+          }
+        }
+      }
+
+      for (const tag of this.jetTags) {
+        tag.pivot.rotation.set(
+          tag.cfg.restRotX + tag.swingX,
+          tag.cfg.restRotY + tag.twistY,
+          tag.cfg.restRotZ + tag.swingZ
+        );
+
+        // Живой инерционный изгиб 6-сегментной ткани по длине ленты (ограничен, чтобы не съедать Z-зазор)
+        const targetBendX = clamp(-tag.velZ * 0.034, -0.16, 0.16);
+        const targetBendZ = clamp(tag.cfg.staticCurlZ + tag.velX * 0.032 + Math.sin(tag.twistY) * 0.022, -0.14, 0.14);
+        tag.bendX = damp(tag.bendX, targetBendX, 12, dt);
+        tag.bendZ = damp(tag.bendZ, targetBendZ, 12, dt);
+        this.applyTagBend(tag, tag.bendX, tag.bendZ);
+      }
+    } else {
+      this.lanyardRingPivot.rotation.set(0, 0, 0);
+      for (const tag of this.jetTags) {
+        tag.swingZ = 0;
+        tag.velZ = 0;
+        tag.swingX = 0;
+        tag.velX = 0;
+        tag.twistY = 0;
+        tag.velY = 0;
+        tag.pivot.rotation.set(tag.cfg.restRotX, tag.cfg.restRotY, tag.cfg.restRotZ);
+        this.applyTagBend(tag, 0, tag.cfg.staticCurlZ);
+      }
+    }
+
+    // Физический LED-диод: два ярких красных мигания в такт «бзз-бзз», затем спокойный дежурный пульс
+    const standbyCycle = (this.elapsed % 4.6) / 4.6;
+    const standbyPulse = standbyCycle < 0.055 ? Math.sin((standbyCycle / 0.055) * Math.PI) * 0.32 : 0;
+    const targetLed = isBuzzing
+      ? 2.85
+      : this.reducedMotion
+        ? 0.24
+        : 0.06 + standbyPulse;
+    const ledRate = targetLed > this.ledGlow ? 36 : 14;
+    this.ledGlow = damp(this.ledGlow, targetLed, ledRate, dt);
+    this.ledMat.emissiveIntensity = this.ledGlow;
 
     // Физика 4 физических 3D-кнопок по оси -Z (упругая пружина + честное удержание ●)
     const isLightHeld = this.lightHeldByPointer || this.lightHeldByKey;
@@ -2141,7 +3734,10 @@ export class PagerScene {
     const uRefresh = this.lcdMat.uniforms['uRefresh'];
     if (uRefresh) uRefresh.value = this.refreshFade;
 
-    const busy = this.isDraggingBody || Math.abs(this.dragRotX) > 0.02 || Math.abs(this.dragRotY) > 0.02;
+    const busy =
+      this.isDraggingBody ||
+      Math.abs(this.dragRotX) > 0.02 ||
+      Math.abs(this.dragRotY - this.flipRestY) > 0.04;
     if (busy !== this.motionActive) {
       this.motionActive = busy;
       this.onMotionChange?.(busy);
@@ -2169,7 +3765,10 @@ export class PagerScene {
 
     this.geometries.forEach((g) => g.dispose());
     this.materials.forEach((m) => m.dispose());
+    this.extraTextures.forEach((t) => t.dispose());
+    this.extraTextures.length = 0;
     this.faceplateTex.dispose();
+    this.backplateTex.dispose();
     this.lcdTex.dispose();
     this.envRT.dispose();
     this.renderer.dispose();

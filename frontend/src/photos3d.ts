@@ -913,13 +913,13 @@ export class PhotosScene {
 
     this.renderer = new THREE.WebGLRenderer({
       alpha: true,
-      antialias: !this.isMobile,
+      antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.15 : 1.5));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.anisotropy = this.isMobile ? 1 : Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+    this.anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
 
     this.canvas = this.renderer.domElement;
     this.canvas.className = 'photos-canvas';
@@ -971,6 +971,7 @@ export class PhotosScene {
       }
     });
     this.resizeObserver.observe(this.stage);
+    window.visualViewport?.addEventListener('resize', this.onViewportResize, { passive: true });
   }
 
   // ───────────────────────────── публичный API ─────────────────────────────
@@ -1073,6 +1074,7 @@ export class PhotosScene {
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
     window.removeEventListener('pointermove', this.onWindowPointerMove);
     window.removeEventListener('blur', this.onWindowBlur);
+    window.visualViewport?.removeEventListener('resize', this.onViewportResize);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
     this.clearViewerHudIdle();
     this.viewerHud?.closeBtn.removeEventListener('click', this.onCloseClick);
@@ -1127,6 +1129,9 @@ export class PhotosScene {
       drawPlaceholderPhoto(placeholderCanvas, item, index, total, this.isDark, aspect, this.isMobile);
       const placeholderTex = new THREE.CanvasTexture(placeholderCanvas);
       placeholderTex.colorSpace = THREE.SRGBColorSpace;
+      placeholderTex.generateMipmaps = true;
+      placeholderTex.minFilter = THREE.LinearMipmapLinearFilter;
+      placeholderTex.magFilter = THREE.LinearFilter;
       placeholderTex.anisotropy = this.anisotropy;
 
       const vTop = 1 - (index * slotH + slotPadY) / atlasH;
@@ -1522,6 +1527,9 @@ export class PhotosScene {
     }
 
     tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
     tex.anisotropy = this.anisotropy;
     tex.needsUpdate = true;
 
@@ -1598,6 +1606,14 @@ export class PhotosScene {
 
   // ───────────────────────────── адаптивная раскладка ─────────────────────────────
 
+  private readonly onViewportResize = (): void => {
+    this.layoutPending = true;
+    if (this.running) {
+      this.layout();
+      this.readScrollProgress();
+    }
+  };
+
   private layout(): void {
     this.layoutPending = false;
     this.lastHudCloseX = Number.NaN;
@@ -1611,7 +1627,7 @@ export class PhotosScene {
     this.viewH = h;
 
     this.isMobile = detectMobileProfile();
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.15 : 1.5));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
     this.renderer.setSize(w, h, false);
     const quality = this.isMobile ? 0 : 1;
     for (const card of this.cards) {

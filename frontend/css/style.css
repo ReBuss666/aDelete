@@ -1,20 +1,20 @@
 :root {
-  --bg-main: #faf9fc;
-  --ink: #0b0b0f;
-  --ink-soft: rgba(11, 11, 15, 0.62);
-  --logo-color: #000000;
+  --bg-main: #ebe7df;
+  --ink: #111218;
+  --ink-soft: rgba(17, 18, 24, 0.68);
+  --logo-color: #111218;
   --pad-x: clamp(20px, 4vw, 52px);
 
-  --glass-bg: rgba(255, 255, 255, 0.22);
-  --glass-border: rgba(255, 255, 255, 0.34);
-  --glass-rim-top: rgba(255, 255, 255, 0.52);
-  --glass-pill: rgba(11, 11, 15, 0.08);
-  --glass-shadow: rgba(0, 0, 0, 0.08);
+  --glass-bg: rgba(240, 236, 228, 0.54);
+  --glass-border: rgba(18, 19, 25, 0.18);
+  --glass-rim-top: rgba(255, 255, 255, 0.72);
+  --glass-pill: rgba(17, 18, 24, 0.1);
+  --glass-shadow: rgba(18, 17, 14, 0.12);
 
-  --rule: rgba(11, 11, 15, 0.14);
-  --rule-strong: rgba(11, 11, 15, 0.34);
-  --ink-faint: rgba(11, 11, 15, 0.44);
-  --row-hover: rgba(11, 11, 15, 0.03);
+  --rule: rgba(17, 18, 24, 0.18);
+  --rule-strong: rgba(17, 18, 24, 0.4);
+  --ink-faint: rgba(17, 18, 24, 0.5);
+  --row-hover: rgba(17, 18, 24, 0.04);
 
   --font-display: 'Bricolage Grotesque', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'JetBrains Mono', monospace;
@@ -89,6 +89,7 @@ a:focus-visible {
   height: 100dvh;
   z-index: 0;
   pointer-events: none;
+  contain: strict;
   transition: opacity 0.4s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -128,6 +129,8 @@ html.is-modal-open .header,
   opacity: 0;
   transform: translate(-50%, -22px);
   pointer-events: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 /* При просмотре 3D-фотографии снимаем blur с .deck (там живёт .photos-canvas), полностью прячем .header и хромы */
@@ -559,13 +562,11 @@ html.is-photo-viewer-open .edge-scrubber {
   color: var(--ink-soft);
 
   opacity: var(--home-fade, 1);
-  transform: translateY(calc((1 - var(--home-fade, 1)) * 16px));
-  filter: blur(calc((1 - var(--home-fade, 1)) * 4.5px));
+  transform: translate3d(0, calc((1 - var(--home-fade, 1)) * 16px), 0);
 }
 
 .hero-foot.is-hidden {
   visibility: hidden;
-  filter: none;
 }
 
 /* Резиновый индикатор перехода на следующую вкладку при потягивании вниз */
@@ -590,8 +591,8 @@ html.is-photo-viewer-open .edge-scrubber {
   color: var(--ink);
 
   background: var(--glass-bg);
-  backdrop-filter: blur(22px) saturate(180%);
-  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border: 1px solid var(--glass-border);
   box-shadow:
     inset 0 1px 0 var(--glass-rim-top),
@@ -609,6 +610,8 @@ html.is-photo-viewer-open .edge-scrubber {
 
 .pull-cue.is-visible {
   visibility: visible;
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
   will-change: opacity, transform;
   transition:
     border-color 0.2s ease,
@@ -765,6 +768,8 @@ html.is-photo-viewer-open .edge-scrubber {
 }
 
 .panel-shell-end {
+  width: 100%;
+  max-width: none;
   min-height: calc(100svh - 142px);
   padding: 4px 0 18px;
   align-items: center;
@@ -1243,8 +1248,8 @@ html.is-photo-viewer-open .edge-scrubber {
   border-radius: 999px;
 
   background: var(--glass-bg);
-  backdrop-filter: blur(18px) saturate(160%);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border: 1px solid var(--glass-border);
 
   font-family: var(--font-mono);
@@ -1256,14 +1261,23 @@ html.is-photo-viewer-open .edge-scrubber {
   pointer-events: none;
 
   opacity: 0;
+  visibility: hidden;
   transition:
     opacity 0.38s ease,
-    transform 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+    transform 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0.38s;
 }
 
 .music-hint.is-visible {
   opacity: 1;
+  visibility: visible;
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
   transform: translate(-50%, 0);
+  transition:
+    opacity 0.38s ease,
+    transform 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0s;
 }
 
 .music-hint[hidden],
@@ -1401,8 +1415,8 @@ html.is-photo-viewer-open .edge-scrubber {
   justify-content: center;
 
   background: var(--glass-bg);
-  backdrop-filter: blur(20px) saturate(170%);
-  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border: 1px solid var(--glass-border);
   box-shadow:
     inset 0 1px 0 var(--glass-rim-top),
@@ -1415,6 +1429,7 @@ html.is-photo-viewer-open .edge-scrubber {
   cursor: pointer;
 
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
   transform: translate3d(-100px, -100px, 0) translate(-50%, -50%);
   scale: 0.84;
@@ -1422,13 +1437,23 @@ html.is-photo-viewer-open .edge-scrubber {
     opacity 0.28s ease,
     scale 0.28s cubic-bezier(0.22, 1, 0.36, 1),
     border-color 0.2s ease,
-    background-color 0.2s ease;
+    background-color 0.2s ease,
+    visibility 0s linear 0.28s;
 }
 
 .photo-viewer-hud.is-open .photo-viewer-close {
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
+  backdrop-filter: blur(20px) saturate(170%);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
   scale: 1;
+  transition:
+    opacity 0.28s ease,
+    scale 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.2s ease,
+    background-color 0.2s ease,
+    visibility 0s linear 0s;
 }
 
 .photo-viewer-close:hover {
@@ -1451,21 +1476,30 @@ html.is-photo-viewer-open .edge-scrubber {
   text-align: center;
 
   background: var(--glass-bg);
-  backdrop-filter: blur(20px) saturate(170%);
-  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border: 1px solid var(--glass-border);
   box-shadow:
     inset 0 1px 0 var(--glass-rim-top),
     0 8px 22px var(--glass-shadow);
 
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
   transform: translate3d(-999px, -999px, 0) translate(-50%, 0);
-  transition: opacity 0.32s ease;
+  transition:
+    opacity 0.32s ease,
+    visibility 0s linear 0.32s;
 }
 
 .photo-viewer-hud.is-open .photo-viewer-meta {
   opacity: 1;
+  visibility: visible;
+  backdrop-filter: blur(20px) saturate(170%);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  transition:
+    opacity 0.32s ease,
+    visibility 0s linear 0s;
 }
 
 .photo-viewer-hud.is-open.is-idle .photo-viewer-close,
@@ -1734,14 +1768,15 @@ html.is-photo-viewer-open .edge-scrubber {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
 }
 
 .pager-canvas-wrap {
   position: relative;
   z-index: 2;
-  width: min(100%, 600px);
-  height: clamp(220px, 40svh, 370px);
+  width: 100%;
+  max-width: none;
+  height: clamp(310px, 53svh, 490px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1857,25 +1892,27 @@ html.is-photo-viewer-open .edge-scrubber {
 
 @media (max-width: 899px) {
   .pager-canvas-wrap {
-    width: min(100%, 500px);
-    height: clamp(205px, 37svh, 320px);
+    width: 100%;
+    max-width: none;
+    height: clamp(270px, 47svh, 415px);
   }
 }
 
 @media (max-width: 639px) {
   .panel-shell-end {
     min-height: calc(100svh - 126px);
-    gap: 8px;
-    padding: 2px 0 12px;
+    gap: 6px;
+    padding: 2px 0 10px;
   }
 
   .pager-stage {
-    gap: 8px;
+    gap: 6px;
   }
 
   .pager-canvas-wrap {
     width: 100%;
-    height: clamp(185px, 33svh, 265px);
+    max-width: none;
+    height: clamp(240px, 42svh, 335px);
   }
 
   .pager-pill {
@@ -1905,7 +1942,7 @@ html.is-photo-viewer-open .edge-scrubber {
 
 @media (max-width: 390px) {
   .pager-canvas-wrap {
-    height: clamp(185px, 34svh, 250px);
+    height: clamp(220px, 39svh, 295px);
   }
 }
 
@@ -1917,12 +1954,13 @@ html.is-photo-viewer-open .edge-scrubber {
   }
 
   .pager-stage {
-    gap: 6px;
+    gap: 4px;
   }
 
   .pager-canvas-wrap {
-    width: min(100%, 420px);
-    height: clamp(150px, 50svh, 220px);
+    width: 100%;
+    max-width: none;
+    height: clamp(165px, 52svh, 240px);
   }
 }
 

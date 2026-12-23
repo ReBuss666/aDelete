@@ -17,9 +17,6 @@ declare global {
     triggerSwirl?: (strength: number) => void;
     addScroll?: (dx: number, dy: number) => void;
     setAudio?: (bass: number, mid: number, high: number, pulse: number) => void;
-    setPhotoFlow?: (flowVel: number, loopPulse: number) => void;
-    triggerPagerPulse?: (strength: number, cx: number, cy: number) => void;
-    clearPagerPulse?: () => void;
     setReducedMotion?: (reduced: number) => void;
     setPalette?: (
       r0: number, g0: number, b0: number,

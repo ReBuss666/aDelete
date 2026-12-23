@@ -34,7 +34,8 @@
         (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
         Math.min(window.innerWidth, window.innerHeight) < 768;
       const rawDpr = window.devicePixelRatio || 1;
-      const dpr = isMobile ? Math.min(rawDpr, 0.8) : Math.min(rawDpr, 1.5);
+      // Размытый фон не выигрывает от HiDPI > 1.0, но экономит в 2–4× fill-rate GPU
+      const dpr = isMobile ? Math.min(rawDpr, 0.75) : Math.min(rawDpr, 1.0);
       glCanvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
       glCanvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
     }
@@ -89,7 +90,7 @@
       canvas: glCanvas,
       postRun: [resizeGLCanvas, installBgLoopGate],
       locateFile(path, scriptDirectory) {
-        return scriptDirectory + path + '?v=4';
+        return scriptDirectory + path + '?v=6';
       },
       onRuntimeInitialized() {
         setWasmPaused = Module.cwrap('setPaused', null, ['number']);
@@ -104,9 +105,6 @@
         window.setPageOffset = Module.cwrap('setPageOffset', null, ['number']);
         window.addScroll = Module.cwrap('addScroll', null, ['number', 'number']);
         window.setAudio = Module.cwrap('setAudio', null, ['number', 'number', 'number', 'number']);
-        window.setPhotoFlow = Module.cwrap('setPhotoFlow', null, ['number', 'number']);
-        window.triggerPagerPulse = Module.cwrap('triggerPagerPulse', null, ['number', 'number', 'number']);
-        window.clearPagerPulse = Module.cwrap('clearPagerPulse', null, []);
         window.setPalette = Module.cwrap('setPalette', null, [
           'number', 'number', 'number',
           'number', 'number', 'number',
@@ -117,7 +115,7 @@
       }
     };
   </script>
-  <script src="../background_gl/dist/bg_gl.js?v=4"></script>
+  <script src="../background_gl/dist/bg_gl.js?v=6"></script>
 
   <header class="header">
     <span class="header-glitch" aria-hidden="true"></span>

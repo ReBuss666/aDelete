@@ -32,7 +32,8 @@ export type SfxKind =
   | 'scratch-up'
   | 'scratch-down'
   | 'pager-beep'
-  | 'pager-click';
+  | 'pager-click'
+  | 'pager-buzz';
 
 type AudioListener = (state: AudioState) => void;
 type MuffleMode = 'clean' | 'room' | 'deep';
@@ -1103,6 +1104,74 @@ export class AudioController {
     const vol = clamp(volume, 0.05, 1.5);
     const noise = this.getNoiseBuffer();
     const t0 = ctx.currentTime + 0.004;
+
+    if (kind === 'pager-buzz') {
+      // Двойной глухой вибро-гул мотора пейджера (~125–140 Hz через lowpass ~300 Hz с 30 Hz АМ)
+      const fireBurst = (startAt: number, durSec: number): void => {
+        const oscSaw = ctx.createOscillator();
+        oscSaw.type = 'sawtooth';
+        oscSaw.frequency.setValueAtTime(118, startAt);
+        oscSaw.frequency.linearRampToValueAtTime(138, startAt + 0.032);
+        oscSaw.frequency.setValueAtTime(132, startAt + durSec - 0.025);
+        oscSaw.frequency.linearRampToValueAtTime(108, startAt + durSec);
+
+        const oscTri = ctx.createOscillator();
+        oscTri.type = 'triangle';
+        oscTri.frequency.setValueAtTime(124, startAt);
+        oscTri.frequency.linearRampToValueAtTime(142, startAt + 0.035);
+        oscTri.frequency.linearRampToValueAtTime(112, startAt + durSec);
+
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.value = 300;
+        lp.Q.value = 1.45;
+
+        const amGain = ctx.createGain();
+        amGain.gain.value = 0.72;
+        const lfo = ctx.createOscillator();
+        lfo.type = 'sine';
+        lfo.frequency.value = 30;
+        const lfoDepth = ctx.createGain();
+        lfoDepth.gain.value = 0.28;
+        lfo.connect(lfoDepth);
+        lfoDepth.connect(amGain.gain);
+
+        const env = ctx.createGain();
+        env.gain.setValueAtTime(0.0001, startAt);
+        env.gain.linearRampToValueAtTime(0.24 * vol, startAt + 0.014);
+        env.gain.setValueAtTime(0.22 * vol, startAt + durSec - 0.022);
+        env.gain.exponentialRampToValueAtTime(0.0001, startAt + durSec);
+
+        oscSaw.connect(lp);
+        oscTri.connect(lp);
+        lp.connect(amGain);
+        amGain.connect(env);
+        env.connect(this.sfxGain as GainNode);
+
+        oscSaw.start(startAt);
+        oscTri.start(startAt);
+        lfo.start(startAt);
+        const stopAt = startAt + durSec + 0.012;
+        oscSaw.stop(stopAt);
+        oscTri.stop(stopAt);
+        lfo.stop(stopAt);
+
+        oscSaw.addEventListener('ended', () => {
+          oscSaw.disconnect();
+          oscTri.disconnect();
+          lfo.disconnect();
+          lfoDepth.disconnect();
+          lp.disconnect();
+          amGain.disconnect();
+          env.disconnect();
+        });
+      };
+
+      // Два плотных такта: 160 мс ON → 110 мс пауза → 160 мс ON
+      fireBurst(t0, 0.16);
+      fireBurst(t0 + 0.27, 0.16);
+      return;
+    }
 
     if (kind === 'pager-beep') {
       // Короткий пьезо-бип ретро-пейджера (~2040 Hz, ~40 мс, мягкий envelope без щелчка)
