@@ -1,5 +1,7 @@
+import { AboutMeView } from './aboutMe.js';
 import { AudioController, type AudioBands, type AudioState } from './audio.js';
 import { CassetteScene, type CassetteCaption } from './cassette3d.js';
+import { HeaderNavController } from './headerNav.js';
 import { applyTranslations, getInitialLang, getNextLang, t, type Lang } from './i18n.js';
 import { applyPearlPalette, generatePearlPalette, updateAccentByPhase } from './palette.js';
 import { PagerScene } from './pager3d.js';
@@ -18,23 +20,82 @@ const HUE_IDLE_DRIFT = 0.07;
 const HUE_SMOOTH = 1.0;
 const ZERO_AUDIO_BANDS: AudioBands = { bass: 0, mid: 0, high: 0, pulse: 0 };
 
-function initScrambleElements(isDeckScrolling: () => boolean): void {
-  const elements = document.querySelectorAll<HTMLElement>('.scramble-title, .scramble-sub');
+interface HomeScrambleController {
+  replayAll: (force?: boolean) => void;
+}
 
-  elements.forEach((el) => {
-    const fx = new TextScramble(el);
+function initHomeScramble(isDeckScrolling: () => boolean): HomeScrambleController {
+  const heroName = document.querySelector<HTMLElement>('.hero-name');
+  const titleEls = Array.from(document.querySelectorAll<HTMLElement>('.scramble-title'));
+  const subEls = Array.from(document.querySelectorAll<HTMLElement>('.scramble-sub'));
 
-    window.setTimeout(() => {
+  const titlePairs = titleEls.map((el) => ({ el, fx: new TextScramble(el) }));
+  const subPairs = subEls.map((el) => ({ el, fx: new TextScramble(el) }));
+  let staggerTimers: number[] = [];
+
+  const clearStagger = (): void => {
+    for (const id of staggerTimers) window.clearTimeout(id);
+    staggerTimers = [];
+  };
+
+  const runTitles = (force = false): void => {
+    if (!force && titlePairs.some(({ fx }) => fx.isRunning)) return;
+    clearStagger();
+    titlePairs.forEach(({ el, fx }, idx) => {
       const targetText = el.dataset.value ?? el.textContent ?? '';
-      void fx.setText(targetText);
-    }, 220);
+      const run = (): void => {
+        void fx.runWave(targetText, {
+          durationMs: 640,
+          frontierSize: 3,
+          skipIfRunning: !force,
+        });
+      };
+      if (idx === 0) {
+        run();
+      } else {
+        staggerTimers.push(window.setTimeout(run, idx * 95));
+      }
+    });
+  };
 
-    el.addEventListener('mouseenter', () => {
-      if (isDeckScrolling()) return;
+  const runSubs = (force = false): void => {
+    subPairs.forEach(({ el, fx }) => {
       const targetText = el.dataset.value ?? el.textContent ?? '';
-      void fx.setText(targetText);
+      void fx.runWave(targetText, {
+        durationMs: 580,
+        frontierSize: 3,
+        skipIfRunning: !force,
+      });
+    });
+  };
+
+  const replayAll = (force = false): void => {
+    runTitles(force);
+    runSubs(force);
+  };
+
+  window.setTimeout(() => {
+    replayAll(true);
+  }, 220);
+
+  heroName?.addEventListener('pointerenter', (e: PointerEvent) => {
+    if (e.pointerType !== 'mouse' || isDeckScrolling()) return;
+    runTitles(false);
+  });
+
+  subPairs.forEach(({ el, fx }) => {
+    el.addEventListener('pointerenter', (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse' || isDeckScrolling()) return;
+      const targetText = el.dataset.value ?? el.textContent ?? '';
+      void fx.runWave(targetText, {
+        durationMs: 580,
+        frontierSize: 3,
+        skipIfRunning: true,
+      });
     });
   });
+
+  return { replayAll };
 }
 
 function bootstrap(): void {
@@ -43,14 +104,17 @@ function bootstrap(): void {
   let isDark = localStorage.getItem('theme') === 'dark';
   let activePalette = generatePearlPalette(isDark);
   let cassetteScene: CassetteScene | null = null;
+  let aboutMeView: AboutMeView | null = null;
   let photosScene: PhotosScene | null = null;
   let contactPager: PagerScene | null = null;
+  let headerNav: HeaderNavController | null = null;
   let isModalFocused = false;
   const reducedMotionMq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   let isReducedMotion = reducedMotionMq?.matches ?? false;
   reducedMotionMq?.addEventListener('change', () => {
     isReducedMotion = reducedMotionMq.matches;
     window.setReducedMotion?.(isReducedMotion ? 1 : 0);
+    headerNav?.refreshLayout(false);
   });
 
   function syncTheme(withSwirl = false): void {
@@ -60,12 +124,17 @@ function bootstrap(): void {
     if (withSwirl) window.triggerSwirl?.(isDark ? 1.35 : -1.35);
     cassetteScene?.setTheme(isDark, activePalette.cssBg);
     cassetteScene?.setAccent(activePalette.cssAccent);
+    aboutMeView?.setTheme(isDark);
     photosScene?.setTheme(isDark);
     contactPager?.setTheme(isDark);
     contactPager?.setAccent(activePalette.cssAccent);
+    headerNav?.setTheme(isDark);
 
     const btn = document.getElementById('theme-btn');
-    if (btn) btn.textContent = t(currentLang, isDark ? 'theme.light' : 'theme.dark');
+    if (btn) {
+      const label = btn.querySelector<HTMLElement>('.btn-label') ?? btn;
+      label.textContent = t(currentLang, isDark ? 'theme.light' : 'theme.dark');
+    }
   }
 
   applyTranslations(currentLang);
@@ -94,19 +163,20 @@ function bootstrap(): void {
   ] as const;
   const HOME_PAGE_INDEX = 0;
   const MUSIC_PAGE_INDEX = 1;
+  const ME_PAGE_INDEX = 2;
   const PHOTOS_PAGE_INDEX = 4;
   const CONTACT_PAGE_INDEX = 5;
 
   const deck = document.getElementById('deck');
   const panels = deck ? Array.from(deck.querySelectorAll<HTMLElement>('.panel')) : [];
   const header = document.querySelector<HTMLElement>('.header');
+  const navShell = document.getElementById('nav-shell');
+  const headerNavEl = document.getElementById('header-nav');
+  const navIndicator = document.getElementById('nav-indicator');
   const homeFoot = document.getElementById('home-foot');
   const pullCue = document.getElementById('pull-cue');
   const pullCueLabel = pullCue?.querySelector<HTMLElement>('.pull-cue-label');
-  const currentTabEl = document.getElementById('current-tab');
-  const currentTabLabel = currentTabEl?.querySelector<HTMLElement>('.current-tab-label');
-  const mobileMenu = document.getElementById('mobile-menu');
-  const navButtons = document.querySelectorAll<HTMLButtonElement>('.nav-btn');
+  const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.nav-btn'));
   const langBtn = document.getElementById('lang-btn');
 
   const headerAudio = document.querySelector<HTMLElement>('.header-audio');
@@ -125,28 +195,33 @@ function bootstrap(): void {
   let lastPageProgress = 0;
   let isDeckScrolling = false;
   let isProgrammaticScroll = false;
+  let programmaticTargetPage = -1;
+  let lastNavPage = -1;
   let deckScrollTimer = 0;
 
   function getActivePageIndex(): number {
     return Math.max(0, Math.min(PAGE_KEYS.length - 1, Math.round(pageProgress)));
   }
 
+  function getWrappedPageIndex(pageIdx: number): number {
+    const total = PAGE_KEYS.length;
+    return ((pageIdx % total) + total) % total;
+  }
+
   function getNextPageIndex(pageIdx: number): number {
-    return (pageIdx + 1) % PAGE_KEYS.length;
+    return getWrappedPageIndex(pageIdx + 1);
   }
 
   function syncDynamicLabels(): void {
-    const active = getActivePageIndex();
-    if (currentTabLabel) {
-      currentTabLabel.textContent = t(currentLang, PAGE_KEYS[active] ?? 'nav.home');
-    }
+    const active = programmaticTargetPage >= 0 ? programmaticTargetPage : getActivePageIndex();
     if (pullCueLabel) {
       const nextKey = PAGE_KEYS[getNextPageIndex(active)];
       pullCueLabel.textContent = nextKey ? t(currentLang, nextKey) : '';
     }
     const themeBtn = document.getElementById('theme-btn');
     if (themeBtn) {
-      themeBtn.textContent = t(currentLang, isDark ? 'theme.light' : 'theme.dark');
+      const label = themeBtn.querySelector<HTMLElement>('.btn-label') ?? themeBtn;
+      label.textContent = t(currentLang, isDark ? 'theme.light' : 'theme.dark');
     }
     const viewerCloseBtn = document.getElementById('photo-viewer-close');
     if (viewerCloseBtn) {
@@ -371,6 +446,22 @@ function bootstrap(): void {
     }
   }
 
+  const mePanel = document.getElementById('panel-me');
+  const meStage = document.getElementById('me-stage');
+  if (mePanel && meStage) {
+    try {
+      aboutMeView = new AboutMeView({
+        panel: mePanel,
+        host: meStage,
+        audio,
+        lang: currentLang,
+        isDark,
+      });
+    } catch {
+      aboutMeView = null;
+    }
+  }
+
   const photosPanel = document.getElementById('panel-photos');
   const photosTrack = document.getElementById('photos-scroll-track');
   const photosStage = document.getElementById('photos-stage');
@@ -412,10 +503,13 @@ function bootstrap(): void {
   }
 
   let lastMuffled: boolean | null = null;
+  let lastHomeActive: boolean | null = null;
   let lastMusicVisible: boolean | null = null;
+  let lastMeActive: boolean | null = null;
   let lastPhotosVisible: boolean | null = null;
   let lastContactVisible: boolean | null = null;
   let lastContactActive: boolean | null = null;
+  let homeScramble: HomeScrambleController | null = null;
   let isMusicMotionActive = false;
   let isPagerMotionActive = false;
   let isDeckScrollingBg = false;
@@ -477,6 +571,21 @@ function bootstrap(): void {
       lastMusicVisible = musicVisible;
       cassetteScene?.setVisible(musicVisible);
       bgPolicyDirty = true;
+    }
+
+    const homeActive = active === HOME_PAGE_INDEX && Math.abs(pageProgress - HOME_PAGE_INDEX) < 0.35;
+    if (homeActive !== lastHomeActive) {
+      const wasTracked = lastHomeActive !== null;
+      lastHomeActive = homeActive;
+      if (homeActive && wasTracked) {
+        homeScramble?.replayAll(false);
+      }
+    }
+
+    const meActive = active === ME_PAGE_INDEX && Math.abs(pageProgress - ME_PAGE_INDEX) < 0.55;
+    if (meActive !== lastMeActive) {
+      lastMeActive = meActive;
+      aboutMeView?.setActive(meActive);
     }
 
     photosScene?.setPageDelta(PHOTOS_PAGE_INDEX - pageProgress);
@@ -785,7 +894,7 @@ function bootstrap(): void {
     syncHomeFoot();
 
     if (shouldAdvance) {
-      goToPage(getNextPageIndex(current));
+      goToPage(getNextPageIndex(current), 1);
     }
   }
 
@@ -815,43 +924,28 @@ function bootstrap(): void {
     deckScrollTimer = window.setTimeout(() => {
       isDeckScrolling = false;
       isProgrammaticScroll = false;
+      programmaticTargetPage = -1;
+      const settled = getActivePageIndex();
+      if (settled !== lastNavPage) {
+        lastNavPage = settled;
+        headerNav?.setActivePage(settled, true);
+      }
     }, 260);
   }
 
-  function setMenuOpen(open: boolean): void {
-    if (!currentTabEl || !mobileMenu) return;
-    currentTabEl.setAttribute('aria-expanded', String(open));
-    mobileMenu.hidden = !open;
-  }
-
-  function toggleMenu(): void {
-    if (!currentTabEl || !mobileMenu) return;
-    const isOpen = currentTabEl.getAttribute('aria-expanded') === 'true';
-    setMenuOpen(!isOpen);
-    window.triggerSwirl?.(isOpen ? -0.95 : 0.95);
-  }
-
-  currentTabEl?.addEventListener('click', toggleMenu);
-
-  window.addEventListener('click', (e: MouseEvent) => {
-    if (!mobileMenu || mobileMenu.hidden) return;
-    const target = e.target as Node | null;
-    if (!target) return;
-    if (!mobileMenu.contains(target) && !currentTabEl?.contains(target)) {
-      setMenuOpen(false);
-    }
-  });
-
-  function goToPage(index: number): void {
+  function goToPage(index: number, forcedDir?: 1 | -1): void {
     if (!deck) return;
     const maxPage = PAGE_KEYS.length - 1;
     const clamped = Math.max(0, Math.min(maxPage, index));
     const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
-    setMenuOpen(false);
     if (clamped !== current) {
+      const dir: 1 | -1 = forcedDir ?? (clamped > current ? 1 : -1);
       isProgrammaticScroll = true;
+      programmaticTargetPage = clamped;
+      lastNavPage = clamped;
       markDeckScrolling();
-      startBarSweep(clamped > current ? 1 : -1);
+      startBarSweep(dir);
+      headerNav?.setActivePage(clamped, true);
     }
     deck.scrollTo({
       left: clamped * window.innerWidth,
@@ -859,11 +953,19 @@ function bootstrap(): void {
     });
   }
 
-  navButtons.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      goToPage(Number(btn.dataset.page ?? 0));
+  if (header && navShell && headerNavEl && navIndicator) {
+    headerNav = new HeaderNavController({
+      header,
+      navShell,
+      nav: headerNavEl,
+      buttons: navButtons,
+      indicator: navIndicator,
+      isDark,
+      onSelectPage: (pageIdx) => goToPage(pageIdx),
     });
-  });
+    lastNavPage = getActivePageIndex();
+    headerNav.setActivePage(lastNavPage, false);
+  }
 
   document.querySelector('.logo')?.addEventListener('click', (e) => {
     e.preventDefault();
@@ -872,7 +974,6 @@ function bootstrap(): void {
 
   window.addEventListener('keydown', (e: KeyboardEvent): void => {
     if (e.key === 'Escape') {
-      setMenuOpen(false);
       if (photosScene?.isViewerOpen()) {
         photosScene.closeViewer();
       } else if (isModalFocused) {
@@ -942,6 +1043,13 @@ function bootstrap(): void {
 
     if (isModalFocused) return;
     const current = Math.round(deck.scrollLeft / Math.max(1, window.innerWidth));
+
+    // Переключатель режима GLSL-оптики на активной вкладке Me (клавиша G)
+    if (current === ME_PAGE_INDEX && aboutMeView && e.code === 'KeyG' && !e.repeat) {
+      e.preventDefault();
+      aboutMeView.cycleGlslMode();
+      return;
+    }
 
     // Неконфликтующие клавиши 3D-пейджера при активном Contact (ArrowLeft/ArrowRight всегда листают вкладки сайта)
     if (current === CONTACT_PAGE_INDEX && contactPager) {
@@ -1231,7 +1339,6 @@ function bootstrap(): void {
       } else if (delta > 5 && top > 32) {
         if (!headerScrollHidden) {
           headerScrollHidden = true;
-          setMenuOpen(false);
           syncHeaderVisibility();
         }
       } else if (delta < -5) {
@@ -1296,16 +1403,10 @@ function bootstrap(): void {
     }
 
     const active = getActivePageIndex();
-    if (currentTabLabel) {
-      currentTabLabel.textContent = t(currentLang, PAGE_KEYS[active] ?? 'nav.home');
+    if (!isProgrammaticScroll && active !== lastNavPage) {
+      lastNavPage = active;
+      headerNav?.setActivePage(active, true);
     }
-    navButtons.forEach((btn) => {
-      if (Number(btn.dataset.page) === active) {
-        btn.setAttribute('aria-current', 'page');
-      } else {
-        btn.removeAttribute('aria-current');
-      }
-    });
   }, { passive: true });
 
   window.addEventListener('resize', () => {
@@ -1315,6 +1416,7 @@ function bootstrap(): void {
     syncMusicPageLifecycle();
     syncScrubberMode();
     syncBgLoopPolicy();
+    headerNav?.refreshLayout(false);
     scrubberDirty = true;
   }, { passive: true });
 
@@ -1484,16 +1586,21 @@ function bootstrap(): void {
     }
   }
 
-  initScrambleElements(() => isDeckScrolling);
+  homeScramble = initHomeScramble(() => isDeckScrolling);
   syncDynamicLabels();
 
   langBtn?.addEventListener('click', () => {
     currentLang = getNextLang(currentLang);
     applyTranslations(currentLang);
+    headerNav?.onLanguageChanged();
     syncDynamicLabels();
     syncHeaderAudioUI(audio.getState());
     renderMusicShelves(playlist.getTracks());
+    aboutMeView?.setLang(currentLang);
     contactPager?.setLang(currentLang);
+    if (getActivePageIndex() === HOME_PAGE_INDEX) {
+      homeScramble?.replayAll(true);
+    }
     langSwirlDir = -langSwirlDir;
     window.triggerSwirl?.(langSwirlDir * 1.15);
   });

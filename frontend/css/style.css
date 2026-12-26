@@ -18,6 +18,17 @@
 
   --font-display: 'Bricolage Grotesque', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'JetBrains Mono', monospace;
+  --font-kinetic: 'Roboto Flex', -apple-system, BlinkMacSystemFont, sans-serif;
+
+  --photo-frame-bg: #f2f3f6;
+  --photo-frame-rule: #d0d1d5;
+  --photo-frame-ink: #6f7075;
+  --photo-frame-ink-strong: #111318;
+  --photo-frame-field: #e6e8ee;
+  --photo-frame-shadow: rgba(17, 18, 24, 0.11);
+
+  --nav-chroma-c: rgba(0, 146, 212, 0.42);
+  --nav-chroma-r: rgba(222, 42, 74, 0.38);
 }
 
 [data-theme="dark"] {
@@ -36,6 +47,16 @@
   --rule-strong: rgba(246, 246, 249, 0.36);
   --ink-faint: rgba(246, 246, 249, 0.44);
   --row-hover: rgba(246, 246, 249, 0.04);
+
+  --photo-frame-bg: #141519;
+  --photo-frame-rule: #38383b;
+  --photo-frame-ink: #929190;
+  --photo-frame-ink-strong: #f3f1eb;
+  --photo-frame-field: #1f2128;
+  --photo-frame-shadow: rgba(0, 0, 0, 0.34);
+
+  --nav-chroma-c: rgba(72, 224, 255, 0.56);
+  --nav-chroma-r: rgba(255, 76, 118, 0.52);
 }
 
 * {
@@ -61,7 +82,6 @@ a,
 .theme-btn,
 .audio-icon-btn,
 .music-glass-skip,
-.current-tab,
 .logo {
   user-select: none;
   -webkit-user-select: none;
@@ -100,7 +120,6 @@ a:focus-visible {
 }
 
 .deck,
-.mobile-menu,
 .hero-foot,
 .edge-scrubber {
   transition:
@@ -115,7 +134,6 @@ html.is-modal-open #bg-canvas {
 }
 
 html.is-modal-open .deck,
-html.is-modal-open .mobile-menu,
 html.is-modal-open .hero-foot,
 html.is-modal-open .pull-cue,
 html.is-modal-open .edge-scrubber {
@@ -147,7 +165,6 @@ html.is-photo-viewer-open #bg-canvas {
   opacity: 0.34;
 }
 
-html.is-photo-viewer-open .mobile-menu,
 html.is-photo-viewer-open .hero-foot,
 html.is-photo-viewer-open .pull-cue,
 html.is-photo-viewer-open .edge-scrubber {
@@ -165,13 +182,14 @@ html.is-photo-viewer-open .edge-scrubber {
   transform: translateX(-50%);
   z-index: 20;
 
-  width: min(94vw, 1060px);
+  width: min(95vw, 1080px);
   height: 54px;
-  padding: 0 20px;
+  padding: 0 18px;
   border-radius: 999px;
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: 1fr minmax(0, auto) 1fr;
   align-items: center;
+  column-gap: 10px;
   overflow: hidden;
 
   font-family: var(--font-display);
@@ -186,6 +204,45 @@ html.is-photo-viewer-open .edge-scrubber {
   box-shadow:
     inset 0 1px 0 var(--glass-rim-top),
     0 8px 24px var(--glass-shadow);
+}
+
+/* Внутренний световой блик стекла за курсором (--nav-pointer-x) */
+.header-sheen {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: var(--nav-sheen-opacity, 0);
+  background:
+    radial-gradient(
+      200px circle at var(--nav-pointer-x, 50%) 18%,
+      rgba(255, 255, 255, 0.54) 0%,
+      rgba(255, 252, 245, 0.2) 44%,
+      transparent 74%
+    ),
+    radial-gradient(
+      110px 26px at var(--nav-pointer-x, 50%) 0%,
+      rgba(255, 255, 255, 0.65) 0%,
+      transparent 100%
+    );
+  transition: opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity;
+}
+
+[data-theme="dark"] .header-sheen {
+  background:
+    radial-gradient(
+      200px circle at var(--nav-pointer-x, 50%) 22%,
+      rgba(255, 255, 255, 0.13) 0%,
+      rgba(190, 224, 255, 0.05) 44%,
+      transparent 74%
+    ),
+    radial-gradient(
+      120px 24px at var(--nav-pointer-x, 50%) 0%,
+      rgba(255, 255, 255, 0.24) 0%,
+      transparent 100%
+    );
 }
 
 /* Локальная глитч-волна на канте и стекле (под текстом, круглая маска в радиусе ~100px от курсора) */
@@ -239,8 +296,7 @@ html.is-photo-viewer-open .edge-scrubber {
 }
 
 .logo,
-.nav,
-.current-tab,
+.nav-shell,
 .header-actions {
   position: relative;
   z-index: 1;
@@ -250,41 +306,91 @@ html.is-photo-viewer-open .edge-scrubber {
   justify-self: start;
 }
 
-.nav {
+.nav-shell {
   justify-self: center;
+  min-width: 0;
+  max-width: 100%;
+  height: 100%;
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: center;
 }
 
-.current-tab {
-  display: none;
-  justify-self: center;
+.nav-shell.is-overflow {
+  width: 100%;
+  justify-content: flex-start;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 12%, #000 88%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 12%, #000 88%, transparent 100%);
+}
+
+.nav {
+  position: relative;
+  display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 14px;
+  height: 100%;
+  max-width: 100%;
+  scrollbar-width: none;
+}
+
+.nav::-webkit-scrollbar {
+  display: none;
+}
+
+.nav.is-overflow {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-inline: 26px;
+  touch-action: pan-x;
+  -webkit-overflow-scrolling: touch;
+  cursor: grab;
+}
+
+.nav.is-overflow.is-dragging {
+  cursor: grabbing;
+}
+
+/* Тонкий пружинный индикатор активной вкладки (без «стекла в стекле») */
+.nav-indicator {
+  position: absolute;
+  left: 0;
+  bottom: 7px;
+  width: 1px;
+  height: 1.75px;
   border-radius: 999px;
-  border: none;
-  background: var(--glass-pill);
-  color: var(--ink);
-  font-family: inherit;
-  font-size: inherit;
-  font-weight: 500;
-  letter-spacing: inherit;
-  cursor: pointer;
-  white-space: nowrap;
+  background: var(--ink);
+  box-shadow:
+    0 0 10px color-mix(in srgb, var(--accent, var(--ink)) 62%, transparent),
+    0 0 4px color-mix(in srgb, var(--ink) 40%, transparent);
+  transform-origin: left center;
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
 }
 
-.current-tab-chevron {
+.nav-char {
   display: inline-block;
-  font-size: 10px;
-  line-height: 1;
-  opacity: 0.72;
-  transition: transform 0.22s ease;
+  transform-origin: center center;
+  will-change: transform, filter, opacity;
 }
 
-.current-tab[aria-expanded="true"] .current-tab-chevron {
-  transform: rotate(180deg);
+@keyframes nav-bend-pulse {
+  0% {
+    transform: scaleX(1);
+    text-shadow: none;
+  }
+  34% {
+    transform: scaleX(1.055);
+    text-shadow:
+      -1.2px 0 0 var(--nav-chroma-c),
+      1.2px 0 0 var(--nav-chroma-r);
+  }
+  100% {
+    transform: scaleX(1);
+    text-shadow: none;
+  }
 }
 
 .header-actions {
@@ -431,15 +537,69 @@ html.is-photo-viewer-open .edge-scrubber {
 .nav-btn,
 .lang-btn,
 .theme-btn {
-  padding: 6px 12px;
+  display: inline-grid;
+  place-items: center;
+  padding: 6px 10px;
   border-radius: 999px;
+}
+
+.nav-btn {
+  position: relative;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transform: translate3d(var(--mag-x, 0px), var(--mag-y, 0px), 0);
+  transition:
+    color 0.22s ease,
+    opacity 0.22s ease,
+    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.nav-btn:hover {
+  opacity: 1;
+  transition:
+    color 0.18s ease,
+    opacity 0.18s ease,
+    transform 0.08s ease-out;
+}
+
+.nav-btn > .btn-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: center center;
+}
+
+.nav-btn > .btn-label.is-bend-pulse {
+  animation: nav-bend-pulse 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.nav-btn > .btn-label,
+.lang-btn > .btn-label,
+.theme-btn > .btn-label,
+.nav-btn::after,
+.lang-btn::after,
+.theme-btn::after {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+}
+
+.nav-btn::after,
+.lang-btn::after,
+.theme-btn::after {
+  content: attr(data-reserve);
+  visibility: hidden;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
 }
 
 .lang-btn {
   font-family: var(--font-mono);
   font-size: 11px;
   letter-spacing: 0.06em;
-  padding: 6px 10px;
+  padding: 6px 9px;
 }
 
 .logo:hover,
@@ -451,49 +611,11 @@ html.is-photo-viewer-open .edge-scrubber {
 
 .nav-btn[aria-current="page"] {
   color: var(--ink);
-  background: var(--glass-pill);
-}
-
-/* Выпадающее стеклянное меню для экранов < 900px */
-.mobile-menu {
-  position: fixed;
-  top: calc(max(16px, env(safe-area-inset-top)) + 62px);
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 19;
-
-  width: min(92vw, 340px);
-  padding: 8px;
-  border-radius: 22px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-
-  font-family: var(--font-display);
-  font-size: 14px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-
-  background: var(--glass-bg);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
-  border: 1px solid var(--glass-border);
-  box-shadow:
-    inset 0 1px 0 var(--glass-rim-top),
-    0 12px 32px var(--glass-shadow);
-}
-
-.mobile-menu[hidden] {
-  display: none;
-}
-
-.mobile-menu .nav-btn {
-  width: 100%;
-  text-align: left;
-  padding: 10px 14px;
+  opacity: 1;
 }
 
 .hero-center {
+  width: 100%;
   margin: auto 0;
   /* Оптический сдвиг чуть выше геометрического центра */
   padding-bottom: clamp(32px, 11vh, 110px);
@@ -513,6 +635,18 @@ html.is-photo-viewer-open .edge-scrubber {
   line-height: 0.91;
   letter-spacing: -0.048em;
   color: var(--ink);
+  cursor: default;
+}
+
+.scramble-title {
+  display: block;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.scramble-sub {
+  font-variant-numeric: tabular-nums;
+  cursor: default;
 }
 
 .hero-sub {
@@ -1537,17 +1671,15 @@ html.is-photo-viewer-open .edge-scrubber {
   }
 
   .nav-btn {
-    padding: 6px 9px;
+    padding: 6px 8px;
   }
 }
 
-@media (max-width: 899px) {
-  .nav {
-    display: none;
-  }
-
-  .current-tab {
-    display: inline-flex;
+/* На средних и узких экранах даём центральной ленте максимум пространства между фиксированным лого и кнопками справа */
+@media (max-width: 920px) {
+  .header {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    column-gap: 8px;
   }
 }
 
@@ -1579,10 +1711,10 @@ html.is-photo-viewer-open .edge-scrubber {
     height: 46px;
     padding: 0 12px 0 14px;
     font-size: 13px;
-    display: flex;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
-    justify-content: space-between;
-    gap: 6px;
+    column-gap: 6px;
   }
 
   .logo-mark {
@@ -1590,8 +1722,12 @@ html.is-photo-viewer-open .edge-scrubber {
     height: 16px;
   }
 
-  .current-tab {
-    padding: 5px 11px;
+  .nav-indicator {
+    bottom: 5px;
+  }
+
+  .nav.is-overflow {
+    padding-inline: 18px;
   }
 
   .header-actions {
@@ -1639,10 +1775,6 @@ html.is-photo-viewer-open .edge-scrubber {
 
   .theme-btn {
     padding: 5px 8px;
-  }
-
-  .mobile-menu {
-    top: calc(max(16px, env(safe-area-inset-top)) + 54px);
   }
 
   .hero-name {
@@ -1704,10 +1836,6 @@ html.is-photo-viewer-open .edge-scrubber {
     top: 8px;
     height: 42px;
     padding: 0 14px;
-  }
-
-  .mobile-menu {
-    top: 56px;
   }
 
   .panel {
@@ -1968,5 +2096,1486 @@ html.is-photo-viewer-open .edge-scrubber {
   .pager-pill-link,
   .pager-pill-link::after {
     transition: none;
+  }
+}
+
+/* ==================== 02 // ME — UNIFIED EDITORIAL ZINE (aDelete) ==================== */
+.me-atmosphere-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  /* Деликатное полупрозрачное тонирование — живой background_gl и его зерно всегда просвечивают */
+  background:
+    radial-gradient(
+      76% 64% at 14% 18%,
+      color-mix(in srgb, var(--me-mood-accent, transparent) 16%, transparent) 0%,
+      transparent 68%
+    ),
+    radial-gradient(
+      80% 72% at 88% 82%,
+      color-mix(in srgb, var(--me-mood-primary, transparent) 24%, transparent) 0%,
+      transparent 74%
+    );
+  transition:
+    opacity 0.6s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0.6s;
+  will-change: opacity;
+}
+
+.me-atmosphere-scrim.is-active.is-side-b {
+  opacity: 0.32;
+  visibility: visible;
+  transition:
+    opacity 0.6s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0s;
+}
+
+[data-theme="dark"] .me-atmosphere-scrim.is-active.is-side-b {
+  opacity: 0.38;
+}
+
+.section--me {
+  --me-fade-clear: calc(max(16px, env(safe-area-inset-top)) + 54px);
+  --me-fade-solid: calc(max(16px, env(safe-area-inset-top)) + 96px);
+  position: relative;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  scroll-snap-type: y proximity;
+  scroll-padding-top: 0;
+  touch-action: pan-x pan-y;
+  scrollbar-width: none;
+  padding: 0;
+  /* Плавное растворение текста и 3D-карточек ниже зоны фиксированной шапки */
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent var(--me-fade-clear),
+    #000 var(--me-fade-solid),
+    #000 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent var(--me-fade-clear),
+    #000 var(--me-fade-solid),
+    #000 100%
+  );
+}
+
+.section--me::-webkit-scrollbar {
+  display: none;
+}
+
+/* Единый легковесный WebGL-слой прогиба карточек во всю ширину вьюпорта #panel-me (без обрезания краёв) */
+.me-media-layer {
+  position: sticky;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 0;
+  overflow: visible;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.me-media-canvas {
+  display: block;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  pointer-events: none;
+}
+
+.me-stage {
+  position: relative;
+  z-index: 2;
+  width: min(100%, 1040px);
+  margin: 0 auto;
+  padding:
+    0
+    max(var(--pad-x), env(safe-area-inset-right))
+    0
+    max(var(--pad-x), env(safe-area-inset-left));
+  display: flex;
+  flex-direction: column;
+}
+
+/* ---------- ПОЛНОЭКРАННЫЕ ПОСТЫ + НАТИВНЫЙ MAGNETIC SCROLL-SNAP ---------- */
+.me-chapter {
+  position: relative;
+  box-sizing: border-box;
+  min-height: 100vh;
+  min-height: 100svh;
+  padding-top: calc(max(16px, env(safe-area-inset-top)) + 98px);
+  padding-bottom: max(76px, calc(env(safe-area-inset-bottom) + 64px));
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  scroll-snap-align: start;
+  scroll-snap-stop: normal;
+}
+
+/* Нижняя точка привязки включается только для высоких постов (> 100svh), чтобы нижние карточки не отпружинивали вверх */
+.me-chapter-snap-end {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+  scroll-snap-align: none;
+}
+
+.me-chapter.is-tall > .me-chapter-snap-end {
+  scroll-snap-align: end;
+  scroll-snap-stop: normal;
+}
+
+.me-mono-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-soft);
+}
+
+.me-mono-dim {
+  color: var(--ink-faint);
+}
+
+.me-kicker-hover {
+  display: inline-block;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+  transition: color 0.2s ease;
+}
+
+.me-kicker-hover:hover {
+  color: var(--ink);
+}
+
+/* ---------- INTRO (чистая визитка на отдельном экране) ---------- */
+.me-side-a-stage {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: clamp(22px, 4vh, 40px);
+}
+
+.me-side-a-meta {
+  display: flex;
+  align-items: center;
+}
+
+.me-headline-wrap {
+  position: relative;
+  display: block;
+}
+
+.me-title-underlined {
+  position: relative;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.me-title-underlined::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  background: var(--ch-accent, var(--accent, var(--ink)));
+  opacity: 0;
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition:
+    opacity 0.24s ease,
+    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+@media (hover: hover) {
+  .me-title-underlined:hover::after {
+    opacity: 0.85;
+    transform: scaleX(1);
+  }
+}
+
+.me-display-title {
+  position: relative;
+  z-index: 1;
+  font-family: var(--font-display);
+  font-size: clamp(2.2rem, 5.2vw, 4.2rem);
+  font-weight: 700;
+  line-height: 0.98;
+  letter-spacing: -0.04em;
+  text-transform: uppercase;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+}
+
+.me-display-title--stepped {
+  font-size: clamp(2.85rem, 7.6vw, 6.2rem);
+  line-height: 0.92;
+  letter-spacing: -0.046em;
+  display: flex;
+  flex-direction: column;
+}
+
+.me-step-line {
+  display: block;
+  white-space: nowrap;
+}
+
+.me-step-line--b {
+  padding-left: clamp(20px, 7vw, 112px);
+}
+
+.me-bio-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  max-width: 56ch;
+  padding-top: 2px;
+}
+
+.me-prose {
+  font-family: var(--font-display);
+  font-size: clamp(15px, 1.18vw, 16.5px);
+  font-weight: 400;
+  line-height: 1.62;
+  letter-spacing: -0.01em;
+  text-transform: none;
+  color: var(--ink);
+  opacity: 0.88;
+}
+
+.me-bio-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding-top: 8px;
+}
+
+.me-foot-dot {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-faint);
+  opacity: 0.5;
+}
+
+/* ---------- КИНЕТИЧЕСКИЕ ЗАГОЛОВКИ (текст как физический материал, Roboto Flex) ---------- */
+.me-kinetic-stage {
+  position: relative;
+  width: 100%;
+}
+
+.me-kinetic-title {
+  position: relative;
+  font-family: var(--font-kinetic);
+  font-size: clamp(2.55rem, 6.8vw, 5.5rem);
+  font-weight: 820;
+  line-height: 0.94;
+  letter-spacing: -0.028em;
+  text-transform: uppercase;
+  color: var(--ink);
+  font-variation-settings: "wdth" 100, "wght" 820;
+  font-synthesis: none;
+  transform-origin: left center;
+  user-select: none;
+}
+
+.me-k-word {
+  display: inline-flex;
+  white-space: nowrap;
+}
+
+.me-k-space {
+  display: inline-block;
+  width: 0.26em;
+}
+
+.me-k-char {
+  display: inline-block;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+/* ---------- ГЛАВЫ (полноэкранный ритм без разделителей) ---------- */
+.me-side-b {
+  --ch-accent: var(--ch-accent-light, var(--accent, var(--ink)));
+}
+
+[data-theme="dark"] .me-side-b {
+  --ch-accent: var(--ch-accent-dark, var(--accent, var(--ink)));
+}
+
+.me-chapter-inner {
+  width: min(100%, 760px);
+  display: flex;
+  flex-direction: column;
+  gap: clamp(22px, 3.6vh, 38px);
+}
+
+.me-chapter--align-right .me-chapter-inner {
+  margin-left: auto;
+}
+
+.me-chapter--eugene .me-chapter-inner {
+  width: 100%;
+  margin-left: 0;
+}
+
+.me-chapter-head {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.me-chapter-sub-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 18px;
+}
+
+.me-chapter-sub {
+  font-family: var(--font-display);
+  font-size: clamp(15px, 1.3vw, 17px);
+  font-weight: 400;
+  line-height: 1.5;
+  letter-spacing: -0.012em;
+  color: var(--ink-soft);
+  max-width: 54ch;
+}
+
+.me-chapter-year {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-faint);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.me-chapter-prose {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  max-width: 56ch;
+}
+
+.me-quote {
+  margin-top: 6px;
+  padding: 2px 0 2px 16px;
+  border-left: 1.5px solid color-mix(in srgb, var(--ch-accent) 65%, var(--rule));
+  font-family: var(--font-display);
+  font-size: 14.5px;
+  font-style: italic;
+  line-height: 1.55;
+  color: var(--ink-soft);
+}
+
+/* 1. Detroit: Become Human — чистый заголовок + каноничное вращающееся LED-кольцо CyberLife */
+.me-detroit-stage {
+  padding: 6px 0;
+}
+
+.me-detroit-row {
+  display: inline-flex;
+  align-items: center;
+  gap: clamp(14px, 2vw, 22px);
+  max-width: 100%;
+}
+
+.me-detroit-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.me-cyberlife-led {
+  --cl-blue: #0088e8;
+  --cl-yellow: #d99300;
+  --cl-red: #e02e2e;
+  --cl-glow-r: 3px;
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: clamp(26px, 2.6vw, 32px);
+  height: clamp(26px, 2.6vw, 32px);
+  flex-shrink: 0;
+  color: var(--cl-blue);
+  filter: drop-shadow(0 0 var(--cl-glow-r) currentColor);
+  animation: me-cyberlife-color 10.5s ease-in-out infinite;
+  animation-play-state: paused;
+  will-change: color, filter;
+}
+
+[data-theme="dark"] .me-cyberlife-led {
+  --cl-blue: #18b6ff;
+  --cl-yellow: #ffc82c;
+  --cl-red: #ff3b30;
+  --cl-glow-r: 5.5px;
+}
+
+.me-cyberlife-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.me-cyberlife-track {
+  stroke: currentColor;
+  stroke-width: 2.2;
+  opacity: 0.2;
+}
+
+.me-cyberlife-arc-main {
+  stroke: currentColor;
+  stroke-width: 2.85;
+  opacity: 0.98;
+}
+
+.me-cyberlife-arc-tail {
+  stroke: currentColor;
+  stroke-width: 2.15;
+  opacity: 0.44;
+}
+
+.me-cyberlife-arc-scan {
+  stroke: currentColor;
+  stroke-width: 2.05;
+  opacity: 0.66;
+}
+
+.me-cyberlife-spin-base,
+.me-cyberlife-spin-boost {
+  transform-box: view-box;
+  transform-origin: 18px 18px;
+  will-change: transform;
+}
+
+.me-cyberlife-spin-base {
+  animation: me-cyberlife-rotate 2.8s linear infinite;
+  animation-play-state: paused;
+}
+
+.me-cyberlife-spin-boost {
+  animation: me-cyberlife-rotate 1.45s linear infinite;
+  animation-play-state: paused;
+}
+
+/* Анимация идёт только пока глава в viewport и активна вкладка Me */
+.me-cyberlife-led.is-in-view,
+.me-cyberlife-led.is-in-view .me-cyberlife-spin-base {
+  animation-play-state: running;
+}
+
+/* При наведении на заголовок или кольцо вращение плавно ускоряется без скачка угла */
+@media (hover: hover) {
+  .me-detroit-stage:hover .me-cyberlife-led.is-in-view .me-cyberlife-spin-boost {
+    animation-play-state: running;
+  }
+}
+
+@keyframes me-cyberlife-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Спокойный цикл: синий -> жёлтый -> красный -> жёлтый -> синий */
+@keyframes me-cyberlife-color {
+  0%, 100% {
+    color: var(--cl-blue);
+  }
+  25% {
+    color: var(--cl-yellow);
+  }
+  50% {
+    color: var(--cl-red);
+  }
+  75% {
+    color: var(--cl-yellow);
+  }
+}
+
+/* 3. Portal 2 — вертикальная петля порталов с едва заметными щелями */
+.me-portal-box {
+  --portal-orange-glow: 0.34;
+  --portal-blue-glow: 0.34;
+  position: relative;
+  overflow: hidden;
+  padding: clamp(24px, 4.2vh, 40px) 0;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.me-portal-title {
+  display: inline-block;
+}
+
+.me-portal-slit {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  pointer-events: none;
+  border-radius: 999px;
+}
+
+.me-portal-slit--orange {
+  top: 0;
+  opacity: var(--portal-orange-glow);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 123, 41, 0.85) 18%,
+    rgba(255, 166, 92, 0.95) 50%,
+    rgba(255, 123, 41, 0.85) 82%,
+    transparent 100%
+  );
+  box-shadow: 0 2px 10px rgba(255, 123, 41, calc(var(--portal-orange-glow) * 0.65));
+}
+
+.me-portal-slit--blue {
+  bottom: 0;
+  opacity: var(--portal-blue-glow);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(50, 197, 255, 0.85) 18%,
+    rgba(128, 224, 255, 0.95) 50%,
+    rgba(50, 197, 255, 0.85) 82%,
+    transparent 100%
+  );
+  box-shadow: 0 -2px 10px rgba(50, 197, 255, calc(var(--portal-blue-glow) * 0.65));
+}
+
+/* 4. Terraria — оригинальный PNG-логотип с каноничным покачиванием (чистый CSS GPU, без rAF и без кирки) */
+.me-terraria-stage {
+  position: relative;
+  padding: 6px 0 4px;
+  display: flex;
+  align-items: center;
+}
+
+.me-terraria-heading {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+  line-height: 1;
+}
+
+.me-terraria-logo-sway,
+.me-terraria-logo-breathe {
+  display: inline-flex;
+  align-items: center;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.me-terraria-logo-sway {
+  animation: me-terraria-sway 5.4s ease-in-out infinite;
+  animation-play-state: paused;
+}
+
+.me-terraria-logo-breathe {
+  animation: me-terraria-breathe 3.8s ease-in-out infinite;
+  animation-play-state: paused;
+}
+
+.me-terraria-stage.is-in-view .me-terraria-logo-sway,
+.me-terraria-stage.is-in-view .me-terraria-logo-breathe {
+  animation-play-state: running;
+}
+
+.me-terraria-logo-img {
+  display: block;
+  max-height: clamp(58px, 8vw, 96px);
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.me-terraria-logo-img[hidden],
+.me-terraria-fallback[hidden] {
+  display: none;
+}
+
+@keyframes me-terraria-sway {
+  0%, 100% {
+    transform: rotate(-2.4deg);
+  }
+  50% {
+    transform: rotate(2.4deg);
+  }
+}
+
+@keyframes me-terraria-breathe {
+  0%, 100% {
+    transform: scale(0.975);
+  }
+  50% {
+    transform: scale(1.03);
+  }
+}
+
+/* 5. Undertale — печать текста, пиксельное сердце-отталкиватель и монохромный диалог */
+.me-undertale-stage {
+  position: relative;
+  padding: 18px 0 14px;
+  cursor: default;
+}
+
+.me-undertale-title {
+  display: inline-block;
+}
+
+.me-ut-heart {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ff2b3a;
+  pointer-events: none;
+  opacity: 0.92;
+  will-change: transform;
+  filter: drop-shadow(0 0 6px rgba(255, 43, 58, 0.42));
+}
+
+.me-ut-heart-svg {
+  display: block;
+  transform-origin: center;
+  animation: me-ut-beat 1.12s ease-in-out infinite;
+}
+
+.me-ut-heart.is-tracking .me-ut-heart-svg {
+  animation-duration: 0.48s;
+}
+
+@keyframes me-ut-beat {
+  0%, 100% {
+    transform: scale(1);
+  }
+  18% {
+    transform: scale(1.16);
+  }
+  34% {
+    transform: scale(0.98);
+  }
+  50% {
+    transform: scale(1.1);
+  }
+  68% {
+    transform: scale(1);
+  }
+}
+
+.me-ut-dialogue {
+  margin-top: 6px;
+  min-height: 54px;
+  padding: 15px 18px;
+  border-radius: 6px;
+  border: 1.5px solid var(--ink);
+  background: #08080a;
+  color: #f6f6f9;
+}
+
+[data-theme="light"] .me-ut-dialogue {
+  background: #101014;
+  border-color: #101014;
+}
+
+.me-ut-dialogue-text {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.55;
+  letter-spacing: 0.02em;
+  color: #f6f6f9;
+}
+
+/* 6. Life is Strange — перемотка распадающихся букв удержанием + живая спираль */
+.me-lis-stage {
+  --lis-spiral-stroke: #241d18;
+  --lis-spiral-core: #f3ece2;
+  --lis-spiral-glow: rgba(196, 99, 18, 0.34);
+  position: relative;
+  padding: clamp(22px, 4vh, 38px) 0 18px;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+[data-theme="dark"] .me-lis-stage {
+  --lis-spiral-stroke: #f6efe3;
+  --lis-spiral-core: #14110f;
+  --lis-spiral-glow: rgba(255, 186, 102, 0.56);
+}
+
+.me-lis-row {
+  display: inline-flex;
+  align-items: center;
+  gap: clamp(14px, 2.2vw, 24px);
+  max-width: 100%;
+}
+
+.me-lis-title {
+  display: inline-block;
+  transition: filter 0.2s ease;
+}
+
+.me-lis-stage.is-rewinding .me-lis-title {
+  filter: drop-shadow(0 0 12px rgba(255, 174, 78, 0.34));
+}
+
+.me-lis-spiral {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: clamp(44px, 4.4vw, 56px);
+  height: clamp(44px, 4.4vw, 56px);
+  flex-shrink: 0;
+  will-change: transform;
+  transition: filter 0.24s ease;
+}
+
+.me-lis-spiral-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.me-lis-spiral-trail {
+  stroke: var(--lis-spiral-stroke);
+  stroke-width: 2.05;
+  opacity: 0.24;
+  transition: opacity 0.24s ease;
+}
+
+.me-lis-spiral-active {
+  stroke: var(--lis-spiral-stroke);
+  stroke-width: 2.35;
+  opacity: 0.94;
+}
+
+.me-lis-spiral-marker {
+  fill: var(--lis-spiral-core);
+  stroke: var(--lis-spiral-stroke);
+  stroke-width: 2.15;
+  transition: stroke-width 0.18s ease;
+}
+
+.me-lis-stage.is-rewinding .me-lis-spiral {
+  filter: drop-shadow(0 0 9px var(--lis-spiral-glow));
+}
+
+.me-lis-stage.is-rewinding .me-lis-spiral-trail {
+  opacity: 0.32;
+}
+
+.me-lis-stage.is-rewinding .me-lis-spiral-marker {
+  stroke-width: 2.4;
+}
+
+.me-lis-stage.is-locked .me-lis-spiral {
+  filter: drop-shadow(0 0 5px var(--lis-spiral-glow));
+}
+
+.me-lis-hint {
+  display: block;
+  margin-top: 10px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 400;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  opacity: 0.42;
+  pointer-events: none;
+  transition: opacity 0.3s ease;
+}
+
+@media (hover: hover) {
+  .me-lis-hint {
+    opacity: 0;
+  }
+
+  .me-lis-stage:hover .me-lis-hint:not(.is-hidden):not(.is-dismissed) {
+    opacity: 0.56;
+  }
+}
+
+.me-lis-hint.is-hidden,
+.me-lis-hint.is-dismissed {
+  opacity: 0 !important;
+}
+
+/* Синяя бабочка Морфо внизу главы Life is Strange (без рамок и подписей, 3D rotateY крыльев) */
+.me-morpho {
+  --morpho-blue-core: #2f7ef2;
+  --morpho-blue-mid: #1654c8;
+  --morpho-blue-deep: #0b2d7a;
+  --morpho-edge: #0c1428;
+  --morpho-body: #111622;
+  --morpho-vein: rgba(164, 214, 255, 0.42);
+  --morpho-spec: rgba(196, 232, 255, 0.48);
+  --morpho-shadow: rgba(11, 24, 58, 0.22);
+
+  align-self: flex-end;
+  margin-top: clamp(8px, 1.8vh, 18px);
+  margin-right: clamp(4px, 2vw, 20px);
+  padding: 6px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transform: rotate(-14deg);
+  transform-origin: center center;
+  will-change: transform;
+  overflow: visible;
+}
+
+[data-theme="dark"] .me-morpho {
+  --morpho-blue-core: #4ba3ff;
+  --morpho-blue-mid: #2374f0;
+  --morpho-blue-deep: #1140a3;
+  --morpho-edge: #091020;
+  --morpho-body: #0a0e18;
+  --morpho-vein: rgba(190, 230, 255, 0.46);
+  --morpho-spec: rgba(214, 242, 255, 0.56);
+  --morpho-shadow: rgba(4, 10, 26, 0.48);
+}
+
+.me-morpho:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--morpho-blue-core) 65%, transparent);
+  outline-offset: 4px;
+  border-radius: 999px;
+}
+
+.me-morpho-rig {
+  position: relative;
+  display: block;
+  width: clamp(38px, 3.6vw, 46px);
+  height: clamp(33px, 3.15vw, 40px);
+  perspective: 220px;
+  transform-style: preserve-3d;
+  filter: drop-shadow(0 4px 6px var(--morpho-shadow));
+  overflow: visible;
+}
+
+.me-morpho-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  transform-origin: 50% 50%;
+}
+
+.me-morpho-wing-left {
+  transform: rotateY(16deg);
+  animation: me-morpho-idle-left 6.4s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  animation-play-state: paused;
+  will-change: transform;
+}
+
+.me-morpho-wing-right {
+  transform: rotateY(-16deg);
+  animation: me-morpho-idle-right 6.4s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  animation-play-state: paused;
+  will-change: transform;
+}
+
+.me-morpho.is-in-view .me-morpho-wing-left,
+.me-morpho.is-in-view .me-morpho-wing-right {
+  animation-play-state: running;
+}
+
+/* Спокойное ленивое приоткрытие/складывание раз в ~6.4s */
+@keyframes me-morpho-idle-left {
+  0%, 74%, 100% {
+    transform: rotateY(16deg);
+  }
+  84% {
+    transform: rotateY(56deg);
+  }
+  92% {
+    transform: rotateY(12deg);
+  }
+}
+
+@keyframes me-morpho-idle-right {
+  0%, 74%, 100% {
+    transform: rotateY(-16deg);
+  }
+  84% {
+    transform: rotateY(-56deg);
+  }
+  92% {
+    transform: rotateY(-12deg);
+  }
+}
+
+/* Испуганный лёгкий взлёт-взмах (2–3 быстрых взмаха + приподнятие и смена наклона) */
+.me-morpho.is-fluttering {
+  animation: me-morpho-startle-body 0.9s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.me-morpho.is-fluttering .me-morpho-wing-left {
+  animation: me-morpho-flutter-left 0.9s ease-in-out forwards;
+  animation-play-state: running;
+}
+
+.me-morpho.is-fluttering .me-morpho-wing-right {
+  animation: me-morpho-flutter-right 0.9s ease-in-out forwards;
+  animation-play-state: running;
+}
+
+@keyframes me-morpho-startle-body {
+  0% {
+    transform: translate3d(0, 0, 0) rotate(-14deg);
+  }
+  26% {
+    transform: translate3d(-1px, -4.5px, 0) rotate(-18deg);
+  }
+  58% {
+    transform: translate3d(1px, -3px, 0) rotate(-11deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotate(-14deg);
+  }
+}
+
+@keyframes me-morpho-flutter-left {
+  0% {
+    transform: rotateY(16deg);
+  }
+  14% {
+    transform: rotateY(68deg);
+  }
+  28% {
+    transform: rotateY(10deg);
+  }
+  44% {
+    transform: rotateY(64deg);
+  }
+  60% {
+    transform: rotateY(12deg);
+  }
+  76% {
+    transform: rotateY(50deg);
+  }
+  100% {
+    transform: rotateY(16deg);
+  }
+}
+
+@keyframes me-morpho-flutter-right {
+  0% {
+    transform: rotateY(-16deg);
+  }
+  14% {
+    transform: rotateY(-68deg);
+  }
+  28% {
+    transform: rotateY(-10deg);
+  }
+  44% {
+    transform: rotateY(-64deg);
+  }
+  60% {
+    transform: rotateY(-12deg);
+  }
+  76% {
+    transform: rotateY(-50deg);
+  }
+  100% {
+    transform: rotateY(-16deg);
+  }
+}
+
+/* 7. Eugene Sagaz — живая аудио-волна и курсорная волна по буквам */
+.me-eugene-stage {
+  padding: 12px 0 8px;
+}
+
+.me-eugene-title {
+  display: inline-block;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.me-eugene-title .me-k-char {
+  transform-origin: center 78%;
+}
+
+/* ---------- UNIFIED MEDIA CARDS (спокойный второй план в стиле Photos + стеклянные YouTube-фасады) ---------- */
+.me-media-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+}
+
+.me-media-grid--two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(16px, 2.8vw, 28px);
+  align-items: start;
+}
+
+.me-media-grid--youtube {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.me-photo-card {
+  display: flex;
+  flex-direction: column;
+  padding: 9px 9px 11px;
+  border-radius: 6px;
+  background: var(--photo-frame-bg);
+  border: 1px solid var(--photo-frame-rule);
+  box-shadow: none;
+  color: var(--photo-frame-ink-strong);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+/* Когда WebGL-слой уже отрисовал карточку — DOM остаётся точным hit-target без моргания и двойного рендера */
+.me-photo-card.is-gl-ready,
+.me-yt-glass-card.is-gl-ready {
+  opacity: 0;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.me-yt-glass-card.is-gl-ready:hover {
+  transform: none;
+}
+
+.me-photo-window {
+  position: relative;
+  width: 100%;
+  border-radius: 2px;
+  overflow: hidden;
+  border: 1px solid var(--photo-frame-rule);
+  background: var(--photo-frame-field);
+}
+
+.me-photo-window--quiet {
+  max-height: clamp(148px, 24vh, 240px);
+}
+
+.me-media-grid--two .me-photo-window--quiet {
+  max-height: none;
+}
+
+.me-media-el {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.me-quiet-surface {
+  width: 100%;
+  height: 100%;
+  background:
+    radial-gradient(circle at 24% 30%, color-mix(in srgb, var(--ch-accent) 18%, transparent), transparent 62%),
+    linear-gradient(145deg, color-mix(in srgb, var(--photo-frame-ink-strong) 4%, transparent), color-mix(in srgb, var(--photo-frame-ink-strong) 9%, transparent));
+}
+
+.me-quiet-surface--lis {
+  background:
+    radial-gradient(circle at 72% 24%, rgba(255, 174, 78, 0.28), transparent 58%),
+    linear-gradient(155deg, color-mix(in srgb, #6e3d1d 26%, var(--photo-frame-field)), var(--photo-frame-field));
+}
+
+.me-quiet-surface--eugene {
+  background:
+    radial-gradient(circle at 28% 26%, rgba(255, 188, 98, 0.24), transparent 58%),
+    linear-gradient(155deg, color-mix(in srgb, #6b4324 22%, var(--photo-frame-field)), var(--photo-frame-field));
+}
+
+.me-photo-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px 14px;
+  padding: 9px 2px 0;
+}
+
+.me-photo-caption {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.45;
+  letter-spacing: 0.02em;
+  color: var(--photo-frame-ink);
+  min-width: 0;
+}
+
+.me-photo-stamp {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+  color: var(--photo-frame-ink);
+  opacity: 0.85;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Лёгкие стеклянные YouTube-фасады (в стиле стекла верхней шапки, без eager iframe) */
+.me-yt-glass-card {
+  display: flex;
+  flex-direction: column;
+  padding: 9px;
+  border-radius: 16px;
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: none;
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  color: var(--ink);
+  text-decoration: none;
+  transition:
+    transform 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.22s ease;
+}
+
+@media (hover: hover) {
+  .me-yt-glass-card:hover {
+    transform: translateY(-3px);
+    border-color: color-mix(in srgb, var(--ch-accent) 48%, var(--glass-border));
+  }
+
+  .me-yt-glass-card:hover .me-yt-play-badge {
+    transform: scale(1.08);
+    color: var(--ch-accent);
+  }
+}
+
+.me-yt-glass-card:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--ch-accent) 70%, transparent);
+  outline-offset: 2px;
+}
+
+.me-yt-glass-thumb {
+  position: relative;
+  width: 100%;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--rule);
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.me-yt-glass-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 3px 2px;
+}
+
+.me-yt-glass-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.me-yt-glass-title {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.me-yt-glass-stamp {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-faint);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.me-yt-glass-caption {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.45;
+  letter-spacing: 0.015em;
+  color: var(--ink-soft);
+}
+
+.me-yt-play-badge {
+  position: absolute;
+  right: 9px;
+  bottom: 9px;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--glass-bg);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  border: 1px solid var(--glass-border);
+  box-shadow: none;
+  color: var(--ink);
+  transition: transform 0.2s ease, color 0.2s ease;
+}
+
+/* ---------- BOTTOM-RIGHT GLASS BACK-TO-TOP BUTTON (^ only) ---------- */
+.me-hud {
+  position: fixed;
+  right: max(20px, env(safe-area-inset-right));
+  bottom: max(20px, env(safe-area-inset-bottom));
+  z-index: 18;
+  display: flex;
+  align-items: center;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate3d(0, 14px, 0);
+  transition:
+    opacity 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0.34s;
+}
+
+.me-hud.is-tab-active.is-visible {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0s;
+}
+
+.me-hud-btn {
+  height: 36px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink);
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-top),
+    0 8px 22px var(--glass-shadow);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.me-hud.is-tab-active.is-visible .me-hud-btn {
+  backdrop-filter: blur(22px) saturate(175%);
+  -webkit-backdrop-filter: blur(22px) saturate(175%);
+}
+
+.me-hud-top-btn {
+  width: 36px;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.2s ease, transform 0.16s ease;
+}
+
+.me-hud-top-btn:hover {
+  background: color-mix(in srgb, var(--glass-bg) 72%, var(--glass-pill));
+}
+
+.me-hud-top-btn:active {
+  transform: scale(0.94);
+}
+
+html.is-modal-open .me-hud {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* ---------- RESPONSIVE (ME) ---------- */
+@media (max-width: 959px) {
+  .me-chapter--align-right .me-chapter-inner {
+    margin-left: 0;
+  }
+
+  .me-media-grid--youtube {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 639px) {
+  .section--me {
+    --me-fade-clear: calc(max(16px, env(safe-area-inset-top)) + 46px);
+    --me-fade-solid: calc(max(16px, env(safe-area-inset-top)) + 82px);
+  }
+
+  .me-stage {
+    padding:
+      0
+      max(18px, env(safe-area-inset-right))
+      0
+      max(18px, env(safe-area-inset-left));
+  }
+
+  .me-chapter {
+    padding-top: calc(max(16px, env(safe-area-inset-top)) + 84px);
+    padding-bottom: max(76px, calc(env(safe-area-inset-bottom) + 64px));
+  }
+
+  .me-side-a-stage {
+    gap: 20px;
+  }
+
+  .me-display-title--stepped {
+    font-size: clamp(2.35rem, 10.6vw, 3.85rem);
+  }
+
+  .me-step-line--b {
+    padding-left: clamp(14px, 6vw, 40px);
+  }
+
+  .me-kinetic-title {
+    font-size: clamp(2rem, 9.6vw, 3.35rem);
+  }
+
+  .me-detroit-row {
+    gap: 10px;
+  }
+
+  .me-cyberlife-led {
+    width: 24px;
+    height: 24px;
+  }
+
+  .me-lis-row {
+    gap: 12px;
+  }
+
+  .me-lis-spiral {
+    width: 38px;
+    height: 38px;
+  }
+
+  .me-morpho-rig {
+    width: 34px;
+    height: 30px;
+  }
+
+  .me-media-grid--two,
+  .me-media-grid--youtube {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .me-photo-foot {
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+
+  .me-hud {
+    right: max(14px, env(safe-area-inset-right));
+    bottom: max(14px, env(safe-area-inset-bottom));
+  }
+}
+
+@media (max-height: 500px) and (orientation: landscape) {
+  .section--me {
+    --me-fade-clear: 48px;
+    --me-fade-solid: 78px;
+  }
+
+  .me-chapter {
+    padding-top: 76px;
+    padding-bottom: 56px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .section--me {
+    scroll-behavior: auto;
+  }
+
+  .header-sheen {
+    opacity: 0 !important;
+    transition: none;
+  }
+
+  .nav-btn {
+    transform: none !important;
+    transition: color 0.15s ease, opacity 0.15s ease;
+  }
+
+  .nav-btn > .btn-label.is-bend-pulse {
+    animation: none !important;
+  }
+
+  .me-cyberlife-led,
+  .me-cyberlife-spin-base,
+  .me-cyberlife-spin-boost,
+  .me-terraria-logo-sway,
+  .me-terraria-logo-breathe,
+  .me-ut-heart-svg,
+  .me-morpho,
+  .me-morpho-wing-left,
+  .me-morpho-wing-right {
+    animation: none !important;
+  }
+
+  .me-k-char {
+    transform: none !important;
+  }
+
+  .me-atmosphere-scrim,
+  .me-hud,
+  .me-yt-glass-card,
+  .me-lis-spiral,
+  .me-lis-hint,
+  .me-title-underlined::after {
+    transition: none;
+  }
+
+  .me-lis-spiral {
+    transform: none !important;
   }
 }

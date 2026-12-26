@@ -27,7 +27,7 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     'hero.tagline': 'graphics, engines & low-level web',
     'hero.footLeft': 'Manas University · Bishkek',
 
-    'music.label': '01 // music',
+    'music.label': 'Music',
     'music.title': 'On Rotation',
     'music.shelfAll': 'All',
     'music.gridAria': 'Open track grid',
@@ -36,18 +36,18 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     'music.emptyTitle': 'No tracks in playlist',
     'music.emptyDesc': 'Add .mp3 filenames to assets/music/tracks.json — ID3 tags & covers load automatically.',
 
-    'me.label': '02 // me',
+    'me.label': 'Me',
     'me.title': 'Me',
 
-    'dev.label': '03 // dev',
+    'dev.label': 'Dev',
     'dev.title': 'Dev',
 
-    'photos.label': '04 // photos',
+    'photos.label': 'Photos',
     'photos.title': 'Photos',
     'photos.heroTitle': 'Photos I want to share',
     'photos.closeAria': 'Close photo',
 
-    'contact.label': '05 // end',
+    'contact.label': 'Contact',
     'contact.title': 'Contact',
     'contact.github': 'GitHub',
     'contact.discord': 'Discord',
@@ -101,7 +101,7 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     'hero.tagline': 'графика, движки и низкоуровневый веб',
     'hero.footLeft': 'Университет Манас · Бишкек',
 
-    'music.label': '01 // музыка',
+    'music.label': 'Музыка',
     'music.title': 'В ротации',
     'music.shelfAll': 'Все',
     'music.gridAria': 'Открыть сетку треков',
@@ -110,18 +110,18 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     'music.emptyTitle': 'Плейлист пока пуст',
     'music.emptyDesc': 'Укажи имена .mp3 файлов в assets/music/tracks.json — ID3-теги и обложки подтянутся сами.',
 
-    'me.label': '02 // обо мне',
+    'me.label': 'Обо мне',
     'me.title': 'Обо мне',
 
-    'dev.label': '03 // проекты',
+    'dev.label': 'Проекты',
     'dev.title': 'Проекты',
 
-    'photos.label': '04 // фото',
+    'photos.label': 'Фото',
     'photos.title': 'Фото',
     'photos.heroTitle': 'Фотки, которыми хочу поделиться',
     'photos.closeAria': 'Закрыть фото',
 
-    'contact.label': '05 // финал',
+    'contact.label': 'Контакты',
     'contact.title': 'Контакты',
     'contact.github': 'GitHub',
     'contact.discord': 'Discord',
@@ -176,7 +176,7 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     'hero.tagline': 'grafik, motorlar ve düşük seviye web',
     'hero.footLeft': 'Manas Üniversitesi · Bişkek',
 
-    'music.label': '01 // müzik',
+    'music.label': 'Müzik',
     'music.title': 'Dinlediklerim',
     'music.shelfAll': 'Tümü',
     'music.gridAria': 'Parça ızgarasını aç',
@@ -185,18 +185,18 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     'music.emptyTitle': 'Çalma listesi boş',
     'music.emptyDesc': 'assets/music/tracks.json içine .mp3 dosya adlarını ekle — ID3 etiketleri ve kapaklar otomatik okunur.',
 
-    'me.label': '02 // hakkımda',
+    'me.label': 'Hakkımda',
     'me.title': 'Hakkımda',
 
-    'dev.label': '03 // projeler',
+    'dev.label': 'Projeler',
     'dev.title': 'Projeler',
 
-    'photos.label': '04 // fotoğraflar',
+    'photos.label': 'Fotoğraflar',
     'photos.title': 'Fotoğraflar',
     'photos.heroTitle': 'Paylaşmak istediğim fotoğraflar',
     'photos.closeAria': 'Fotoğrafı kapat',
 
-    'contact.label': '05 // son',
+    'contact.label': 'İletişim',
     'contact.title': 'İletişim',
     'contact.github': 'GitHub',
     'contact.discord': 'Discord',
@@ -260,5 +260,8 @@ export function applyTranslations(lang: Lang): void {
   });
 
   const langBtn = document.getElementById('lang-btn');
-  if (langBtn) langBtn.textContent = lang.toUpperCase();
+  if (langBtn) {
+    const label = langBtn.querySelector<HTMLElement>('.btn-label') ?? langBtn;
+    label.textContent = lang.toUpperCase();
+  }
 }

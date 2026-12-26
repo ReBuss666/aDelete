@@ -287,24 +287,26 @@ const LABEL_WIN_W = 6.34;
 const LABEL_WIN_H = 1.68;
 const LABEL_WIN_CY = HUB_Y;
 
-// ── размеры 3D-футляра с откидной крышкой на левой петле (Jewel Case: 10.88 × 7.0 × 1.82) ──
+// ── размеры 3D-футляра из двух половинок: глубокий задний лоток baseTray + тонкая передняя крышка frontLid на верхней петле ──
 const CASE_W = 10.88;
 const CASE_H = 7.0;
 const CASE_D = 1.82;
 const CASE_WALL = 0.1;
-const CASE_TRAY_D = 0.92;
-const CASE_LID_D = CASE_D - CASE_TRAY_D;
-const LID_HINGE_X = -CASE_W / 2 + 0.06;
-const LID_HINGE_Z = -CASE_D / 2 + CASE_TRAY_D;
-// Лицевая J-card внутри передней откидной крышки
+const CASE_TRAY_D = 1.47; // задний лоток z ∈ [-0.91, +0.56] полностью вмещает кассету
+const CASE_LID_D = CASE_D - CASE_TRAY_D; // тонкая передняя створка z ∈ [+0.59, +0.91]
+const CASSETTE_SEAT_Z = -0.18; // посадка кассеты строго внутри baseTray: [-0.708, +0.361]
+const LID_HINGE_Y = CASE_H / 2 - 0.04; // верхнее длинное ребро стыка baseTray и frontLid
+const LID_HINGE_Z = -CASE_D / 2 + CASE_TRAY_D + 0.02; // +0.58 (с чистым зазором 0.02 от кромки лотка)
+// Лицевая J-card внутри передней откидной створки frontLid
 const JCARD_W = 6.72;
 const JCARD_H = 6.56;
 const JCARD_X = -CASE_W / 2 + 0.18 + JCARD_W / 2;
-const SPINE_D = CASE_D - 0.22;
+const SPINE_D = CASE_TRAY_D - 0.18;
 
 // Фиксированный пул 3D-сущностей (4 cols × (4 видимые + 2 буферные строки) = 24), LRU-кэш и лимит парящих коробок
 const POOL_SIZE = 24;
-const LRU_TEXTURE_LIMIT = 32;
+const LRU_TEXTURE_LIMIT = 48;
+const COVER_CACHE_LIMIT = 256;
 const MAX_FLOATING = 9;
 const VISIBLE_GRID_ROWS = 4;
 
@@ -320,6 +322,29 @@ const SPINE_CANVAS_W = 160;
 const SPINE_CANVAS_H = 768;
 const BACK_CANVAS_W = 512;
 const BACK_CANVAS_H = 320;
+const GRID_CASSETTE_W = 1024;
+const GRID_CASSETTE_H = Math.round((GRID_CASSETTE_W * CH) / CW);
+
+function applyInstancedOpacityShader(mat: THREE.MeshStandardMaterial): void {
+  mat.customProgramCacheKey = () => 'cassette-inst-opacity-v1';
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nattribute float aInstOpacity;\nvarying float vInstOpacity;'
+      )
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\nvInstOpacity = aInstOpacity;'
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vInstOpacity;')
+      .replace(
+        'vec4 diffuseColor = vec4( diffuse, opacity );',
+        'vec4 diffuseColor = vec4( diffuse, opacity * vInstOpacity );'
+      );
+  };
+}
 
 const PAPER = '#f2f0ea';
 const INK = '#111114';
@@ -634,66 +659,81 @@ function buildGeometries(isMobile: boolean): SharedGeometries {
 
   const segment = new THREE.BoxGeometry(1, 0.03, 0.38);
 
-  // ── 3D Jewel Case из 2 частей: чистый задний лоток (без штырьков!) + откидная передняя крышка на левой петле ──
-  const trayRimShape = roundedRectShape(CASE_W - 0.06, CASE_H - 0.06, 0.22);
-  trayRimShape.holes.push(roundedRectPath(CASE_W - 0.24, CASE_H - 0.24, 0.16));
+  // ── 3D Jewel Case из 2 честных половинок: глубокий лоток baseTray (InstancedMesh) + тонкая передняя створка frontLid на верхней петле ──
+  const trayBackWall = new THREE.BoxGeometry(CASE_W - 0.12, CASE_H - 0.12, 0.08);
+  trayBackWall.translate(0, 0, -CASE_D / 2 + 0.04);
+
+  const trayRimShape = roundedRectShape(CASE_W - 0.04, CASE_H - 0.04, 0.22);
+  trayRimShape.holes.push(roundedRectPath(CASE_W - 0.28, CASE_H - 0.28, 0.14));
   const trayRim = new THREE.ExtrudeGeometry(trayRimShape, {
-    depth: CASE_TRAY_D - 0.04,
+    depth: CASE_TRAY_D - 0.08,
     bevelEnabled: !isMobile,
-    bevelThickness: 0.03,
-    bevelSize: 0.03,
+    bevelThickness: 0.025,
+    bevelSize: 0.025,
     bevelSegments: 1,
     curveSegments: isMobile ? 4 : 8,
   });
   trayRim.translate(0, 0, -CASE_D / 2 + 0.03);
 
-  const trayBackWall = new THREE.BoxGeometry(CASE_W - 0.14, CASE_H - 0.14, 0.08);
-  trayBackWall.translate(0, 0, -CASE_D / 2 + 0.04);
-  const caseTray = mergePlain([trayRim, trayBackWall]);
+  // Тонкий чёткий передний кант лотка (z ≈ +0.53..+0.56), подчёркивающий ложемент под открытой крышкой
+  const trayLipShape = roundedRectShape(CASE_W - 0.04, CASE_H - 0.04, 0.22);
+  trayLipShape.holes.push(roundedRectPath(CASE_W - 0.22, CASE_H - 0.22, 0.16));
+  const trayFrontLip = new THREE.ExtrudeGeometry(trayLipShape, {
+    depth: 0.035,
+    bevelEnabled: false,
+    curveSegments: isMobile ? 4 : 8,
+  });
+  trayFrontLip.translate(0, 0, -CASE_D / 2 + CASE_TRAY_D - 0.035);
 
-  const trayOutline = new THREE.BoxGeometry(CASE_W - 0.06, CASE_H - 0.06, CASE_TRAY_D);
+  const caseTray = mergeColored([
+    { geo: trayBackWall, color: 0xbcc2ce },
+    { geo: trayRim, color: 0xd9dee8 },
+    { geo: trayFrontLip, color: 0xffffff },
+  ]);
+
+  const trayOutline = new THREE.BoxGeometry(CASE_W - 0.04, CASE_H - 0.04, CASE_TRAY_D);
   trayOutline.translate(0, 0, -CASE_D / 2 + CASE_TRAY_D / 2);
   const caseTrayEdges = new THREE.EdgesGeometry(trayOutline, 24);
   trayOutline.dispose();
 
-  // Откидная передняя крышка в локальных координатах левой петли (LID_HINGE_X, 0, LID_HINGE_Z)
+  // Тонкая передняя створка frontLid в локальных координатах верхней петли (0, LID_HINGE_Y, LID_HINGE_Z)
   const lidRimShape = roundedRectShape(CASE_W - 0.04, CASE_H - 0.04, 0.22);
   lidRimShape.holes.push(roundedRectPath(CASE_W - 0.22, CASE_H - 0.22, 0.16));
   const lidRim = new THREE.ExtrudeGeometry(lidRimShape, {
-    depth: CASE_LID_D - 0.08,
+    depth: Math.max(0.12, CASE_LID_D - 0.1),
     bevelEnabled: !isMobile,
-    bevelThickness: 0.03,
-    bevelSize: 0.03,
+    bevelThickness: 0.02,
+    bevelSize: 0.02,
     bevelSegments: 1,
     curveSegments: isMobile ? 4 : 8,
   });
-  lidRim.translate(-LID_HINGE_X, 0, 0.02);
+  lidRim.translate(0, -LID_HINGE_Y, 0.03);
 
-  const lidFrontFace = new THREE.BoxGeometry(CASE_W - 0.1, CASE_H - 0.1, 0.08);
-  lidFrontFace.translate(-LID_HINGE_X, 0, CASE_LID_D - 0.04);
+  const lidFrontFace = new THREE.BoxGeometry(CASE_W - 0.1, CASE_H - 0.1, 0.06);
+  lidFrontFace.translate(0, -LID_HINGE_Y, CASE_LID_D - 0.03);
   const caseLid = mergePlain([lidRim, lidFrontFace]);
 
-  const lidOutline = new THREE.BoxGeometry(CASE_W - 0.04, CASE_H - 0.04, CASE_LID_D);
-  lidOutline.translate(-LID_HINGE_X, 0, CASE_LID_D / 2);
+  const lidOutline = new THREE.BoxGeometry(CASE_W - 0.04, CASE_H - 0.04, Math.max(0.16, CASE_LID_D - 0.02));
+  lidOutline.translate(0, -LID_HINGE_Y, CASE_LID_D / 2 + 0.01);
   const caseLidEdges = new THREE.EdgesGeometry(lidOutline, 24);
   lidOutline.dispose();
 
-  // Задняя внутренняя карточка-вкладыш футляра (чистый интерьер лотка)
+  // Задняя внутренняя карточка-вкладыш внутри задней стенки baseTray (z = -0.80)
   const caseBack = new THREE.PlaneGeometry(CASE_W - 0.36, CASE_H - 0.36);
-  caseBack.translate(0, 0, -CASE_D / 2 + CASE_WALL + 0.02);
+  caseBack.translate(0, 0, -CASE_D / 2 + CASE_WALL + 0.01);
 
-  // Лицевая J-card крепится изнутри к откидной передней крышке и открывается вместе с ней
+  // Лицевая J-card крепится изнутри переднего стекла frontLid (в закрытом виде z = +0.58 + 0.21 = +0.79)
   const caseJCard = new THREE.ShapeGeometry(
-    roundedRectShape(JCARD_W, JCARD_H, 0.12, JCARD_X - LID_HINGE_X, 0),
+    roundedRectShape(JCARD_W, JCARD_H, 0.12, JCARD_X, -LID_HINGE_Y),
     isMobile ? 4 : 6
   );
   normalizeUVs(caseJCard);
-  caseJCard.translate(0, 0, CASE_LID_D - CASE_WALL - 0.015);
+  caseJCard.translate(0, 0, CASE_LID_D - 0.12);
 
-  // Боковой 3D-корешок J-card вдоль левой грани лотка
+  // Боковой 3D-корешок внутри левой стенки baseTray
   const caseSpine = new THREE.PlaneGeometry(SPINE_D, JCARD_H);
   caseSpine.rotateY(-Math.PI / 2);
-  caseSpine.translate(-CASE_W / 2 + CASE_WALL + 0.025, 0, 0);
+  caseSpine.translate(-CASE_W / 2 + CASE_WALL + 0.025, 0, -CASE_D / 2 + CASE_TRAY_D / 2);
 
   const geos: SharedGeometries = {
     shell,
@@ -871,26 +911,50 @@ function drawCoverInto(
   ctx.restore();
 }
 
-async function loadCoverBitmap(url: string): Promise<CoverImageSource | null> {
+async function loadCoverBitmap(url: string, resizePx = 384): Promise<CoverImageSource | null> {
   if (!url) return null;
 
   if (typeof createImageBitmap === 'function') {
+    let fetchedBlob: Blob | null = null;
     try {
       const res = await fetch(url);
-      if (res.ok) {
-        const blob = await res.blob();
-        try {
-          return await createImageBitmap(blob, {
-            resizeWidth: 512,
-            resizeHeight: 512,
-            resizeQuality: 'medium',
-          });
-        } catch {
-          return await createImageBitmap(blob);
-        }
-      }
+      if (!res.ok) return null;
+      const ct = res.headers.get('content-type') ?? '';
+      if (ct && !ct.startsWith('image/')) return null;
+      fetchedBlob = await res.blob();
     } catch {
-      /* fallback на HTMLImageElement + decode() */
+      return null;
+    }
+    try {
+      return await createImageBitmap(fetchedBlob, {
+        resizeWidth: resizePx,
+        resizeHeight: resizePx,
+        resizeQuality: 'medium',
+      });
+    } catch {
+      try {
+        return await createImageBitmap(fetchedBlob);
+      } catch {
+        /* fallback на HTMLImageElement + decode() из уже скачанного blob (без повторного GET) */
+        const blobUrl = URL.createObjectURL(fetchedBlob);
+        return new Promise((resolve) => {
+          const img = new Image();
+          img.decoding = 'async';
+          const finish = (result: CoverImageSource | null): void => {
+            URL.revokeObjectURL(blobUrl);
+            resolve(result);
+          };
+          img.onload = () => {
+            if (typeof img.decode === 'function') {
+              void img.decode().then(() => finish(img)).catch(() => finish(img));
+            } else {
+              finish(img);
+            }
+          };
+          img.onerror = () => finish(null);
+          img.src = blobUrl;
+        });
+      }
     }
   }
 
@@ -976,6 +1040,19 @@ export class CassetteScene {
   private readonly packTex: THREE.CanvasTexture;
   private readonly blankCardTex: THREE.DataTexture;
   private readonly sharedMats: SharedMaterials;
+  private readonly gridCassetteCanvas: HTMLCanvasElement;
+  private readonly gridCassetteTex: THREE.CanvasTexture;
+  private readonly gridInstOpacityAttr: THREE.InstancedBufferAttribute;
+  private readonly gridTrayOpacityAttr: THREE.InstancedBufferAttribute;
+  private readonly gridTrayGeo: THREE.BufferGeometry;
+  private readonly gridTrayMat: THREE.MeshStandardMaterial;
+  private readonly gridTrayMesh: THREE.InstancedMesh;
+  private readonly gridCassetteShellGeo: THREE.BufferGeometry;
+  private readonly gridCassetteCoreGeo: THREE.BufferGeometry;
+  private readonly gridCassetteShellMat: THREE.MeshStandardMaterial;
+  private readonly gridCassetteCoreMat: THREE.MeshStandardMaterial;
+  private readonly gridCassetteShellMesh: THREE.InstancedMesh;
+  private readonly gridCassetteCoreMesh: THREE.InstancedMesh;
   private readonly prewarmGroup = new THREE.Group();
   private readonly anisotropy: number;
   private readonly reducedMotion: boolean;
@@ -986,6 +1063,15 @@ export class CassetteScene {
   private readonly texUploadQueue: CachedTrackTextures[] = [];
   private readonly texUploadSet = new Set<CachedTrackTextures>();
   private readonly deferredCoverTracks = new Set<Track>();
+  // Сессионный кэш декодированных обложек (URL -> ImageBitmap/HTMLImageElement | null для 404)
+  private readonly coverCache = new Map<string, CoverImageSource | null>();
+  private readonly coverHighQueue: string[] = [];
+  private readonly coverLowQueue: string[] = [];
+  private readonly coverQueuedSet = new Set<string>();
+  private readonly coverInFlight = new Set<string>();
+  private readonly coverWaiters = new Map<string, Set<CachedTrackTextures>>();
+  private coverPrefetchCursor = 0;
+  private coverIdleTimer = 0;
   private tracks: readonly Track[] = [];
   private filteredIndices: number[] = [];
   private activeTag: string | null = null;
@@ -1148,6 +1234,8 @@ export class CassetteScene {
   private readonly gridQuat = new THREE.Quaternion();
   private readonly tmpEuler = new THREE.Euler();
   private readonly tmpColor = new THREE.Color();
+  private readonly instMat = new THREE.Matrix4();
+  private readonly instScale = new THREE.Vector3();
 
   constructor(options: CassetteSceneOptions) {
     this.host = options.host;
@@ -1205,6 +1293,107 @@ export class CassetteScene {
     this.blankCardTex.needsUpdate = true;
     this.sharedMats = this.buildSharedMaterials();
 
+    // Общая запечённая кассета внутри всех закрытых футляров сетки (2 draw call на всю сетку через InstancedMesh)
+    const instCanvasScale = this.isMobile ? 0.75 : 1;
+    this.gridCassetteCanvas = document.createElement('canvas');
+    this.gridCassetteCanvas.width = Math.round(GRID_CASSETTE_W * instCanvasScale);
+    this.gridCassetteCanvas.height = Math.round(GRID_CASSETTE_H * instCanvasScale);
+    this.gridCassetteTex = makeCanvasTexture(this.gridCassetteCanvas, this.anisotropy, true);
+
+    const opacityBuffer = new Float32Array(POOL_SIZE);
+    opacityBuffer.fill(1);
+    this.gridInstOpacityAttr = new THREE.InstancedBufferAttribute(opacityBuffer, 1);
+    this.gridInstOpacityAttr.setUsage(THREE.DynamicDrawUsage);
+
+    const trayOpacityBuffer = new Float32Array(POOL_SIZE);
+    trayOpacityBuffer.fill(1);
+    this.gridTrayOpacityAttr = new THREE.InstancedBufferAttribute(trayOpacityBuffer, 1);
+    this.gridTrayOpacityAttr.setUsage(THREE.DynamicDrawUsage);
+
+    // Общий задний лоток baseTray для всех видимых футляров (1 draw call на всю сетку)
+    this.gridTrayGeo = this.geo.caseTray.clone();
+    this.gridTrayGeo.setAttribute('aInstOpacity', this.gridTrayOpacityAttr);
+
+    this.gridTrayMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      color: 0xd9d6ce,
+      roughness: 0.24,
+      metalness: 0.04,
+      envMapIntensity: 1.05,
+      transparent: true,
+      opacity: 0.54,
+      depthTest: true,
+      depthWrite: false,
+      side: THREE.FrontSide,
+    });
+    applyInstancedOpacityShader(this.gridTrayMat);
+
+    this.gridTrayMesh = new THREE.InstancedMesh(this.gridTrayGeo, this.gridTrayMat, POOL_SIZE);
+    this.gridTrayMesh.renderOrder = 1.5;
+    this.gridTrayMesh.frustumCulled = false;
+    this.gridTrayMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.gridTrayMesh.count = 0;
+    this.gridTrayMesh.visible = false;
+
+    this.gridCassetteShellGeo = this.geo.shell.clone();
+    this.gridCassetteShellGeo.setAttribute('aInstOpacity', this.gridInstOpacityAttr);
+
+    this.gridCassetteCoreGeo = new THREE.PlaneGeometry(CW, CH);
+    this.gridCassetteCoreGeo.translate(0, 0, CD / 2 + 0.014);
+    this.gridCassetteCoreGeo.setAttribute('aInstOpacity', this.gridInstOpacityAttr);
+
+    this.gridCassetteShellMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.12,
+      metalness: 0.02,
+      envMapIntensity: 1.15,
+      transparent: true,
+      opacity: this.shellOpacity,
+      depthTest: true,
+      depthWrite: false,
+      side: THREE.FrontSide,
+    });
+    applyInstancedOpacityShader(this.gridCassetteShellMat);
+
+    this.gridCassetteCoreMat = new THREE.MeshStandardMaterial({
+      map: this.gridCassetteTex,
+      roughness: 0.48,
+      metalness: 0.05,
+      envMapIntensity: 0.45,
+      transparent: true,
+      opacity: 1,
+      depthTest: true,
+      depthWrite: false,
+      side: THREE.FrontSide,
+    });
+    applyInstancedOpacityShader(this.gridCassetteCoreMat);
+
+    this.gridCassetteShellMesh = new THREE.InstancedMesh(
+      this.gridCassetteShellGeo,
+      this.gridCassetteShellMat,
+      POOL_SIZE
+    );
+    this.gridCassetteShellMesh.renderOrder = 2;
+    this.gridCassetteShellMesh.frustumCulled = false;
+    this.gridCassetteShellMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.gridCassetteShellMesh.count = 0;
+    this.gridCassetteShellMesh.visible = false;
+
+    this.gridCassetteCoreMesh = new THREE.InstancedMesh(
+      this.gridCassetteCoreGeo,
+      this.gridCassetteCoreMat,
+      POOL_SIZE
+    );
+    this.gridCassetteCoreMesh.renderOrder = 2.5;
+    this.gridCassetteCoreMesh.frustumCulled = false;
+    this.gridCassetteCoreMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.gridCassetteCoreMesh.count = 0;
+    this.gridCassetteCoreMesh.visible = false;
+
+    this.drawGridCassetteTexture();
+    this.caseLayer.add(this.gridTrayMesh);
+    this.entityLayer.add(this.gridCassetteShellMesh, this.gridCassetteCoreMesh);
+
     // Держим opaque + transparent варианты текстурированного MeshStandardMaterial закреплёнными в WebGLPrograms
     const pinMeshA = new THREE.Mesh(this.geo.tape, this.sharedMats.pinOpaqueTextured);
     const pinMeshB = new THREE.Mesh(this.geo.tape, this.sharedMats.pinFadeTextured);
@@ -1261,6 +1450,7 @@ export class CassetteScene {
 
     void document.fonts?.ready.then(() => {
       if (this.disposed) return;
+      this.drawGridCassetteTexture();
       this.texCache.forEach((entry) => {
         this.enqueueTextureUpdate(entry, entry.trackIndex === this.activeIndex);
       });
@@ -1419,6 +1609,10 @@ export class CassetteScene {
     sm.caseShellGrid.opacity = this.caseShellOpacity;
     sm.caseEdgesGrid.color.set(dark ? 0xe5e9f5 : 0x20222a);
     sm.caseEdgesGrid.opacity = this.caseEdgeOpacity;
+    this.gridCassetteShellMat.color.set(dark ? 0xd2d6e0 : 0xffffff);
+    this.gridCassetteShellMat.opacity = this.shellOpacity;
+    this.gridTrayMat.color.set(dark ? 0x3a404f : 0xd9d6ce);
+    this.gridTrayMat.opacity = dark ? 0.58 : 0.54;
   }
 
   // ───────────────────────────── публичный API ─────────────────────────────
@@ -1433,6 +1627,7 @@ export class CassetteScene {
       this.filteredIndices = [];
       this.activeTag = null;
       this.pool.forEach((e) => this.unbindSlot(e));
+      this.syncGridCassetteInstances();
       this.lastReconcileKey = '';
       this.syncLoop();
       this.onRackChange?.();
@@ -1509,6 +1704,7 @@ export class CassetteScene {
     this.pool.forEach((e) => {
       if (e.trackIndex >= 0) this.snapEntity(e);
     });
+    this.syncGridCassetteInstances();
     this.initialSnapped = true;
     this.updateHintVisibility();
     this.syncLoop();
@@ -1523,6 +1719,24 @@ export class CassetteScene {
           e.root.visible = true;
           e.caseRoot.visible = true;
         }
+        this.instMat.identity();
+        this.gridTrayMesh.setMatrixAt(0, this.instMat);
+        (this.gridTrayOpacityAttr.array as Float32Array)[0] = 1;
+        this.gridTrayMesh.count = 1;
+        this.gridTrayMesh.visible = true;
+        this.gridTrayMesh.instanceMatrix.needsUpdate = true;
+        this.gridTrayOpacityAttr.needsUpdate = true;
+
+        this.gridCassetteShellMesh.setMatrixAt(0, this.instMat);
+        this.gridCassetteCoreMesh.setMatrixAt(0, this.instMat);
+        (this.gridInstOpacityAttr.array as Float32Array)[0] = 1;
+        this.gridCassetteShellMesh.count = 1;
+        this.gridCassetteCoreMesh.count = 1;
+        this.gridCassetteShellMesh.visible = true;
+        this.gridCassetteCoreMesh.visible = true;
+        this.gridCassetteShellMesh.instanceMatrix.needsUpdate = true;
+        this.gridCassetteCoreMesh.instanceMatrix.needsUpdate = true;
+        this.gridInstOpacityAttr.needsUpdate = true;
         this.renderer.compile(this.scene, this.camera);
       } catch {
         /* прогрев шейдеров не обязателен */
@@ -1532,6 +1746,7 @@ export class CassetteScene {
           e.root.visible = savedRootVis[i] ?? false;
           e.caseRoot.visible = savedCaseVis[i] ?? false;
         });
+        this.syncGridCassetteInstances();
       }
     }
   }
@@ -1631,9 +1846,13 @@ export class CassetteScene {
     if (visible) {
       this.refreshCanvasRect();
       this.updateHintVisibility();
-    } else if (this.motionActive) {
-      this.motionActive = false;
-      this.onMotionChange?.(false);
+      this.scheduleIdleCoverPrefetch();
+    } else {
+      this.cancelIdleCoverPrefetch();
+      if (this.motionActive) {
+        this.motionActive = false;
+        this.onMotionChange?.(false);
+      }
     }
     this.syncLoop();
   }
@@ -1653,6 +1872,7 @@ export class CassetteScene {
     this.caseEdgeOpacity = isDark ? 0.28 : 0.2;
     this.plateOpacity = isDark ? 0.56 : 0.5;
     this.applyThemeToSharedMaterials();
+    this.drawGridCassetteTexture();
     this.pool.forEach((e) => {
       this.applyThemeToEntity(e);
     });
@@ -1796,11 +2016,31 @@ export class CassetteScene {
 
     this.pool.forEach((e) => this.disposeEntity(e));
     this.pool = [];
+    this.cancelIdleCoverPrefetch();
+    this.caseLayer.remove(this.gridTrayMesh);
+    this.gridTrayMesh.dispose();
+    this.gridTrayGeo.dispose();
+    this.gridTrayMat.dispose();
+    this.entityLayer.remove(this.gridCassetteShellMesh, this.gridCassetteCoreMesh);
+    this.gridCassetteShellMesh.dispose();
+    this.gridCassetteCoreMesh.dispose();
+    this.gridCassetteShellGeo.dispose();
+    this.gridCassetteCoreGeo.dispose();
+    this.gridCassetteShellMat.dispose();
+    this.gridCassetteCoreMat.dispose();
+    this.gridCassetteTex.dispose();
     this.texUploadQueue.length = 0;
     this.texUploadSet.clear();
     this.deferredCoverTracks.clear();
+    this.coverHighQueue.length = 0;
+    this.coverLowQueue.length = 0;
+    this.coverQueuedSet.clear();
+    this.coverInFlight.clear();
+    this.coverWaiters.clear();
     this.texCache.forEach((entry) => this.disposeTextureEntry(entry));
     this.texCache.clear();
+    this.coverCache.forEach((img) => closeCoverImage(img));
+    this.coverCache.clear();
     Object.values(this.sharedMats).forEach((m: THREE.Material) => m.dispose());
     Object.values(this.geo).forEach((g: THREE.BufferGeometry) => g.dispose());
     this.baseTapeTex.dispose();
@@ -2228,15 +2468,17 @@ export class CassetteScene {
 
     const caseBackMesh = addToGroup(caseRoot, this.geo.caseBack, mats.caseBack, 1);
     const caseSpineMesh = addToGroup(caseRoot, this.geo.caseSpine, mats.caseSpine, 6);
-    const caseTrayMesh = addToGroup(caseRoot, this.geo.caseTray, sm.caseShellGrid, 7);
+    const caseTrayMesh = addToGroup(caseRoot, this.geo.caseTray, sm.caseShellGrid, 1.5);
+    caseTrayMesh.visible = false;
     const trayEdges = new THREE.LineSegments(this.geo.caseTrayEdges, sm.caseEdgesGrid);
     trayEdges.renderOrder = 8;
     trayEdges.matrixAutoUpdate = false;
     trayEdges.updateMatrix();
+    trayEdges.visible = false;
     caseRoot.add(trayEdges);
 
     const lidPivot = new THREE.Group();
-    lidPivot.position.set(LID_HINGE_X, 0, LID_HINGE_Z);
+    lidPivot.position.set(0, LID_HINGE_Y, LID_HINGE_Z);
     lidPivot.matrixAutoUpdate = false;
     lidPivot.updateMatrix();
     const caseJCardMesh = addToGroup(lidPivot, this.geo.caseJCard, mats.caseJCard, 0);
@@ -2357,13 +2599,13 @@ export class CassetteScene {
     e.lidVel = 0;
     e.lidOpenedWide = false;
     e.lidOpenSfxPlayed = false;
-    e.lidPivot.rotation.y = 0;
+    e.lidPivot.rotation.x = 0;
     e.lidPivot.updateMatrix();
     e.lastLidApplied = 0;
     e.offscreenCulled = true;
     e.closedLod = false;
-    e.caseTrayMesh.visible = true;
-    e.trayEdges.visible = true;
+    e.caseTrayMesh.visible = false;
+    e.trayEdges.visible = false;
     e.caseSpineMesh.visible = true;
     e.lift = 0;
     e.lastLift = -1;
@@ -2401,11 +2643,11 @@ export class CassetteScene {
     else this.texUploadQueue.push(entry);
   }
 
-  private flushOneTextureUpdate(): void {
+  private flushOneTextureUpdate(): boolean {
     const activeSlot = this.findSlotByTrack(this.activeIndex);
     const hoverSlot = this.hoverIndex >= 0 ? this.findSlotByTrack(this.hoverIndex) : undefined;
     if (this.texUploadQueue.length === 0 && !activeSlot?.texEntry?.dirty && !hoverSlot?.texEntry?.dirty) {
-      return;
+      return false;
     }
 
     const activeEntries = this.activeEntriesScratch;
@@ -2424,11 +2666,11 @@ export class CassetteScene {
 
     if (activeSlot?.texEntry?.dirty) {
       consumeEntry(activeSlot.texEntry);
-      return;
+      return true;
     }
     if (hoverSlot?.texEntry?.dirty) {
       consumeEntry(hoverSlot.texEntry);
-      return;
+      return true;
     }
 
     while (this.texUploadQueue.length > 0) {
@@ -2437,15 +2679,16 @@ export class CassetteScene {
       this.texUploadSet.delete(entry);
       if (!entry.dirty || this.texCache.get(entry.key) !== entry || !activeEntries.has(entry)) continue;
       this.redrawTextureEntry(entry);
-      return;
+      return true;
     }
 
     for (const e of this.pool) {
       if (e.trackIndex >= 0 && e.texEntry?.dirty) {
         consumeEntry(e.texEntry);
-        return;
+        return true;
       }
     }
+    return false;
   }
 
   private disposeTextureEntry(entry: CachedTrackTextures): void {
@@ -2453,15 +2696,27 @@ export class CassetteScene {
       const idx = this.texUploadQueue.indexOf(entry);
       if (idx >= 0) this.texUploadQueue.splice(idx, 1);
     }
+    if (entry.coverUrl) {
+      const waiters = this.coverWaiters.get(entry.coverUrl);
+      if (waiters) {
+        waiters.delete(entry);
+        if (waiters.size === 0) this.coverWaiters.delete(entry.coverUrl);
+      }
+    }
     entry.labelTex.dispose();
     entry.jcardTex.dispose();
     entry.spineTex.dispose();
     entry.backTex.dispose();
-    closeCoverImage(entry.coverImage);
+    // ImageBitmap принадлежит сессионному this.coverCache — не закрываем его при вытеснении слота,
+    // чтобы при возврате скроллом обложка отрисовалась за 0 мс без повторного GET и декодирования
     entry.coverImage = null;
   }
 
-  private acquireTrackTextures(track: Track, trackIndex: number, deferCover = false): CachedTrackTextures {
+  private acquireTrackTextures(
+    track: Track,
+    trackIndex: number,
+    coverPriority: 'high' | 'low' = 'high'
+  ): CachedTrackTextures {
     const key = track.src;
     const existing = this.texCache.get(key);
     if (existing) {
@@ -2476,11 +2731,13 @@ export class CassetteScene {
       if (existing.themeDark !== this.isDark) {
         this.enqueueTextureUpdate(existing, trackIndex === this.activeIndex);
       }
-      if (!deferCover) this.syncCachedCover(existing, track);
+      this.syncCachedCover(existing, track, coverPriority);
       return existing;
     }
 
-    const jcardScale = this.isMobile ? 0.5 : 0.67;
+    // Оптимальное разрешение J-card и задника для мгновенного drawImage + texImage2D в GRID
+    const jcardScale = this.isMobile ? 0.45 : 0.6;
+    const backScale = this.isMobile ? 0.4 : 0.5;
     const labelScale = this.isMobile ? 0.5 : 0.75;
     const labelCanvas = document.createElement('canvas');
     labelCanvas.width = Math.round(LABEL_CANVAS_W * labelScale);
@@ -2495,8 +2752,8 @@ export class CassetteScene {
     spineCanvas.height = Math.round(SPINE_CANVAS_H * jcardScale);
 
     const backCanvas = document.createElement('canvas');
-    backCanvas.width = Math.round(BACK_CANVAS_W * jcardScale);
-    backCanvas.height = Math.round(BACK_CANVAS_H * jcardScale);
+    backCanvas.width = Math.round(BACK_CANVAS_W * backScale);
+    backCanvas.height = Math.round(BACK_CANVAS_H * backScale);
 
     const entry: CachedTrackTextures = {
       key,
@@ -2520,7 +2777,7 @@ export class CassetteScene {
 
     this.texCache.set(key, entry);
     this.enqueueTextureUpdate(entry, trackIndex === this.activeIndex);
-    if (!deferCover) this.syncCachedCover(entry, track);
+    this.syncCachedCover(entry, track, coverPriority);
     this.evictTextureCache();
     return entry;
   }
@@ -2540,33 +2797,220 @@ export class CassetteScene {
     }
   }
 
-  private syncCachedCover(entry: CachedTrackTextures, track: Track): void {
-    const url = track.coverSource === 'generated' ? '' : track.cover;
-    if (url === entry.coverUrl) return;
-    entry.coverUrl = url;
-    closeCoverImage(entry.coverImage);
-    entry.coverImage = null;
-    this.enqueueTextureUpdate(entry, entry.trackIndex === this.activeIndex);
-    if (!url) return;
-    void loadCoverBitmap(url).then((img) => {
-      if (this.disposed || this.texCache.get(entry.key) !== entry || entry.coverUrl !== url) {
-        closeCoverImage(img);
-        return;
-      }
-      closeCoverImage(entry.coverImage);
-      entry.coverImage = img;
-      this.enqueueTextureUpdate(entry, entry.trackIndex === this.activeIndex);
-    });
+  private evictCoverCache(): void {
+    if (this.coverCache.size <= COVER_CACHE_LIMIT) return;
+    const pinnedUrls = this.pinnedTexScratch;
+    pinnedUrls.clear();
+    for (const e of this.pool) {
+      if (e.texEntry?.coverUrl) pinnedUrls.add(e.texEntry.coverUrl);
+    }
+    for (const [url, img] of this.coverCache) {
+      if (this.coverCache.size <= COVER_CACHE_LIMIT) break;
+      if (pinnedUrls.has(url)) continue;
+      this.coverCache.delete(url);
+      closeCoverImage(img);
+    }
   }
 
-  private bindSlotTextures(e: Entity, track: Track, trackIndex: number): void {
-    const busy = this.isSceneBusyForTextures();
-    if (busy) {
-      this.deferredCoverTracks.add(track);
-    } else {
-      this.onTrackVisible?.(track);
+  private requestCoverUrl(url: string, priority: 'high' | 'low', waiter?: CachedTrackTextures): void {
+    if (!url || this.disposed) return;
+
+    if (this.coverCache.has(url)) {
+      const cached = this.coverCache.get(url) ?? null;
+      // Обновляем LRU-позицию в сессионном кэше обложек
+      this.coverCache.delete(url);
+      this.coverCache.set(url, cached);
+      if (waiter && waiter.coverUrl === url && waiter.coverImage !== cached) {
+        waiter.coverImage = cached;
+        this.enqueueTextureUpdate(waiter, waiter.trackIndex === this.activeIndex);
+      }
+      return;
     }
-    const entry = this.acquireTrackTextures(track, trackIndex, busy);
+
+    if (waiter) {
+      let set = this.coverWaiters.get(url);
+      if (!set) {
+        set = new Set<CachedTrackTextures>();
+        this.coverWaiters.set(url, set);
+      }
+      set.add(waiter);
+    }
+
+    if (this.coverInFlight.has(url)) return;
+
+    if (this.coverQueuedSet.has(url)) {
+      if (priority === 'high') {
+        const lowIdx = this.coverLowQueue.indexOf(url);
+        if (lowIdx >= 0) {
+          this.coverLowQueue.splice(lowIdx, 1);
+          this.coverHighQueue.push(url);
+        }
+      }
+      return;
+    }
+
+    this.coverQueuedSet.add(url);
+    if (priority === 'high') this.coverHighQueue.push(url);
+    else this.coverLowQueue.push(url);
+    this.pumpCoverQueue();
+  }
+
+  private pumpCoverQueue(): void {
+    if (this.disposed) return;
+    const maxConcurrency = this.isMobile ? 4 : 6;
+    while (this.coverInFlight.size < maxConcurrency) {
+      const url = this.coverHighQueue.shift() ?? this.coverLowQueue.shift();
+      if (!url) break;
+      this.coverQueuedSet.delete(url);
+      if (this.coverCache.has(url) || this.coverInFlight.has(url)) continue;
+      this.coverInFlight.add(url);
+      const resizePx = this.isMobile ? 256 : 384;
+      void loadCoverBitmap(url, resizePx).then((img) => {
+        this.coverInFlight.delete(url);
+        if (this.disposed) {
+          closeCoverImage(img);
+          return;
+        }
+        if (this.coverCache.has(url)) {
+          closeCoverImage(img);
+        } else {
+          this.coverCache.set(url, img);
+          this.evictCoverCache();
+        }
+        const cached = this.coverCache.get(url) ?? null;
+        const waiters = this.coverWaiters.get(url);
+        if (waiters) {
+          this.coverWaiters.delete(url);
+          for (const entry of waiters) {
+            if (this.texCache.get(entry.key) === entry && entry.coverUrl === url) {
+              if (entry.coverImage !== cached) {
+                entry.coverImage = cached;
+                this.enqueueTextureUpdate(entry, entry.trackIndex === this.activeIndex);
+              }
+            }
+          }
+        }
+        this.pumpCoverQueue();
+        if (this.coverHighQueue.length === 0 && this.coverLowQueue.length === 0 && this.coverInFlight.size === 0) {
+          this.scheduleIdleCoverPrefetch();
+        }
+      });
+    }
+  }
+
+  private prefetchNeighborCovers(topVisibleRow: number, cols: number, rows: number): void {
+    const fLen = this.filteredIndices.length;
+    if (fLen === 0) return;
+
+    const visStart = Math.max(0, topVisibleRow * cols);
+    const visEnd = Math.min(fLen, (topVisibleRow + VISIBLE_GRID_ROWS) * cols);
+
+    // 1) Высокий приоритет — все видимые строки вьюпорта
+    for (let r = visStart; r < visEnd; r++) {
+      const idx = this.filteredIndices[r];
+      const tr = idx !== undefined ? this.tracks[idx] : undefined;
+      if (tr && tr.coverSource !== 'generated' && tr.cover) {
+        this.requestCoverUrl(tr.cover, 'high');
+      }
+    }
+
+    // 2) Фоновый prefetch на 2 ряда выше и 2 ряда ниже вьюпорта
+    const preStartRow = Math.max(0, topVisibleRow - 2);
+    const preEndRow = Math.min(rows, topVisibleRow + VISIBLE_GRID_ROWS + 2);
+    const preStart = preStartRow * cols;
+    const preEnd = Math.min(fLen, preEndRow * cols);
+    for (let r = preStart; r < preEnd; r++) {
+      if (r >= visStart && r < visEnd) continue;
+      const idx = this.filteredIndices[r];
+      const tr = idx !== undefined ? this.tracks[idx] : undefined;
+      if (tr && tr.coverSource !== 'generated' && tr.cover) {
+        this.requestCoverUrl(tr.cover, 'low');
+      }
+    }
+
+    this.scheduleIdleCoverPrefetch();
+  }
+
+  private cancelIdleCoverPrefetch(): void {
+    if (this.coverIdleTimer !== 0) {
+      window.clearTimeout(this.coverIdleTimer);
+      this.coverIdleTimer = 0;
+    }
+  }
+
+  private scheduleIdleCoverPrefetch(): void {
+    if (this.disposed || !this.visible || this.tracks.length === 0) return;
+    if (this.coverIdleTimer !== 0) return;
+    if (this.coverHighQueue.length > 0 || this.coverLowQueue.length > 0) return;
+
+    this.coverIdleTimer = window.setTimeout(() => {
+      this.coverIdleTimer = 0;
+      if (this.disposed || !this.visible) return;
+      if (this.isStowFrozen() || this.coverHighQueue.length > 0 || this.coverLowQueue.length > 0) {
+        this.scheduleIdleCoverPrefetch();
+        return;
+      }
+      const n = this.tracks.length;
+      let queued = 0;
+      let checked = 0;
+      while (checked < n && queued < 2) {
+        const idx = this.coverPrefetchCursor % n;
+        this.coverPrefetchCursor = (idx + 1) % n;
+        checked++;
+        const tr = this.tracks[idx];
+        if (!tr || tr.coverSource === 'generated' || !tr.cover) continue;
+        if (this.coverCache.has(tr.cover) || this.coverInFlight.has(tr.cover) || this.coverQueuedSet.has(tr.cover)) {
+          continue;
+        }
+        this.requestCoverUrl(tr.cover, 'low');
+        queued++;
+      }
+    }, 110);
+  }
+
+  private syncCachedCover(
+    entry: CachedTrackTextures,
+    track: Track,
+    priority: 'high' | 'low' = 'high'
+  ): void {
+    const url = track.coverSource === 'generated' ? '' : track.cover;
+    if (url === entry.coverUrl) {
+      if (url && !entry.coverImage && !this.coverCache.has(url)) {
+        this.requestCoverUrl(url, priority, entry);
+      }
+      return;
+    }
+    if (entry.coverUrl) {
+      const prevWaiters = this.coverWaiters.get(entry.coverUrl);
+      if (prevWaiters) {
+        prevWaiters.delete(entry);
+        if (prevWaiters.size === 0) this.coverWaiters.delete(entry.coverUrl);
+      }
+    }
+    entry.coverUrl = url;
+    entry.coverImage = null;
+    if (!url) {
+      this.enqueueTextureUpdate(entry, entry.trackIndex === this.activeIndex);
+      return;
+    }
+    if (this.coverCache.has(url)) {
+      entry.coverImage = this.coverCache.get(url) ?? null;
+      this.enqueueTextureUpdate(entry, entry.trackIndex === this.activeIndex);
+      return;
+    }
+    this.enqueueTextureUpdate(entry, entry.trackIndex === this.activeIndex);
+    this.requestCoverUrl(url, priority, entry);
+  }
+
+  private bindSlotTextures(e: Entity, track: Track, trackIndex: number, priority: 'high' | 'low' = 'high'): void {
+    if (!track.metaReady) {
+      if (this.isStowFrozen()) {
+        this.deferredCoverTracks.add(track);
+      } else {
+        this.onTrackVisible?.(track);
+      }
+    }
+    const entry = this.acquireTrackTextures(track, trackIndex, priority);
     if (trackIndex === this.activeIndex && !entry.labelTex.generateMipmaps) {
       entry.labelTex.generateMipmaps = true;
       entry.labelTex.minFilter = THREE.LinearMipmapLinearFilter;
@@ -2757,9 +3201,11 @@ export class CassetteScene {
       slot.lastLift = -1;
       slot.lastOpacity = -1;
       slot.lastCaseOpacity = -1;
-      this.bindSlotTextures(slot, track, trackIdx);
-
       const slotRow = rank >= 0 ? Math.floor(rank / cols) : -1;
+      const isVisibleRow =
+        this.state !== 'GRID' || (slotRow >= topVisibleRow && slotRow <= lastVisibleRow);
+      this.bindSlotTextures(slot, track, trackIdx, isVisibleRow ? 'high' : 'low');
+
       const isOffscreenGridBuffer =
         this.state === 'GRID' && slotRow >= 0 && (slotRow < topVisibleRow - 1 || slotRow > lastVisibleRow + 1);
       if (!this.initialSnapped || isOffscreenGridBuffer) {
@@ -2774,13 +3220,13 @@ export class CassetteScene {
         slot.lidVel = 0;
         slot.lidOpenedWide = false;
         slot.lidOpenSfxPlayed = false;
-        slot.lidPivot.rotation.y = 0;
+        slot.lidPivot.rotation.x = 0;
         slot.lidPivot.updateMatrix();
         slot.lastLidApplied = 0;
         slot.offscreenCulled = false;
         slot.closedLod = false;
-        slot.caseTrayMesh.visible = true;
-        slot.trayEdges.visible = true;
+        slot.caseTrayMesh.visible = false;
+        slot.trayEdges.visible = false;
         slot.caseSpineMesh.visible = true;
         slot.caseRole = this.caseRoleFor();
         slot.pendingCaseRole = slot.caseRole;
@@ -2836,6 +3282,7 @@ export class CassetteScene {
     }
 
     this.evictTextureCache();
+    this.prefetchNeighborCovers(topVisibleRow, cols, rows);
   }
 
   private drawDetailTextures(entry: CachedTrackTextures): void {
@@ -2862,11 +3309,352 @@ export class CassetteScene {
       entry.jcardTex.needsUpdate = true;
       entry.backTex.needsUpdate = true;
     }
-    const needDetailsNow =
-      this.state !== 'GRID' || entry.trackIndex === this.activeIndex || this.hoverIndex === entry.trackIndex;
+    const needDetailsNow = this.state !== 'GRID' || entry.trackIndex === this.activeIndex;
     if (entry.detailDirty && needDetailsNow) {
       this.drawDetailTextures(entry);
     }
+  }
+
+  /**
+   * Запечённая общая текстура кассеты (корпус-наклейка A-Side, обе катушки с 6 зубцами и намоткой,
+   * направляющие ролики, лента, нижняя трапеция головки и 5 металлических винтов) для InstancedMesh в GRID/PAUSED.
+   * Пропорции и палитра строго совпадают с живой 3D-кассетой в деке (Dark / Light).
+   */
+  private drawGridCassetteTexture(): void {
+    const ctx = this.gridCassetteCanvas.getContext('2d');
+    if (!ctx) return;
+
+    const W = GRID_CASSETTE_W;
+    const H = GRID_CASSETTE_H;
+    const dark = this.isDark;
+    const toX = (wx: number): number => ((wx + CW / 2) / CW) * W;
+    const toY = (wy: number): number => ((CH / 2 - wy) / CH) * H;
+    const toS = (ws: number): number => (ws / CW) * W;
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.gridCassetteCanvas.width, this.gridCassetteCanvas.height);
+    ctx.save();
+    ctx.scale(this.gridCassetteCanvas.width / W, this.gridCassetteCanvas.height / H);
+
+    // Клип по внешнему скруглённому контуру кассеты; углы вокруг наклейки остаются прозрачными,
+    // чтобы сквозь 3D-оболочку gridCassetteShellMesh просвечивал реальный caseBack
+    roundRectPath(ctx, 0, 0, W, H, toS(0.32));
+    ctx.clip();
+
+    // 1) Бобины с магнитной лентой (p = 0: левая полная, правая стартовая — 1-в-1 с неактивной кассетой)
+    const rL = PACK_MAX_R;
+    const rR = PACK_MIN_R;
+    const drawPack = (cxW: number, cyW: number, radiusW: number, seed: number): void => {
+      const cx = toX(cxW);
+      const cy = toY(cyW);
+      const r = toS(radiusW);
+      const rnd = mulberry32(seed);
+
+      ctx.save();
+      ctx.fillStyle = '#2a1a12';
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      const minRing = toS(0.54);
+      for (let rr = r - 1; rr > minRing; rr -= 2.2) {
+        const l = 12 + rnd() * 10;
+        ctx.strokeStyle = `hsl(22, 38%, ${l}%)`;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.35)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    };
+    drawPack(-HUB_X, HUB_Y, rL, 7);
+    drawPack(HUB_X, HUB_Y, rR, 13);
+
+    // 2) Внутренние отрезки ленты, нижняя магнитная лента, направляющие ролики и прижимная подушечка
+    const drawTapeSeg = (cx: number, cy: number, r: number, px: number, py: number, left: boolean): void => {
+      const [tx, ty] = tangentPoint(cx, cy, r, px, py, left);
+      ctx.save();
+      ctx.strokeStyle = '#2b1b13';
+      ctx.lineWidth = Math.max(2, toS(0.055));
+      ctx.beginPath();
+      ctx.moveTo(toX(tx), toY(ty));
+      ctx.lineTo(toX(px), toY(py));
+      ctx.stroke();
+      ctx.restore();
+    };
+    drawTapeSeg(-HUB_X, HUB_Y, rL, -ROLLER_X - ROLLER_R * 0.6, ROLLER_Y, true);
+    drawTapeSeg(HUB_X, HUB_Y, rR, ROLLER_X + ROLLER_R * 0.6, ROLLER_Y, false);
+
+    // Горизонтальная лента снизу
+    const stripX = toX(-TAPE_STRIP_W / 2);
+    const stripY = toY(ROLLER_Y - ROLLER_R - 0.02 + 0.07);
+    const stripW = toS(TAPE_STRIP_W);
+    const stripH = toS(0.14);
+    ctx.fillStyle = '#2b1b13';
+    ctx.fillRect(stripX, stripY, stripW, stripH);
+    for (let x = stripX; x < stripX + stripW; x += 20) {
+      ctx.fillStyle = 'rgba(255, 210, 170, 0.16)';
+      ctx.fillRect(x, stripY, 2, stripH);
+    }
+
+    // Прижимная подушечка и пружинка снизу по центру
+    ctx.fillStyle = dark ? '#9a9fa8' : '#b8bcc4';
+    ctx.fillRect(toX(-0.65), toY(-2.74 + 0.0175), toS(1.3), toS(0.035));
+    ctx.fillStyle = dark ? '#b8ac94' : '#d9ccb0';
+    ctx.fillRect(toX(-0.45), toY(-2.84 + 0.06), toS(0.9), toS(0.12));
+
+    // Направляющие белые ролики и металлические штифты
+    for (const rx of [-ROLLER_X, ROLLER_X]) {
+      const cx = toX(rx);
+      const cy = toY(ROLLER_Y);
+      const rr = toS(ROLLER_R);
+      const grad = ctx.createRadialGradient(cx - rr * 0.25, cy - rr * 0.25, rr * 0.1, cx, cy, rr);
+      grad.addColorStop(0, dark ? '#dfe2e8' : '#ffffff');
+      grad.addColorStop(1, dark ? '#9ca0aa' : '#d6d8de');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(20, 22, 28, 0.45)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, rr * 0.32, 0, Math.PI * 2);
+      ctx.fill();
+
+      const px = toX(rx * 0.72);
+      const py = toY(ROLLER_Y - 0.12);
+      ctx.fillStyle = dark ? '#7e838e' : '#9a9ea8';
+      ctx.beginPath();
+      ctx.arc(px, py, toS(0.09), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 3) Белые хабы катушек с 6 зубцами (точная копия геометрии hub)
+    const drawHub = (cxW: number, cyW: number, rot: number): void => {
+      const cx = toX(cxW);
+      const cy = toY(cyW);
+      const outerR = toS(0.56);
+      const steps = 36;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(rot);
+
+      // Тёмная шахта центрального отверстия за зубцами
+      ctx.fillStyle = dark ? 'rgba(10, 11, 16, 0.78)' : 'rgba(28, 30, 36, 0.42)';
+      ctx.beginPath();
+      ctx.arc(0, 0, toS(0.39), 0, Math.PI * 2);
+      ctx.fill();
+
+      // Кольцо хаба с 6 внутренними зубцами (evenodd)
+      ctx.beginPath();
+      ctx.arc(0, 0, outerR, 0, Math.PI * 2, false);
+      for (let k = 0; k <= steps; k++) {
+        const a = (k / steps) * Math.PI * 2;
+        const r = toS(k % 6 < 2 ? 0.26 : 0.36);
+        const hx = Math.cos(a) * r;
+        const hy = Math.sin(a) * r;
+        if (k === 0) ctx.moveTo(hx, hy);
+        else ctx.lineTo(hx, hy);
+      }
+      ctx.closePath();
+
+      const hubGrad = ctx.createLinearGradient(-outerR, -outerR, outerR, outerR);
+      if (dark) {
+        hubGrad.addColorStop(0, '#eef0f5');
+        hubGrad.addColorStop(0.55, '#d5d8e0');
+        hubGrad.addColorStop(1, '#aeb3be');
+      } else {
+        hubGrad.addColorStop(0, '#ffffff');
+        hubGrad.addColorStop(0.55, '#f4f4f7');
+        hubGrad.addColorStop(1, '#d6d8df');
+      }
+      ctx.fillStyle = hubGrad;
+      ctx.fill('evenodd');
+
+      // Контур ободка хаба
+      ctx.strokeStyle = dark ? 'rgba(0, 0, 0, 0.26)' : 'rgba(0, 0, 0, 0.16)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, outerR - 1, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.restore();
+    };
+    drawHub(-HUB_X, HUB_Y, 0.25);
+    drawHub(HUB_X, HUB_Y, 0.65);
+
+    // 4) Лёгкая глубина и блик прозрачного окошка над катушками
+    const winX = toX(-LABEL_WIN_W / 2);
+    const winY = toY(LABEL_WIN_CY + LABEL_WIN_H / 2);
+    const winW = toS(LABEL_WIN_W);
+    const winH = toS(LABEL_WIN_H);
+    ctx.save();
+    roundRectPath(ctx, winX, winY, winW, winH, winH / 2);
+    ctx.clip();
+    const winSheen = ctx.createLinearGradient(winX, winY, winX + winW * 0.45, winY + winH);
+    winSheen.addColorStop(0, dark ? 'rgba(0, 0, 0, 0.28)' : 'rgba(0, 0, 0, 0.12)');
+    winSheen.addColorStop(0.28, 'rgba(255, 255, 255, 0.05)');
+    winSheen.addColorStop(0.55, 'rgba(255, 255, 255, 0.0)');
+    winSheen.addColorStop(1, dark ? 'rgba(0, 0, 0, 0.22)' : 'rgba(0, 0, 0, 0.08)');
+    ctx.fillStyle = winSheen;
+    ctx.fillRect(winX, winY, winW, winH);
+    ctx.restore();
+
+    // 5) Нижняя трапеция головки (plate)
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(toX(-3.9), toY(-3.02));
+    ctx.lineTo(toX(3.9), toY(-3.02));
+    ctx.lineTo(toX(3.2), toY(-1.72));
+    ctx.lineTo(toX(-3.2), toY(-1.72));
+    ctx.closePath();
+    ctx.fillStyle = dark ? 'rgba(38, 40, 48, 0.58)' : 'rgba(240, 240, 243, 0.52)';
+    ctx.fill();
+    ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(17, 17, 20, 0.12)';
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+    ctx.restore();
+
+    // 6) Наклейка A-Side с физическим пилюлеобразным вырезом окна (1-в-1 с drawLabel)
+    const lblX = toX(-LABEL_W / 2);
+    const lblY = toY(LABEL_CY + LABEL_H / 2);
+    const lblW = toS(LABEL_W);
+    const lblH = toS(LABEL_H);
+    const lblR = toS(0.22);
+
+    const paperBg = dark ? '#18191e' : PAPER;
+    const mutedInk = dark ? 'rgba(243, 243, 246, 0.56)' : 'rgba(17, 17, 20, 0.58)';
+
+    ctx.save();
+    // Путь наклейки с вырезом центрального окна (evenodd)
+    ctx.beginPath();
+    const addRoundedSubpath = (x: number, y: number, w: number, h: number, r: number): void => {
+      const rr = Math.min(r, w / 2, h / 2);
+      ctx.moveTo(x + rr, y);
+      ctx.arcTo(x + w, y, x + w, y + h, rr);
+      ctx.arcTo(x + w, y + h, x, y + h, rr);
+      ctx.arcTo(x, y + h, x, y, rr);
+      ctx.arcTo(x, y, x + w, y, rr);
+      ctx.closePath();
+    };
+    addRoundedSubpath(lblX, lblY, lblW, lblH, lblR);
+    addRoundedSubpath(winX, winY, winW, winH, winH / 2);
+    ctx.clip('evenodd');
+
+    ctx.fillStyle = paperBg;
+    ctx.fillRect(lblX, lblY, lblW, lblH);
+
+    // Ободок окна наклейки
+    ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(0, 0, 0, 0.14)';
+    ctx.lineWidth = 2.8;
+    roundRectPath(ctx, winX - 3.5, winY - 3.5, winW + 7, winH + 7, (winH + 7) / 2);
+    ctx.stroke();
+
+    // Верхняя зона наклейки: аккуратная типографика слева/по центру (видна при приоткрытии крышки на ховере) + красная точка и C-60 справа
+    const padX = lblW * (34 / LABEL_CANVAS_W);
+    const topBandH = winY - lblY;
+    const ruleY = lblY + topBandH * 0.56;
+    ctx.fillStyle = dark ? 'rgba(243, 243, 246, 0.14)' : 'rgba(17, 17, 20, 0.12)';
+    ctx.fillRect(lblX + padX, ruleY, lblW - padX * 2 - 78, 1.5);
+
+    ctx.fillStyle = dark ? 'rgba(243, 243, 246, 0.72)' : 'rgba(17, 17, 20, 0.72)';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '600 18px "Bricolage Grotesque", system-ui, sans-serif';
+    ctx.fillText('aDELETE ARCHIVE', lblX + padX, lblY + topBandH * 0.44);
+
+    ctx.fillStyle = mutedInk;
+    ctx.font = '400 13px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillText('TYPE II · HIGH BIAS · STEREO', lblX + padX, lblY + topBandH * 0.8);
+
+    ctx.fillStyle = SIGNAL_RED;
+    ctx.beginPath();
+    ctx.arc(lblX + lblW - padX - 8, lblY + topBandH * 0.36, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = mutedInk;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '400 15px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillText('C-60', lblX + lblW - padX, lblY + topBandH * 0.76);
+    ctx.textAlign = 'left';
+
+    // Нижняя полоса наклейки: шкала ленты и техмаркировка (точная пропорция drawLabel)
+    const botBandY = winY + winH;
+    const botBandH = lblY + lblH - botBandY;
+    const rulerW = lblW * 0.54;
+    const rulerX = lblX + (lblW - rulerW) / 2;
+    const rulerY = botBandY + botBandH * 0.38;
+    ctx.fillStyle = mutedInk;
+    for (let i = 0; i <= 40; i++) {
+      const rx = rulerX + (i * rulerW) / 40;
+      const major = i % 10 === 0;
+      const hTick = major ? 13 : 7;
+      ctx.fillRect(rx - 0.9, rulerY - hTick, 1.8, hTick);
+    }
+
+    ctx.font = '400 14px "JetBrains Mono", ui-monospace, monospace';
+    const footY = botBandY + botBandH - 18;
+    ctx.fillText('SIDE A · C-60', lblX + padX, footY);
+    ctx.textAlign = 'center';
+    ctx.fillText('100          50          0', lblX + lblW / 2, footY);
+    ctx.textAlign = 'right';
+    ctx.fillText('CrO₂ · 70µs', lblX + lblW - padX, footY);
+    ctx.textAlign = 'left';
+    ctx.restore();
+
+    // Тонкая кромка наклейки
+    ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(17, 17, 20, 0.08)';
+    ctx.lineWidth = 1.6;
+    roundRectPath(ctx, lblX, lblY, lblW, lblH, lblR);
+    ctx.stroke();
+
+    // 7) 5 металлических винтов со шлицем '+' (4 угловых + нижний центральный)
+    const screwSpots: Array<[number, number]> = [
+      [-4.52, 2.72],
+      [4.52, 2.72],
+      [-4.52, -2.72],
+      [4.52, -2.72],
+      [0, -2.42],
+    ];
+    const screwR = toS(0.18);
+    const slotLen = toS(0.24);
+    const slotW = Math.max(2, toS(0.044));
+    for (const [sxW, syW] of screwSpots) {
+      const sx = toX(sxW);
+      const sy = toY(syW);
+      const grad = ctx.createRadialGradient(sx - screwR * 0.3, sy - screwR * 0.3, screwR * 0.1, sx, sy, screwR);
+      if (dark) {
+        grad.addColorStop(0, '#cfd3dc');
+        grad.addColorStop(0.65, '#9ea3ae');
+        grad.addColorStop(1, '#686c76');
+      } else {
+        grad.addColorStop(0, '#eff1f5');
+        grad.addColorStop(0.65, '#c2c6ce');
+        grad.addColorStop(1, '#8c9099');
+      }
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(sx, sy, screwR, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.34)';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      ctx.fillStyle = '#26282e';
+      ctx.fillRect(sx - slotLen / 2, sy - slotW / 2, slotLen, slotW);
+      ctx.fillRect(sx - slotW / 2, sy - slotLen / 2, slotW, slotLen);
+    }
+
+    ctx.restore();
+    this.gridCassetteTex.needsUpdate = true;
   }
 
   /**
@@ -3156,13 +3944,13 @@ export class CassetteScene {
     e.lidVel = 0;
     e.lidOpenedWide = false;
     e.lidOpenSfxPlayed = false;
-    e.lidPivot.rotation.y = 0;
+    e.lidPivot.rotation.x = 0;
     e.lidPivot.updateMatrix();
     e.lastLidApplied = 0;
     e.offscreenCulled = false;
     e.closedLod = false;
-    e.caseTrayMesh.visible = true;
-    e.trayEdges.visible = true;
+    e.caseTrayMesh.visible = false;
+    e.trayEdges.visible = false;
     e.caseSpineMesh.visible = true;
     e.caseRole = this.caseRoleFor();
     e.pendingCaseRole = e.caseRole;
@@ -3357,18 +4145,21 @@ export class CassetteScene {
     this.reconcilePool(false);
     if (this.hoverDirty) this.updateHover();
 
-    // Во время stow или быстрого скролла GRID откладываем загрузку текстур и HEAD-пробы до замедления
-    if (!this.isSceneBusyForTextures()) {
+    // Во время stow не грузим GPU аплоадами; при обычном скролле GRID плавно заливаем 1 готовую J-card за кадр,
+    // а в покое — до 3 готовых карточек за кадр для мгновенного появления обложек
+    if (!this.isStowFrozen()) {
       if (this.deferredCoverTracks.size > 0) {
         for (const track of this.deferredCoverTracks) {
-          this.onTrackVisible?.(track);
+          if (!track.metaReady) this.onTrackVisible?.(track);
           const entry = this.texCache.get(track.src);
-          if (entry) this.syncCachedCover(entry, track);
+          if (entry) this.syncCachedCover(entry, track, 'high');
         }
         this.deferredCoverTracks.clear();
       }
-      // Очередь загрузки текстур: не более 1 кассеты за кадр rAF, чтобы GPU не ловил пиковую нагрузку
-      this.flushOneTextureUpdate();
+      const flushBudget = this.isSceneBusyForTextures() ? 1 : 3;
+      for (let i = 0; i < flushBudget; i++) {
+        if (!this.flushOneTextureUpdate()) break;
+      }
     }
 
     // Упругий «кивок» кассеты при скипе трека (~260мс) и наклон при скраббинге прогресс-бара
@@ -3424,6 +4215,7 @@ export class CassetteScene {
         }
       }
     }
+    this.syncGridCassetteInstances();
     this.syncMotionState(hasFlight, hasUnsettledGrid);
 
     this.updateCaption();
@@ -3676,8 +4468,9 @@ export class CassetteScene {
       return this.casTargetOut;
     }
 
-    // Внутри своей коробочки
-    this.tmpPos.copy(e.casePos);
+    // Внутри заднего лотка baseTray (строго утоплена по Z за передней крышкой frontLid)
+    this.caseForward.set(0, 0, 1).applyQuaternion(e.caseQuat);
+    this.tmpPos.copy(e.casePos).addScaledVector(this.caseForward, CASSETTE_SEAT_Z * e.caseScale);
     this.tmpQuat.copy(e.caseQuat);
     this.casTargetOut.scale = e.caseScale * 0.96;
     this.casTargetOut.opacity = e.caseOpacity;
@@ -3803,15 +4596,15 @@ export class CassetteScene {
       this.onCassetteRoleChanged(e, prev);
     }
 
-    // 3) Упругая пружина откидной передней крышки футляра (вращение вперёд по +Z вокруг левой петли)
+    // 3) Упругая пружина передней створки frontLid (откидывается наружу к камере в +Z вокруг верхней петли)
     let lidTarget = 0;
     if (e.flightMode === 'eject') {
       lidTarget = e.flightT < 0.54 ? 1.24 : 0;
     } else if (e.flightMode === 'stow') {
       lidTarget = e.flightT < 0.88 ? 1.22 : 0;
     } else if (e.lift > 0.01 && e.role === 'inCase') {
-      // При наведении крышка слегка приоткрывается, а кассета чуть выезжает (выпадает только при клике)
-      lidTarget = e.lift * 0.24;
+      // При наведении frontLid плавно откидывается наружу на ~20.6° вокруг верхней петли, открывая кассету в baseTray
+      lidTarget = e.lift * 0.36;
     }
     if (lidTarget > 0 || e.lidAngle > 0 || Math.abs(e.lidVel) > 0.0001) {
       const prevLidAngle = e.lidAngle;
@@ -3830,7 +4623,7 @@ export class CassetteScene {
           this.audio.playSfx('case-open', inForeground ? 0.8 : 0.28);
         }
       }
-      if (e.lidAngle > 0.35) {
+      if (e.lidAngle > 0.58) {
         e.lidOpenedWide = true;
       }
       if (lidTarget === 0 && rawNextLid <= 0.015) {
@@ -3849,7 +4642,7 @@ export class CassetteScene {
       }
       if (Math.abs(e.lidAngle - e.lastLidApplied) > 1e-4) {
         e.lastLidApplied = e.lidAngle;
-        e.lidPivot.rotation.y = -e.lidAngle;
+        e.lidPivot.rotation.x = -e.lidAngle;
         e.lidPivot.updateMatrix();
       }
     }
@@ -3869,9 +4662,10 @@ export class CassetteScene {
       this.gatePos.y += 0.22 * e.caseScale;
 
       if (u <= 0.26) {
-        // Фаза А: чистый выезд вперёд по +Z из лотка при раскрытой крышке
+        // Фаза А: чистый выезд вперёд по +Z из лотка baseTray при раскрытой створке frontLid
         const s1 = easeOutCubic(u / 0.26);
-        e.pos.lerpVectors(e.casePos, this.gatePos, s1);
+        this.arcPosA.copy(e.casePos).addScaledVector(this.caseForward, CASSETTE_SEAT_Z * e.caseScale);
+        e.pos.lerpVectors(this.arcPosA, this.gatePos, s1);
         this.tmpEuler.set(-0.11 * s1, 0.08 * s1, 0, 'XYZ');
         this.bankQuat.setFromEuler(this.tmpEuler);
         e.quat.copy(e.caseQuat).multiply(this.bankQuat);
@@ -3931,11 +4725,11 @@ export class CassetteScene {
         e.quat.copy(this.arcQuat).multiply(this.bankQuat);
         e.scale = THREE.MathUtils.lerp(e.flightFromScale, e.caseScale * 0.98, s1);
       } else {
-        // Фаза Б: чёткая посадка спереди (+Z -> 0) внутрь лотка без провала за заднюю стенку
+        // Фаза Б: чёткая посадка спереди (+Z -> CASSETTE_SEAT_Z) строго внутрь лотка baseTray
         const raw2 = (u - 0.68) / 0.32;
         const s2 = 1 - Math.pow(1 - clamp(raw2, 0, 1), 2.7);
         this.arcPosA.copy(this.gatePos);
-        this.arcPosB.copy(e.casePos);
+        this.arcPosB.copy(e.casePos).addScaledVector(this.caseForward, CASSETTE_SEAT_Z * e.caseScale);
         e.pos.lerpVectors(this.arcPosA, this.arcPosB, s2);
         e.quat.copy(e.caseQuat);
         e.scale = THREE.MathUtils.lerp(e.caseScale * 0.98, e.caseScale * 0.96, s2);
@@ -3968,17 +4762,14 @@ export class CassetteScene {
         e.flyingHome = false;
         e.stowCarryY = 0;
         e.stowVelY = 0;
-        e.pos.copy(e.casePos);
+        e.pos.copy(e.casePos).addScaledVector(this.caseForward, CASSETTE_SEAT_Z * e.caseScale);
         e.quat.copy(e.caseQuat);
         e.scale = e.caseScale * 0.96;
       }
     } else if (e.role === 'inCase' && !e.flyingHome) {
-      // Кассета уложена в футляр; при наведении в GRID слегка выезжает вперёд по +Z, не выпадая из коробки
-      e.pos.copy(e.casePos);
-      if (e.caseRole === 'slot' && e.lift > 0.005) {
-        this.caseForward.set(0, 0, 1).applyQuaternion(e.caseQuat);
-        e.pos.addScaledVector(this.caseForward, e.lift * 0.36 * e.caseScale);
-      }
+      // Кассета утоплена строго внутри заднего лотка baseTray (наклон/выдвижение даёт весь футляр целиком)
+      this.caseForward.set(0, 0, 1).applyQuaternion(e.caseQuat);
+      e.pos.copy(e.casePos).addScaledVector(this.caseForward, CASSETTE_SEAT_Z * e.caseScale);
       e.vel.copy(e.caseVel);
       e.quat.copy(e.caseQuat);
       e.scale = e.caseScale * 0.96;
@@ -3987,7 +4778,7 @@ export class CassetteScene {
       } else if (e.gridSettled) {
         e.opacity = e.caseOpacity;
       } else {
-        e.opacity = damp(e.opacity, e.caseOpacity, 6.5, dt);
+        e.opacity = damp(e.opacity, e.caseOpacity, 8.5, dt);
         if (Math.abs(e.opacity - e.caseOpacity) < 0.002) {
           e.opacity = e.caseOpacity;
         }
@@ -4000,9 +4791,9 @@ export class CassetteScene {
       e.opacity = damp(e.opacity, casTarget.opacity, 5.5, dt);
     }
 
-    const closedCaseLod =
-      e.role === 'inCase' && e.flightMode === 'none' && !e.flyingHome && e.lidAngle < 0.035;
-    if (!closedCaseLod) {
+    const useLiveCassette =
+      e.role === 'front' || e.flightMode !== 'none' || e.flyingHome || e.lidOpenedWide;
+    if (useLiveCassette) {
       this.applyTransform(e);
     }
     this.applyLook(e);
@@ -4025,6 +4816,66 @@ export class CassetteScene {
     e.root.position.copy(e.pos);
     e.root.quaternion.copy(e.quat);
     e.root.scale.setScalar(Math.max(0.0001, e.scale));
+  }
+
+  /**
+   * Синхронизирует матрицы и per-instance прозрачность:
+   * - общего заднего лотка baseTray (gridTrayMesh, 1 draw call на все видимые футляры),
+   * - и двух слоёв запечённой кассеты (gridCassetteShellMesh + gridCassetteCoreMesh, 2 draw call).
+   * Живой e.root (в деке/eject/stow) автоматически исключается из инстансов кассеты.
+   */
+  private syncGridCassetteInstances(): void {
+    let trayCount = 0;
+    let casCount = 0;
+    const trayOpArr = this.gridTrayOpacityAttr.array as Float32Array;
+    const casOpArr = this.gridInstOpacityAttr.array as Float32Array;
+
+    for (const e of this.pool) {
+      if (e.trackIndex < 0 || e.offscreenCulled || !e.caseRoot.visible) continue;
+
+      if (e.caseOpacity > 0.02) {
+        this.instScale.setScalar(Math.max(0.0001, e.caseScale));
+        this.instMat.compose(e.casePos, e.caseQuat, this.instScale);
+        this.gridTrayMesh.setMatrixAt(trayCount, this.instMat);
+        trayOpArr[trayCount] = clamp(e.caseOpacity, 0, 1);
+        trayCount++;
+      }
+
+      if (
+        e.role !== 'inCase' ||
+        e.flightMode !== 'none' ||
+        e.flyingHome ||
+        e.root.visible ||
+        e.opacity <= 0.02
+      ) {
+        continue;
+      }
+      this.instScale.setScalar(Math.max(0.0001, e.scale));
+      this.instMat.compose(e.pos, e.quat, this.instScale);
+      this.gridCassetteShellMesh.setMatrixAt(casCount, this.instMat);
+      this.gridCassetteCoreMesh.setMatrixAt(casCount, this.instMat);
+      casOpArr[casCount] = clamp(e.opacity, 0, 1);
+      casCount++;
+    }
+
+    const showTray = trayCount > 0;
+    this.gridTrayMesh.visible = showTray;
+    this.gridTrayMesh.count = trayCount;
+    if (showTray) {
+      this.gridTrayMesh.instanceMatrix.needsUpdate = true;
+      this.gridTrayOpacityAttr.needsUpdate = true;
+    }
+
+    const showCas = casCount > 0;
+    this.gridCassetteShellMesh.visible = showCas;
+    this.gridCassetteCoreMesh.visible = showCas;
+    this.gridCassetteShellMesh.count = casCount;
+    this.gridCassetteCoreMesh.count = casCount;
+    if (showCas) {
+      this.gridCassetteShellMesh.instanceMatrix.needsUpdate = true;
+      this.gridCassetteCoreMesh.instanceMatrix.needsUpdate = true;
+      this.gridInstOpacityAttr.needsUpdate = true;
+    }
   }
 
   private updateReels(e: Entity, dt: number): void {
@@ -4106,22 +4957,20 @@ export class CassetteScene {
     const isActive = e.trackIndex >= 0 && e.trackIndex === this.activeIndex;
     const sm = this.sharedMats;
 
-    // LOD-culling внутренностей: для закрытых неактивных футляров отключаем все 12 мешей кассеты и лишние грани лотка
-    const closedCase =
-      e.role === 'inCase' && e.flightMode === 'none' && !e.flyingHome && e.lidAngle < 0.035;
-    const wantClosedSlotLod = closedCase && e.caseRole === 'slot';
+    // LOD-culling внутренностей: для всех футляров в сетке (включая ховер с приоткрытой крышкой)
+    // рисуем единую InstancedMesh-кассету без поп-ина; живой e.root включаем только при деке / eject / stow
+    const useLiveCassette =
+      e.role === 'front' || e.flightMode !== 'none' || e.flyingHome || e.lidOpenedWide;
+    const wantClosedSlotLod = !useLiveCassette && e.caseRole === 'slot';
     if (wantClosedSlotLod !== e.closedLod) {
       e.closedLod = wantClosedSlotLod;
-      const showExtraCaseParts = !wantClosedSlotLod;
-      e.caseTrayMesh.visible = showExtraCaseParts;
-      e.trayEdges.visible = showExtraCaseParts;
-      e.caseSpineMesh.visible = showExtraCaseParts;
+      e.caseSpineMesh.visible = !wantClosedSlotLod;
     }
 
-    if (closedCase) {
+    if (!useLiveCassette) {
       if (e.root.visible) e.root.visible = false;
     } else {
-      // Если кассета открылась (ховер / eject / stow / дека) — гарантируем отрисовку label + spine
+      // Если кассета перешла в активный 3D-режим (дека / eject / stow) — гарантируем отрисовку label + spine
       if (e.texEntry?.detailDirty) {
         this.drawDetailTextures(e.texEntry);
       }

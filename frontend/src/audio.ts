@@ -35,6 +35,21 @@ export type SfxKind =
   | 'pager-click'
   | 'pager-buzz';
 
+export interface MeChapterAudioParams {
+  id: string;
+  src?: string;
+  title?: string;
+  mode?: 'loop' | 'oneshot';
+}
+
+export interface MeAudioStatus {
+  usingChapterTrack: boolean;
+  isAudioActive: boolean;
+  muted: boolean;
+  cassetteTitle: string | null;
+  activeLabel: string;
+}
+
 type AudioListener = (state: AudioState) => void;
 type MuffleMode = 'clean' | 'room' | 'deep';
 type ScrubMode = 'idle' | 'reverse' | 'forward';
@@ -162,6 +177,19 @@ export class AudioController {
   private lowpass: BiquadFilterNode | null = null;
   private peaking: BiquadFilterNode | null = null;
   private muffleGain: GainNode | null = null;
+  private cassetteDuckGain: GainNode | null = null;
+  private meChapterMaster: GainNode | null = null;
+  private readonly meChapterSlots: [
+    { audio: HTMLAudioElement; source: MediaElementAudioSourceNode | null; gain: GainNode | null; fadeTimer: number; url: string },
+    { audio: HTMLAudioElement; source: MediaElementAudioSourceNode | null; gain: GainNode | null; fadeTimer: number; url: string },
+  ];
+  private meActiveSlotIdx: 0 | 1 = 0;
+  private mePendingChapterParams: MeChapterAudioParams | null = null;
+  private meOneShotAnalyser: AnalyserNode | null = null;
+  private meOneShotFreqData: Uint8Array<ArrayBuffer> | null = null;
+  private meOneShotSource: AudioBufferSourceNode | null = null;
+  private meOneShotPlaying = false;
+  private meOneShotDuckTimer = 0;
   private analyser: AnalyserNode | null = null;
   private muteGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
@@ -181,6 +209,15 @@ export class AudioController {
   private tabMuffled = true;
   private modalFocus = false;
   private currentRate = 1;
+  private meChapterParams: MeChapterAudioParams | null = null;
+  private meUsingChapterTrack = false;
+  private mePausedCassette = false;
+  private meSavedCassetteTime = 0;
+  private meDuckPauseTimer = 0;
+  private meChapterToken = 0;
+  private readonly meBufferCache = new Map<string, AudioBuffer>();
+  private readonly meMissingUrls = new Set<string>();
+  private readonly meBufferJobs = new Map<string, Promise<AudioBuffer | null>>();
   private tapeToken = 0;
   private expectedPauses = 0;
   private reversePrepTimer = 0;
@@ -220,6 +257,15 @@ export class AudioController {
     this.audio.preload = 'metadata';
     this.setPreservesPitch(false);
     this.muted = readStoredMute();
+
+    const makeMeSlot = () => {
+      const el = new Audio();
+      el.crossOrigin = 'anonymous';
+      el.loop = true;
+      el.preload = 'none';
+      return { audio: el, source: null, gain: null, fadeTimer: 0, url: '' };
+    };
+    this.meChapterSlots = [makeMeSlot(), makeMeSlot()];
 
     const deviceMemory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 4;
     const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
@@ -439,10 +485,24 @@ export class AudioController {
 
   // ───────────────────────────── транспорт ─────────────────────────────
 
+  private releaseMeChapterForCassette(): void {
+    if (!this.meUsingChapterTrack && !this.mePausedCassette && !this.mePendingChapterParams) return;
+    this.meChapterToken++;
+    this.mePendingChapterParams = null;
+    this.mePausedCassette = false;
+    this.stopMeChapterVoice(0.32);
+    if (this.ctx && this.cassetteDuckGain) {
+      const now = this.ctx.currentTime;
+      this.cassetteDuckGain.gain.cancelScheduledValues(now);
+      this.cassetteDuckGain.gain.setTargetAtTime(1, now, 0.1);
+    }
+  }
+
   public play(startDelayMs = 0): void {
     if (this.tracks.length === 0) return;
     if (this.currentIndex < 0) this.loadIndex(0);
     if (this.scrub) this.cancelScrub();
+    this.releaseMeChapterForCassette();
     this.wantsPlay = true;
     this.ensureGraph();
     this.resumeContext();
@@ -470,6 +530,7 @@ export class AudioController {
     const track = this.tracks[index];
     if (!track) return;
     if (this.scrub) this.cancelScrub();
+    if (autoplay) this.releaseMeChapterForCassette();
     this.progressScrubbing = false;
 
     if (index === this.currentIndex && this.audio.src) {
@@ -613,6 +674,446 @@ export class AudioController {
     this.applyMuffle(durationSec);
   }
 
+  // ───────────────────────────── Me: чистые ручные треки по главам (без фильтров и питч-шифта) ─────────────────────────────
+
+  /**
+   * Ручная привязка аудио к активной главе 02 // Me (после debounce 350 мс):
+   * - если `src` не задан или файл отсутствует (404 — тихо кэшируется) — основная кассета продолжает играть чисто;
+   * - если `src` есть и `mode === 'loop'` — чистый кроссфейд через GainNode (пауза кассеты с сохранением позиции,
+   *   запуск трека главы в оригинальном звучании без lowpass, реверба и изменения скорости);
+   * - если `mode === 'oneshot'` — проигрывает короткий звук поверх и не трогает кассету.
+   */
+  public async setMeChapterAudio(params: MeChapterAudioParams | null): Promise<boolean> {
+    const token = ++this.meChapterToken;
+    this.meChapterParams = params;
+    this.mePendingChapterParams = null;
+
+    if (!params || !params.src) {
+      this.stopMeChapterVoice(0.42);
+      this.restoreCassetteFromMeDuck(0.42);
+      this.emit();
+      return false;
+    }
+
+    if (params.mode === 'oneshot') {
+      this.stopMeChapterVoice(0.42);
+      this.restoreCassetteFromMeDuck(0.42);
+      this.emit();
+      return false;
+    }
+
+    const src = params.src;
+    if (this.meMissingUrls.has(src)) {
+      this.stopMeChapterVoice(0.4);
+      this.restoreCassetteFromMeDuck(0.4);
+      this.emit();
+      return false;
+    }
+
+    // Если этот же трек уже играет в активном слоте — не прерываем его
+    const currentSlot = this.meChapterSlots[this.meActiveSlotIdx];
+    if (this.meUsingChapterTrack && currentSlot.url === src && !currentSlot.audio.paused) {
+      return true;
+    }
+
+    if (!this.unlocked) {
+      this.mePendingChapterParams = params;
+      return false;
+    }
+
+    this.ensureGraph();
+    const ctx = this.ctx;
+    if (!ctx || !this.meChapterMaster) {
+      this.mePendingChapterParams = params;
+      return false;
+    }
+
+    if (ctx.state !== 'running') {
+      try {
+        await ctx.resume();
+      } catch {
+        this.mePendingChapterParams = params;
+        return false;
+      }
+      if (this.disposed || token !== this.meChapterToken || (ctx.state as AudioContextState) !== 'running') {
+        if (!this.disposed && token === this.meChapterToken) {
+          this.mePendingChapterParams = params;
+        }
+        return false;
+      }
+    }
+
+    const started = await this.startMeChapterStream(src, token);
+    if (!started) {
+      if (!this.disposed && token === this.meChapterToken && !this.meMissingUrls.has(src)) {
+        this.mePendingChapterParams = params;
+      }
+      return false;
+    }
+
+    // Плавно уводим кассету через GainNode и ставим на паузу с сохранением позиции
+    this.duckAndPauseCassetteForMe(0.45);
+    this.emit();
+    return true;
+  }
+
+  /**
+   * Одноразовый чистый сэмпл для главы 02 // Me (например, Eugene Sagaz):
+   * мягко приглушает кассету на время сэмпла через GainNode, отдаёт живой спектр через meOneShotAnalyser
+   * и тихо игнорирует 404 (кэширует отсутствие без ошибок в консоли).
+   */
+  public async playMeOneShot(src: string | null | undefined): Promise<boolean> {
+    if (!src || this.muted || !this.unlocked || this.meMissingUrls.has(src)) {
+      return false;
+    }
+    this.ensureGraph();
+    const ctx = this.ctx;
+    if (!ctx || !this.sfxGain || !this.meOneShotAnalyser) return false;
+    if (ctx.state !== 'running') {
+      try {
+        await ctx.resume();
+      } catch {
+        return false;
+      }
+      if (this.disposed || (ctx.state as AudioContextState) !== 'running') return false;
+    }
+
+    const buffer = await this.loadMeAudioBuffer(src);
+    if (this.disposed || !buffer || this.muted || !this.sfxGain || !this.meOneShotAnalyser) {
+      return false;
+    }
+
+    this.stopMeOneShot();
+
+    const voice = ctx.createBufferSource();
+    voice.buffer = buffer;
+    const g = ctx.createGain();
+    g.gain.value = 0.85;
+    voice.connect(g);
+    g.connect(this.meOneShotAnalyser);
+
+    this.meOneShotSource = voice;
+    this.meOneShotPlaying = true;
+
+    // Мягкий короткий ducking кассеты на время one-shot сэмпла (без паузы и фильтров)
+    if (!this.meUsingChapterTrack && this.cassetteDuckGain) {
+      const now = ctx.currentTime;
+      this.cassetteDuckGain.gain.cancelScheduledValues(now);
+      this.cassetteDuckGain.gain.setTargetAtTime(0.26, now, 0.06);
+    }
+
+    const restoreAfter = (): void => {
+      if (this.meOneShotSource === voice) {
+        this.meOneShotSource = null;
+        this.meOneShotPlaying = false;
+      }
+      voice.disconnect();
+      g.disconnect();
+      window.clearTimeout(this.meOneShotDuckTimer);
+      this.meOneShotDuckTimer = 0;
+      if (!this.disposed && !this.meUsingChapterTrack && this.ctx && this.cassetteDuckGain) {
+        const t = this.ctx.currentTime;
+        this.cassetteDuckGain.gain.cancelScheduledValues(t);
+        this.cassetteDuckGain.gain.setTargetAtTime(1, t, 0.14);
+      }
+    };
+
+    voice.addEventListener('ended', restoreAfter);
+    window.clearTimeout(this.meOneShotDuckTimer);
+    this.meOneShotDuckTimer = window.setTimeout(
+      restoreAfter,
+      Math.max(400, Math.round(buffer.duration * 1000) + 180)
+    );
+
+    try {
+      voice.start();
+      return true;
+    } catch {
+      restoreAfter();
+      return false;
+    }
+  }
+
+  public isMeOneShotPlaying(): boolean {
+    return this.meOneShotPlaying && !this.muted;
+  }
+
+  /** Заполняет массив [0..1] живыми частотными полосами для EugeneZone (поддерживает и one-shot, и потоковый loop-трек). */
+  public fillMeOneShotBars(out: Float32Array): boolean {
+    const count = out.length;
+    if (count === 0) return false;
+    if (this.muted) {
+      out.fill(0);
+      return false;
+    }
+
+    let data: Uint8Array<ArrayBuffer> | null = null;
+    let maxBinCap = 44;
+
+    if (this.meOneShotPlaying && this.meOneShotAnalyser && this.meOneShotFreqData) {
+      this.meOneShotAnalyser.getByteFrequencyData(this.meOneShotFreqData);
+      data = this.meOneShotFreqData;
+      maxBinCap = 44;
+    } else if (
+      this.meUsingChapterTrack &&
+      this.meChapterParams?.id === 'eugene' &&
+      this.analyser &&
+      this.freqData
+    ) {
+      this.analyser.getByteFrequencyData(this.freqData);
+      data = this.freqData;
+      maxBinCap = 84;
+    } else {
+      out.fill(0);
+      return false;
+    }
+
+    const minBin = 1;
+    const maxBin = Math.min(data.length - 1, maxBinCap);
+    const span = Math.max(1, maxBin - minBin);
+
+    for (let i = 0; i < count; i++) {
+      const a = minBin + Math.floor((i / count) * span);
+      const b = Math.min(data.length, Math.max(a + 1, minBin + Math.floor(((i + 1) / count) * span)));
+      let peak = 0;
+      for (let k = a; k < b; k++) {
+        const v = (data[k] ?? 0) / 255;
+        if (v > peak) peak = v;
+      }
+      out[i] = Math.pow(clamp(peak * 1.12, 0, 1), 1.15);
+    }
+    return true;
+  }
+
+  private stopMeOneShot(): void {
+    window.clearTimeout(this.meOneShotDuckTimer);
+    this.meOneShotDuckTimer = 0;
+    const prev = this.meOneShotSource;
+    this.meOneShotSource = null;
+    this.meOneShotPlaying = false;
+    if (prev) {
+      try {
+        prev.stop();
+      } catch {
+        /* уже остановлен */
+      }
+      try {
+        prev.disconnect();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** Чистый возврат к основной кассете при возврате на интро, нажатии ^ или уходе с вкладки Me. */
+  public resetMeAudio(durationSec = 0.45): void {
+    this.meChapterToken++;
+    this.meChapterParams = null;
+    this.mePendingChapterParams = null;
+
+    this.stopMeOneShot();
+    this.stopMeChapterVoice(durationSec);
+    this.restoreCassetteFromMeDuck(durationSec);
+    this.emit();
+  }
+
+  public getMeAudioStatus(): MeAudioStatus {
+    const curTrack = this.getCurrentTrack();
+    const cassetteTitle = curTrack
+      ? curTrack.artist
+        ? `${curTrack.artist} — ${curTrack.title}`
+        : curTrack.title
+      : null;
+    const cassetteActive = this.isPlaying && !this.meUsingChapterTrack;
+    const isAudioActive = this.meUsingChapterTrack || cassetteActive;
+    const activeLabel = this.meUsingChapterTrack && this.meChapterParams
+      ? (this.meChapterParams.title ?? cassetteTitle ?? '')
+      : (cassetteTitle ?? '');
+
+    return {
+      usingChapterTrack: this.meUsingChapterTrack,
+      isAudioActive,
+      muted: this.muted,
+      cassetteTitle,
+      activeLabel,
+    };
+  }
+
+  private async loadMeAudioBuffer(url: string): Promise<AudioBuffer | null> {
+    if (this.meMissingUrls.has(url)) return null;
+    const cached = this.meBufferCache.get(url);
+    if (cached) return cached;
+    const pending = this.meBufferJobs.get(url);
+    if (pending) return pending;
+
+    const job = (async (): Promise<AudioBuffer | null> => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok || this.disposed) {
+          if (!this.disposed) this.meMissingUrls.add(url);
+          return null;
+        }
+        const ct = res.headers.get('content-type') ?? '';
+        if (ct && !ct.startsWith('audio/') && !ct.includes('ogg') && !ct.includes('mp4') && !ct.includes('octet-stream')) {
+          this.meMissingUrls.add(url);
+          return null;
+        }
+        const data = await res.arrayBuffer();
+        if (this.disposed) return null;
+        this.ensureGraph();
+        const ctx = this.ctx;
+        if (!ctx) return null;
+        const decoded = await ctx.decodeAudioData(data);
+        if (this.disposed) return null;
+        this.meBufferCache.set(url, decoded);
+        return decoded;
+      } catch {
+        if (!this.disposed) this.meMissingUrls.add(url);
+        return null;
+      } finally {
+        this.meBufferJobs.delete(url);
+      }
+    })();
+
+    this.meBufferJobs.set(url, job);
+    return job;
+  }
+
+  private async startMeChapterStream(url: string, token: number): Promise<boolean> {
+    const ctx = this.ctx;
+    if (!ctx || !this.meChapterMaster) return false;
+
+    const prevIdx = this.meActiveSlotIdx;
+    const nextIdx: 0 | 1 = prevIdx === 0 ? 1 : 0;
+    const prevSlot = this.meChapterSlots[prevIdx];
+    const nextSlot = this.meChapterSlots[nextIdx];
+
+    if (!nextSlot.gain) return false;
+
+    // Отменяем прошлый таймер затухания на выбранном слоте и готовим поток
+    window.clearTimeout(nextSlot.fadeTimer);
+    nextSlot.fadeTimer = 0;
+    nextSlot.url = url;
+    nextSlot.audio.loop = true;
+    nextSlot.audio.src = url;
+    nextSlot.audio.currentTime = 0;
+
+    const now = ctx.currentTime;
+    nextSlot.gain.gain.cancelScheduledValues(now);
+    nextSlot.gain.gain.setValueAtTime(0.0001, now);
+
+    try {
+      await nextSlot.audio.play();
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name !== 'NotAllowedError' && name !== 'AbortError') {
+        this.meMissingUrls.add(url);
+      }
+      nextSlot.url = '';
+      return false;
+    }
+
+    if (this.disposed || token !== this.meChapterToken) {
+      nextSlot.audio.pause();
+      nextSlot.url = '';
+      return false;
+    }
+
+    // Плавно уводим предыдущий слот и поднимаем новый (чистый GainNode-кроссфейд без фильтров)
+    this.fadeOutMeSlot(prevSlot, 0.48);
+
+    const startTime = ctx.currentTime;
+    nextSlot.gain.gain.cancelScheduledValues(startTime);
+    nextSlot.gain.gain.setValueAtTime(0.0001, startTime);
+    nextSlot.gain.gain.setTargetAtTime(1, startTime, 0.22);
+
+    this.meActiveSlotIdx = nextIdx;
+    this.meUsingChapterTrack = true;
+    return true;
+  }
+
+  private fadeOutMeSlot(
+    slot: { audio: HTMLAudioElement; gain: GainNode | null; fadeTimer: number; url: string },
+    fadeSec: number
+  ): void {
+    window.clearTimeout(slot.fadeTimer);
+    slot.fadeTimer = 0;
+    const ctx = this.ctx;
+    if (ctx && slot.gain && fadeSec > 0.01) {
+      const now = ctx.currentTime;
+      slot.gain.gain.cancelScheduledValues(now);
+      slot.gain.gain.setTargetAtTime(0, now, Math.max(0.04, fadeSec * 0.34));
+      slot.fadeTimer = window.setTimeout(() => {
+        slot.fadeTimer = 0;
+        slot.audio.pause();
+      }, Math.round(fadeSec * 1000) + 120);
+    } else {
+      if (ctx && slot.gain) {
+        slot.gain.gain.cancelScheduledValues(ctx.currentTime);
+        slot.gain.gain.setValueAtTime(0, ctx.currentTime);
+      }
+      slot.audio.pause();
+    }
+  }
+
+  private stopMeChapterVoice(fadeSec: number): void {
+    this.meUsingChapterTrack = false;
+    for (const slot of this.meChapterSlots) {
+      this.fadeOutMeSlot(slot, fadeSec);
+    }
+  }
+
+  private duckAndPauseCassetteForMe(fadeSec: number): void {
+    window.clearTimeout(this.meDuckPauseTimer);
+    this.meDuckPauseTimer = 0;
+
+    const ctx = this.ctx;
+    if (ctx && this.cassetteDuckGain) {
+      const now = ctx.currentTime;
+      this.cassetteDuckGain.gain.cancelScheduledValues(now);
+      this.cassetteDuckGain.gain.setTargetAtTime(0, now, Math.max(0.05, fadeSec * 0.35));
+    }
+
+    if (!this.audio.paused && this.wantsPlay) {
+      this.mePausedCassette = true;
+      this.meSavedCassetteTime = this.audio.currentTime || 0;
+      this.meDuckPauseTimer = window.setTimeout(() => {
+        this.meDuckPauseTimer = 0;
+        if (this.mePausedCassette && !this.audio.paused) {
+          this.meSavedCassetteTime = this.audio.currentTime || this.meSavedCassetteTime;
+          this.pauseMediaSilently();
+        }
+      }, Math.round(fadeSec * 1000) + 60);
+    }
+  }
+
+  private restoreCassetteFromMeDuck(fadeSec: number): void {
+    window.clearTimeout(this.meDuckPauseTimer);
+    this.meDuckPauseTimer = 0;
+
+    if (this.mePausedCassette) {
+      this.mePausedCassette = false;
+      if (this.wantsPlay && this.audio.paused && this.currentIndex >= 0) {
+        if (Number.isFinite(this.meSavedCassetteTime) && this.meSavedCassetteTime > 0) {
+          try {
+            this.audio.currentTime = this.meSavedCassetteTime;
+          } catch {
+            /* ignore */
+          }
+        }
+        this.setRate(1);
+        void this.audio.play().catch(() => { /* ignore */ });
+      }
+    }
+
+    const ctx = this.ctx;
+    if (ctx && this.cassetteDuckGain) {
+      const now = ctx.currentTime;
+      this.cassetteDuckGain.gain.cancelScheduledValues(now);
+      this.cassetteDuckGain.gain.setTargetAtTime(1, now, Math.max(0.04, fadeSec * 0.35));
+    }
+  }
+
   // ───────────────────────────── анализ ─────────────────────────────
 
   public getAnalyser(): AnalyserNode | null {
@@ -626,7 +1127,7 @@ export class AudioController {
   }
 
   private get isSounding(): boolean {
-    return (!this.audio.paused || this.scrub !== null) && this.analyser !== null && this.freqData !== null;
+    return (!this.audio.paused || this.scrub !== null || this.meUsingChapterTrack) && this.analyser !== null && this.freqData !== null;
   }
 
   public getAudioBands(): AudioBands {
@@ -1418,6 +1919,11 @@ export class AudioController {
     this.unlocked = true;
     this.removeUnlockListeners?.();
     this.removeUnlockListeners = null;
+    if (this.mePendingChapterParams) {
+      const pending = this.mePendingChapterParams;
+      this.mePendingChapterParams = null;
+      void this.setMeChapterAudio(pending);
+    }
     this.emit();
   }
 
@@ -1676,6 +2182,26 @@ export class AudioController {
     this.peaking.frequency.value = 120;
     this.peaking.Q.value = 0.9;
     this.muffleGain = ctx.createGain();
+    this.cassetteDuckGain = ctx.createGain();
+    this.cassetteDuckGain.gain.value = 1;
+
+    // Чистая шина для ручных треков глав Me + потоковые 2-слотовые кроссфейдеры + AnalyserNode для one-shot
+    this.meChapterMaster = ctx.createGain();
+    this.meChapterMaster.gain.value = 1;
+    for (const slot of this.meChapterSlots) {
+      if (!slot.source) {
+        slot.source = ctx.createMediaElementSource(slot.audio);
+      }
+      slot.gain = ctx.createGain();
+      slot.gain.gain.value = 0;
+      slot.source.connect(slot.gain);
+      slot.gain.connect(this.meChapterMaster);
+    }
+    this.meOneShotAnalyser = ctx.createAnalyser();
+    this.meOneShotAnalyser.fftSize = 128;
+    this.meOneShotAnalyser.smoothingTimeConstant = 0.65;
+    this.meOneShotFreqData = new Uint8Array(new ArrayBuffer(this.meOneShotAnalyser.frequencyBinCount));
+
     this.analyser = ctx.createAnalyser();
     this.analyser.fftSize = 512;
     this.analyser.smoothingTimeConstant = 0.68;
@@ -1689,8 +2215,12 @@ export class AudioController {
     this.busIn.connect(this.lowpass);
     this.lowpass.connect(this.peaking);
     this.peaking.connect(this.muffleGain);
-    this.muffleGain.connect(this.analyser);
+    this.muffleGain.connect(this.cassetteDuckGain);
+    this.cassetteDuckGain.connect(this.analyser);
+    this.meChapterMaster.connect(this.analyser);
+
     this.analyser.connect(this.muteGain);
+    this.meOneShotAnalyser.connect(this.sfxGain);
     this.sfxGain.connect(this.muteGain);
     this.muteGain.connect(ctx.destination);
 
@@ -1719,10 +2249,12 @@ export class AudioController {
   private applyMuffle(durationSec: number): void {
     const ctx = this.ctx;
     if (!ctx || !this.lowpass || !this.peaking || !this.muffleGain) return;
-    const mode: MuffleMode = this.modalFocus ? 'deep' : this.tabMuffled ? 'room' : 'clean';
-    const p = MUFFLE_PRESETS[mode];
+
     const now = ctx.currentTime;
     const d = Math.max(0, durationSec);
+    const mode: MuffleMode = this.modalFocus ? 'deep' : this.tabMuffled ? 'room' : 'clean';
+    const p = MUFFLE_PRESETS[mode];
+
     rampParam(this.lowpass.frequency, p.freq, now, d, true);
     rampParam(this.lowpass.Q, p.q, now, d, false);
     rampParam(this.peaking.gain, p.boostDb, now, d, false);
@@ -1787,6 +2319,20 @@ export class AudioController {
   public dispose(): void {
     this.disposed = true;
     window.clearTimeout(this.reversePrepTimer);
+    window.clearTimeout(this.meDuckPauseTimer);
+    this.meChapterToken++;
+    this.mePendingChapterParams = null;
+    this.stopMeOneShot();
+    this.stopMeChapterVoice(0);
+    for (const slot of this.meChapterSlots) {
+      window.clearTimeout(slot.fadeTimer);
+      slot.audio.pause();
+      slot.audio.removeAttribute('src');
+      slot.audio.load();
+    }
+    this.meBufferCache.clear();
+    this.meMissingUrls.clear();
+    this.meBufferJobs.clear();
     this.clearStartHold();
     this.clearSkipWind();
     this.progressScrubbing = false;

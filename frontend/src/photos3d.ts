@@ -1,4 +1,10 @@
 import * as THREE from 'three';
+import {
+  PAPER_BASE_LONG_EDGE,
+  PAPER_BEND_VERTEX_FUNCS_GLSL,
+  PAPER_GRID_MICRO_TILT,
+  PAPER_SDF_AND_SRGB_GLSL,
+} from './paperBend.js';
 
 /**
  * Данные фотографий секции 04 // Photos.
@@ -317,8 +323,8 @@ interface GridMetrics {
   slots: THREE.Vector2[];
 }
 
-const BASE_CARD_LONG_EDGE = 4.5;
-const GRID_MICRO_TILT = THREE.MathUtils.degToRad(1.15);
+const BASE_CARD_LONG_EDGE = PAPER_BASE_LONG_EDGE;
+const GRID_MICRO_TILT = PAPER_GRID_MICRO_TILT;
 const VIEWER_TILT_MAX = THREE.MathUtils.degToRad(3.6);
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 
@@ -335,43 +341,25 @@ const CARD_VERTEX_SHADER = /* glsl */ `
   varying vec3 vNormalView;
   varying vec3 vViewPos;
 
+  ${PAPER_BEND_VERTEX_FUNCS_GLSL}
+
   void main() {
     vUv = uv;
-    vec3 p = position;
+    PaperBendResult bent = evalPaperBend(
+      position,
+      uv,
+      uCardSize,
+      uArchBend,
+      uVelLocal,
+      uHoverUV,
+      uHoverStrength,
+      0.0,
+      uCursorSpeed,
+      uTime
+    );
 
-    // Дуговой изгиб плотной фотобумаги в 3D-кольце (с сохранением центра масс)
-    float halfW = max(0.001, uCardSize.x * 0.5);
-    float nx = position.x * 2.0;
-    float archZ = -uArchBend * (nx * nx - 0.333) * halfW * 0.55;
-
-    // Упругий прогиб краёв листа от сопротивления воздуха при ускорении/перелёте и басах
-    float edgeR2 = dot(position.xy, position.xy) * 4.0;
-    float dragZ = -clamp(uVelLocal.z, -1.6, 1.6) * edgeR2 * 0.22
-      - clamp(uVelLocal.y, -1.4, 1.4) * position.y * 0.28
-      - clamp(uVelLocal.x, -1.4, 1.4) * position.x * 0.24;
-
-    // Живая реакция бумаги под курсором (мягкая вмятина + бегущая волна)
-    float minSide = min(uCardSize.x, uCardSize.y);
-    float distUv = distance(uv, uHoverUV);
-    float dent = exp(-distUv * distUv * 13.0) * uHoverStrength;
-    float wave = sin(distUv * 17.0 - uTime * 6.5) * exp(-distUv * 4.2) * uCursorSpeed * uHoverStrength;
-    float hoverZ = (-0.095 * dent + 0.065 * wave) * minSide;
-
-    p.z += archZ + dragZ + hoverZ;
-
-    // Аналитическая оценка наклона нормали для естественного бумажного блика
-    float dzdx = (-uArchBend * 2.0 * nx * 0.55 - clamp(uVelLocal.x, -1.4, 1.4) * 0.24) / max(0.5, uCardSize.x);
-    float dzdy = (-clamp(uVelLocal.y, -1.4, 1.4) * 0.28) / max(0.5, uCardSize.y);
-    if (uHoverStrength > 0.001) {
-      vec2 dUv = uv - uHoverUV;
-      float g = 2.47 * dent;
-      dzdx += dUv.x * g;
-      dzdy += dUv.y * g;
-    }
-    vec3 localNormal = normalize(vec3(-dzdx, -dzdy, 1.0));
-
-    vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
-    vNormalView = normalize(normalMatrix * localNormal);
+    vec4 mvPos = modelViewMatrix * vec4(bent.pos, 1.0);
+    vNormalView = normalize(normalMatrix * bent.normal);
     vViewPos = -mvPos.xyz;
     gl_Position = projectionMatrix * mvPos;
   }
@@ -407,10 +395,7 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
   varying vec3 vNormalView;
   varying vec3 vViewPos;
 
-  float roundedBoxSDF(vec2 p, vec2 b, float r) {
-    vec2 q = abs(p) - b + vec2(r);
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-  }
+  ${PAPER_SDF_AND_SRGB_GLSL}
 
   float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -583,12 +568,7 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
     }
 
     // Линейный RGB -> sRGB (фиксит провал теней у ShaderMaterial)
-    color = clamp(color, 0.0, 1.0);
-    color = mix(
-      color * 12.92,
-      1.055 * pow(max(color, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055,
-      step(vec3(0.0031308), color)
-    );
+    color = linearToSrgb(color);
 
     float alpha = mask * uOpacity;
     gl_FragColor = vec4(color, alpha);
@@ -738,7 +718,7 @@ function drawPlaceholderPhoto(
   ctx.font = `400 ${Math.round(Math.min(w, h) * 0.028)}px "JetBrains Mono", ui-monospace, monospace`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(`ARCHIVE FRAME // ${idxStr}—${totalStr}`, w / 2, pad + frameH * 0.41);
+  ctx.fillText(`ARCHIVE FRAME · ${idxStr}—${totalStr}`, w / 2, pad + frameH * 0.41);
 
   ctx.fillStyle = primaryInk;
   ctx.font = `600 ${Math.round(Math.min(w, h) * 0.072)}px "Bricolage Grotesque", system-ui, sans-serif`;
