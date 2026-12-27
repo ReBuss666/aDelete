@@ -4,6 +4,13 @@ function clamp(v, lo, hi) {
 function prefersReducedMotion() {
     return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 }
+function isTouchOnlyDevice() {
+    return window.matchMedia?.('(hover: none), (pointer: coarse)').matches ?? false;
+}
+const MAGNET_BASE_RANGE_X = 3.2;
+const MAGNET_BASE_RANGE_Y = 2.4;
+const MAGNET_STIFFNESS = 290;
+const MAGNET_DAMPING = 22;
 /**
  * Единый контроллер навигации верхней стеклянной шапки:
  * 1) Полный режим (все вкладки помещаются):
@@ -17,18 +24,29 @@ function prefersReducedMotion() {
  *
  * В покое полностью усыпляет rAF (0 фоновой нагрузки).
  */
+const COMPACT_HEADER_MAX_WIDTH = 920;
 export class HeaderNavController {
     header;
     navShell;
     nav;
     indicator;
+    carousel;
+    carouselTrack;
+    carouselButtons;
     onSelectPage;
     entries;
+    magnets = [];
+    magnetRafId = 0;
+    magnetLastMs = 0;
     chars = [];
     isDark;
+    isCompact = false;
     isOverflow = false;
     navViewW = 0;
     activePage = 0;
+    // Узкий режим (<= 920px): 3-элементная лента-карусель (предыдущая · ТЕКУЩАЯ · следующая)
+    carouselBlurTimer = 0;
+    logoNaturalTextW = 0;
     // Пружинный нижний индикатор (усыпляется при остановке)
     indX = 0;
     indVelX = 0;
@@ -58,6 +76,9 @@ export class HeaderNavController {
         this.navShell = options.navShell;
         this.nav = options.nav;
         this.indicator = options.indicator;
+        this.carousel = options.carousel ?? null;
+        this.carouselTrack = options.carouselTrack ?? null;
+        this.carouselButtons = options.carouselButtons ?? [];
         this.isDark = options.isDark;
         this.onSelectPage = options.onSelectPage;
         this.entries = options.buttons.map((btn) => {
@@ -69,16 +90,48 @@ export class HeaderNavController {
                 offsetLeft: 0,
                 offsetWidth: 0,
                 labelWidth: 0,
-                pulseTimer: 0,
             };
         });
+        // Регистрируем единую пружинно-магнитную физику на все интерактивные элементы капсулы:
+        // 1) вкладки навигации (десктоп)
+        for (const entry of this.entries) {
+            this.registerMagnet({
+                el: entry.btn,
+                pulseTarget: entry.label,
+                scale: 1,
+                disableInOverflow: true,
+            });
+        }
+        // 2) кнопки карусели (узкий экран <= 920px; без pulseTarget, чтобы не конфликтовать с motion-blur при сдвиге)
+        for (const cBtn of this.carouselButtons) {
+            this.registerMagnet({
+                el: cBtn,
+                pulseTarget: null,
+                scale: 0.85,
+                disableInOverflow: false,
+            });
+        }
+        // 3) логотип, кнопки плеера (< ▶ >), язык и тема
+        if (options.extraMagnets) {
+            for (const extra of options.extraMagnets) {
+                this.registerMagnet({
+                    el: extra.el,
+                    pulseTarget: extra.pulseTarget ?? null,
+                    scale: extra.scale ?? 1,
+                    disableInOverflow: false,
+                });
+            }
+        }
         this.rebuildCharacters();
         this.bindEvents();
+        this.updateCarouselRelStates(this.activePage, false, this.activePage);
         // Измеряем геометрию сразу и после подгрузки веб-шрифтов
         this.refreshLayout(false);
         void document.fonts?.ready.then(() => {
-            if (!this.disposed)
+            if (!this.disposed) {
+                this.logoNaturalTextW = 0;
                 this.refreshLayout(false);
+            }
         });
         if (typeof ResizeObserver !== 'undefined') {
             this.resizeObserver = new ResizeObserver(() => {
@@ -87,6 +140,9 @@ export class HeaderNavController {
             });
             this.resizeObserver.observe(this.header);
             this.resizeObserver.observe(this.navShell);
+            if (this.carousel) {
+                this.resizeObserver.observe(this.carousel);
+            }
         }
     }
     setTheme(isDark) {
@@ -100,7 +156,8 @@ export class HeaderNavController {
         this.rebuildCharacters();
         this.refreshLayout(false);
     }
-    setActivePage(pageIndex, animate = true) {
+    setActivePage(pageIndex, animate = true, _forcedDir) {
+        const prevPage = this.activePage;
         this.activePage = pageIndex;
         let activeEntry = null;
         for (const entry of this.entries) {
@@ -112,6 +169,11 @@ export class HeaderNavController {
             else {
                 entry.btn.removeAttribute('aria-current');
             }
+        }
+        this.updateCarouselRelStates(pageIndex, animate && pageIndex !== prevPage, prevPage);
+        if (this.isCompact) {
+            this.syncCarouselLayout(animate && pageIndex !== prevPage);
+            return;
         }
         this.updateIndicatorTarget(activeEntry, animate);
         if (this.isOverflow && activeEntry) {
@@ -126,9 +188,32 @@ export class HeaderNavController {
     }
     refreshLayout(animateIndicator = false) {
         this.headerRect = this.header.getBoundingClientRect();
+        if (prefersReducedMotion() || isTouchOnlyDevice()) {
+            this.resetAllMagnetOffsets(true);
+        }
+        else {
+            for (const m of this.magnets)
+                m.rect = null;
+        }
+        const nextCompact = window.innerWidth <= COMPACT_HEADER_MAX_WIDTH;
+        this.isCompact = nextCompact;
+        if (nextCompact) {
+            if (this.isOverflow) {
+                this.isOverflow = false;
+                this.header.classList.remove('is-nav-overflow');
+                this.navShell.classList.remove('is-overflow');
+                this.nav.classList.remove('is-overflow');
+                this.clearAllCharDistortions();
+                this.resetAllMagnetOffsets(true);
+            }
+            this.syncCarouselLayout(false);
+            return;
+        }
+        this.header.classList.remove('is-logo-fade');
+        this.carousel?.classList.remove('is-tight');
         // 1) Сбрасываем краевые трансформы перед замером чистой геометрии
         this.clearAllCharDistortions();
-        // 2) Определяем естественную ширину всех кнопок без учёта padding ленты (без гистерезиса)
+        // 2) Определяем естественную ширину всех кнопок без учёта padding ленты
         const computedNav = window.getComputedStyle(this.nav);
         const gapPx = Number.parseFloat(computedNav.columnGap || computedNav.gap || '0') || 0;
         let naturalButtonsW = 0;
@@ -138,7 +223,6 @@ export class HeaderNavController {
             if (i > 0)
                 naturalButtonsW += gapPx;
         }
-        // Реальная доступная ширина центральной зоны шапки (учитывает 3-колоночную сетку 1fr auto 1fr vs auto 1fr auto)
         const computedHeader = window.getComputedStyle(this.header);
         const padL = Number.parseFloat(computedHeader.paddingLeft || '0') || 0;
         const padR = Number.parseFloat(computedHeader.paddingRight || '0') || 0;
@@ -148,7 +232,7 @@ export class HeaderNavController {
         const actionsEl = this.header.querySelector('.header-actions');
         const logoW = logoEl?.offsetWidth ?? 0;
         const actionsW = actionsEl?.offsetWidth ?? 0;
-        const isSymmetricGrid = window.innerWidth > 920;
+        const isSymmetricGrid = window.innerWidth > 1040;
         const sideBudget = isSymmetricGrid
             ? Math.max(logoW, actionsW) * 2 + headerColGap * 2
             : logoW + actionsW + headerColGap * 2;
@@ -193,8 +277,103 @@ export class HeaderNavController {
         this.resizeObserver = null;
         cancelAnimationFrame(this.indRafId);
         cancelAnimationFrame(this.bendRafId);
-        for (const entry of this.entries) {
-            window.clearTimeout(entry.pulseTimer);
+        cancelAnimationFrame(this.magnetRafId);
+        window.clearTimeout(this.carouselBlurTimer);
+        for (const m of this.magnets) {
+            window.clearTimeout(m.pulseTimer);
+        }
+    }
+    // ───────────────────────────── 3-элементная лента-карусель (<= 920px) ─────────────────────────────
+    updateCarouselRelStates(pageIndex, withBlurPulse, prevPage) {
+        if (this.carouselButtons.length === 0)
+            return;
+        window.clearTimeout(this.carouselBlurTimer);
+        this.carouselBlurTimer = 0;
+        for (const btn of this.carouselButtons) {
+            const idx = Number(btn.dataset.page ?? -1);
+            const dist = Math.abs(idx - pageIndex);
+            btn.classList.remove('is-motion-blur');
+            if (dist === 0) {
+                btn.dataset.rel = 'active';
+                btn.setAttribute('aria-current', 'page');
+                btn.removeAttribute('aria-hidden');
+                btn.tabIndex = 0;
+            }
+            else if (dist === 1) {
+                btn.dataset.rel = 'neighbor';
+                btn.removeAttribute('aria-current');
+                btn.removeAttribute('aria-hidden');
+                btn.tabIndex = 0;
+            }
+            else {
+                btn.dataset.rel = 'far';
+                btn.removeAttribute('aria-current');
+                btn.setAttribute('aria-hidden', 'true');
+                btn.tabIndex = -1;
+            }
+        }
+        if (withBlurPulse && !prefersReducedMotion()) {
+            for (const btn of this.carouselButtons) {
+                const idx = Number(btn.dataset.page ?? -1);
+                if (idx === pageIndex || idx === prevPage) {
+                    btn.classList.add('is-motion-blur');
+                }
+            }
+            this.carouselBlurTimer = window.setTimeout(() => {
+                this.carouselBlurTimer = 0;
+                for (const btn of this.carouselButtons) {
+                    btn.classList.remove('is-motion-blur');
+                }
+            }, 170);
+        }
+    }
+    syncCarouselLayout(animate) {
+        if (!this.carousel || !this.carouselTrack || this.carouselButtons.length === 0)
+            return;
+        // 1) Динамически проверяем запас ширины в капсуле (учитывая реальные ширины логотипа и правого плеера на RU/EN)
+        const computedHeader = window.getComputedStyle(this.header);
+        const padL = Number.parseFloat(computedHeader.paddingLeft || '0') || 0;
+        const padR = Number.parseFloat(computedHeader.paddingRight || '0') || 0;
+        const gapHeader = Number.parseFloat(computedHeader.columnGap || computedHeader.gap || '0') || 0;
+        const headerInnerW = Math.max(0, this.header.clientWidth - padL - padR);
+        const logoMark = this.header.querySelector('.logo-mark');
+        const logoText = this.header.querySelector('.logo-text');
+        const actionsEl = this.header.querySelector('.header-actions');
+        if (logoText && this.logoNaturalTextW <= 0 && !this.header.classList.contains('is-logo-fade')) {
+            const measured = logoText.scrollWidth;
+            if (measured > 0)
+                this.logoNaturalTextW = measured;
+        }
+        const logoFullW = (logoMark?.offsetWidth ?? 16) + 7 + (this.logoNaturalTextW || 56);
+        const actionsW = actionsEl?.offsetWidth ?? 0;
+        const availWithFullLogo = Math.max(0, headerInnerW - logoFullW - actionsW - gapHeader * 2);
+        // Считаем реальную ширину текущей тройки (предыдущая · активная · следующая)
+        const activeBtn = this.carouselButtons.find((b) => Number(b.dataset.page ?? -1) === this.activePage);
+        const prevBtn = this.carouselButtons.find((b) => Number(b.dataset.page ?? -1) === this.activePage - 1);
+        const nextBtn = this.carouselButtons.find((b) => Number(b.dataset.page ?? -1) === this.activePage + 1);
+        const trackStyle = window.getComputedStyle(this.carouselTrack);
+        const trackGap = Number.parseFloat(trackStyle.columnGap || trackStyle.gap || '14') || 14;
+        const sideWingW = Math.max(prevBtn?.offsetWidth ?? 0, nextBtn?.offsetWidth ?? 0);
+        const tripletNeedW = (activeBtn?.offsetWidth ?? 70) + sideWingW * 2 + trackGap * 2;
+        // Если при полном логотипе места не хватает под комфортную тройку — плавно растворяем подпись aDelete с blur,
+        // оставляя иконку логотипа на левом краю, и усиливаем краевой fade карусели у плеера
+        const shouldFadeLogo = availWithFullLogo < Math.min(220, Math.max(178, tripletNeedW * 0.88));
+        this.header.classList.toggle('is-logo-fade', shouldFadeLogo);
+        const viewW = this.carousel.clientWidth;
+        const isTight = viewW > 0 && tripletNeedW > viewW - 8;
+        this.carousel.classList.toggle('is-tight', isTight);
+        if (!activeBtn || viewW <= 0)
+            return;
+        // 2) Центрируем ровно центр активной кнопки в центре видимого окна карусели
+        const offset = viewW * 0.5 - (activeBtn.offsetLeft + activeBtn.offsetWidth * 0.5);
+        if (!animate) {
+            this.carouselTrack.classList.add('is-instant');
+            this.carouselTrack.style.transform = `translate3d(${offset.toFixed(2)}px, 0, 0)`;
+            void this.carouselTrack.offsetWidth;
+            this.carouselTrack.classList.remove('is-instant');
+        }
+        else {
+            this.carouselTrack.style.transform = `translate3d(${offset.toFixed(2)}px, 0, 0)`;
         }
     }
     // ───────────────────────────── разбиение на символы и кэш ─────────────────────────────
@@ -243,35 +422,40 @@ export class HeaderNavController {
         });
         this.header.addEventListener('pointerleave', () => {
             this.header.style.setProperty('--nav-sheen-opacity', '0');
-            this.resetAllMagnetOffsets();
+            this.resetAllMagnetOffsets(false);
         });
-        // 2) Кнопки вкладок: магнитное притяжение + короткий Bend-импульс + клик
+        // 2) Единая пружинно-магнитная физика + blur от скорости для ВСЕХ интерактивных элементов шапки
+        for (const m of this.magnets) {
+            m.el.addEventListener('pointerenter', (e) => {
+                if (!this.canRunMagnet(m, e))
+                    return;
+                const r = m.el.getBoundingClientRect();
+                // Компенсируем текущее смещение (m.x, m.y), чтобы база координат не дрожала при повторном заходе
+                m.rect = new DOMRect(r.left - m.x, r.top - m.y, r.width, r.height);
+                this.triggerMagnetPulse(m);
+                this.updateMagnetTarget(m, e.clientX, e.clientY);
+            });
+            m.el.addEventListener('pointermove', (e) => {
+                if (!this.canRunMagnet(m, e))
+                    return;
+                if (!m.rect) {
+                    const r = m.el.getBoundingClientRect();
+                    m.rect = new DOMRect(r.left - m.x, r.top - m.y, r.width, r.height);
+                }
+                this.updateMagnetTarget(m, e.clientX, e.clientY);
+            });
+            m.el.addEventListener('pointerleave', () => {
+                m.rect = null;
+                if (m.tx !== 0 || m.ty !== 0 || Math.abs(m.x) > 0.01 || Math.abs(m.y) > 0.01) {
+                    m.tx = 0;
+                    m.ty = 0;
+                    this.startMagnetLoop();
+                }
+            });
+        }
+        // Клики по вкладкам навигации (десктоп)
         for (const entry of this.entries) {
             const { btn, label, pageIndex } = entry;
-            let btnRect = null;
-            btn.addEventListener('pointerenter', (e) => {
-                if (e.pointerType !== 'mouse' || this.isOverflow || prefersReducedMotion())
-                    return;
-                btnRect = btn.getBoundingClientRect();
-                this.triggerHoverOpticalPulse(entry);
-            });
-            btn.addEventListener('pointermove', (e) => {
-                if (e.pointerType !== 'mouse' || this.isOverflow || prefersReducedMotion())
-                    return;
-                const rect = btnRect ?? btn.getBoundingClientRect();
-                btnRect = rect;
-                if (rect.width <= 0 || rect.height <= 0)
-                    return;
-                const nx = clamp(((e.clientX - rect.left) / rect.width) * 2 - 1, -1, 1);
-                const ny = clamp(((e.clientY - rect.top) / rect.height) * 2 - 1, -1, 1);
-                btn.style.setProperty('--mag-x', `${(nx * 2.5).toFixed(2)}px`);
-                btn.style.setProperty('--mag-y', `${(ny * 2.0).toFixed(2)}px`);
-            });
-            btn.addEventListener('pointerleave', () => {
-                btnRect = null;
-                btn.style.setProperty('--mag-x', '0px');
-                btn.style.setProperty('--mag-y', '0px');
-            });
             btn.addEventListener('click', (e) => {
                 if (performance.now() < this.suppressNextClickUntil) {
                     e.preventDefault();
@@ -352,7 +536,7 @@ export class HeaderNavController {
                 this.nav.classList.remove('is-dragging');
             }
             this.header.style.setProperty('--nav-sheen-opacity', '0');
-            this.resetAllMagnetOffsets();
+            this.resetAllMagnetOffsets(true);
         });
         // 6) Горизонтальная прокрутка ленты колесом мыши в overflow-режиме
         this.nav.addEventListener('wheel', (e) => {
@@ -363,6 +547,16 @@ export class HeaderNavController {
             const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
             this.nav.scrollLeft += delta;
         }, { passive: false });
+        // 7) Узкий режим: клик по соседней (или активной) вкладке в 3-элементной карусели
+        for (const btn of this.carouselButtons) {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const pageIdx = Number(btn.dataset.page ?? 0);
+                if (pageIdx !== this.activePage) {
+                    this.onSelectPage(pageIdx);
+                }
+            });
+        }
     }
     updateSheenFromClientX(clientX, visible) {
         if (prefersReducedMotion()) {
@@ -375,21 +569,144 @@ export class HeaderNavController {
         this.header.style.setProperty('--nav-pointer-x', `${x.toFixed(1)}px`);
         this.header.style.setProperty('--nav-sheen-opacity', visible && !this.isOverflow ? '1' : '0.45');
     }
-    triggerHoverOpticalPulse(entry) {
-        const { label } = entry;
-        window.clearTimeout(entry.pulseTimer);
-        label.classList.remove('is-bend-pulse');
-        void label.offsetWidth;
-        label.classList.add('is-bend-pulse');
-        entry.pulseTimer = window.setTimeout(() => {
-            label.classList.remove('is-bend-pulse');
-            entry.pulseTimer = 0;
+    registerMagnet(cfg) {
+        const scale = clamp(cfg.scale, 0.25, 1.5);
+        this.magnets.push({
+            el: cfg.el,
+            pulseTarget: cfg.pulseTarget,
+            rangeX: MAGNET_BASE_RANGE_X * scale,
+            rangeY: MAGNET_BASE_RANGE_Y * scale,
+            disableInOverflow: cfg.disableInOverflow,
+            x: 0,
+            y: 0,
+            vx: 0,
+            vy: 0,
+            tx: 0,
+            ty: 0,
+            blur: 0,
+            rect: null,
+            pulseTimer: 0,
+        });
+    }
+    canRunMagnet(m, e) {
+        if (e.pointerType !== 'mouse')
+            return false;
+        if (prefersReducedMotion() || isTouchOnlyDevice())
+            return false;
+        if (m.disableInOverflow && this.isOverflow)
+            return false;
+        return true;
+    }
+    updateMagnetTarget(m, clientX, clientY) {
+        const rect = m.rect;
+        if (!rect || rect.width <= 0 || rect.height <= 0)
+            return;
+        const nx = clamp(((clientX - rect.left) / rect.width) * 2 - 1, -1, 1);
+        const ny = clamp(((clientY - rect.top) / rect.height) * 2 - 1, -1, 1);
+        m.tx = nx * m.rangeX;
+        m.ty = ny * m.rangeY;
+        this.startMagnetLoop();
+    }
+    triggerMagnetPulse(m) {
+        const target = m.pulseTarget;
+        if (!target)
+            return;
+        window.clearTimeout(m.pulseTimer);
+        target.classList.remove('is-bend-pulse');
+        void target.offsetWidth;
+        target.classList.add('is-bend-pulse');
+        m.pulseTimer = window.setTimeout(() => {
+            target.classList.remove('is-bend-pulse');
+            m.pulseTimer = 0;
         }, 235);
     }
-    resetAllMagnetOffsets() {
-        for (const entry of this.entries) {
-            entry.btn.style.setProperty('--mag-x', '0px');
-            entry.btn.style.setProperty('--mag-y', '0px');
+    startMagnetLoop() {
+        if (this.magnetRafId !== 0 || this.disposed)
+            return;
+        this.magnetLastMs = performance.now();
+        this.magnetRafId = requestAnimationFrame(this.stepMagnets);
+    }
+    stepMagnets = (now) => {
+        this.magnetRafId = 0;
+        if (this.disposed)
+            return;
+        if (prefersReducedMotion() || isTouchOnlyDevice()) {
+            this.resetAllMagnetOffsets(true);
+            return;
+        }
+        const dt = clamp((now - this.magnetLastMs) / 1000, 0.001, 0.045);
+        this.magnetLastMs = now;
+        let anyActive = false;
+        for (const m of this.magnets) {
+            const dx = m.tx - m.x;
+            const dy = m.ty - m.y;
+            if (Math.abs(dx) < 0.025 &&
+                Math.abs(dy) < 0.025 &&
+                Math.abs(m.vx) < 0.35 &&
+                Math.abs(m.vy) < 0.35 &&
+                m.blur < 0.015) {
+                if (m.x !== m.tx || m.y !== m.ty || m.blur !== 0) {
+                    m.x = m.tx;
+                    m.y = m.ty;
+                    m.vx = 0;
+                    m.vy = 0;
+                    m.blur = 0;
+                    m.el.style.setProperty('--mag-x', m.x === 0 ? '0px' : `${m.x.toFixed(2)}px`);
+                    m.el.style.setProperty('--mag-y', m.y === 0 ? '0px' : `${m.y.toFixed(2)}px`);
+                    m.el.style.setProperty('--mag-blur', '0px');
+                }
+                continue;
+            }
+            const ax = dx * MAGNET_STIFFNESS - m.vx * MAGNET_DAMPING;
+            const ay = dy * MAGNET_STIFFNESS - m.vy * MAGNET_DAMPING;
+            m.vx += ax * dt;
+            m.vy += ay * dt;
+            m.x += m.vx * dt;
+            m.y += m.vy * dt;
+            const speed = Math.hypot(m.vx, m.vy);
+            const targetBlur = speed > 14 ? clamp((speed - 14) / 110, 0, 1.4) : 0;
+            m.blur += (targetBlur - m.blur) * (1 - Math.exp(-26 * dt));
+            if (m.blur < 0.012 && targetBlur === 0)
+                m.blur = 0;
+            m.el.style.setProperty('--mag-x', `${m.x.toFixed(2)}px`);
+            m.el.style.setProperty('--mag-y', `${m.y.toFixed(2)}px`);
+            m.el.style.setProperty('--mag-blur', m.blur > 0 ? `${m.blur.toFixed(2)}px` : '0px');
+            anyActive = true;
+        }
+        if (anyActive) {
+            this.magnetRafId = requestAnimationFrame(this.stepMagnets);
+        }
+    };
+    resetAllMagnetOffsets(immediate = false) {
+        if (immediate || prefersReducedMotion() || isTouchOnlyDevice()) {
+            cancelAnimationFrame(this.magnetRafId);
+            this.magnetRafId = 0;
+            for (const m of this.magnets) {
+                m.rect = null;
+                m.x = 0;
+                m.y = 0;
+                m.vx = 0;
+                m.vy = 0;
+                m.tx = 0;
+                m.ty = 0;
+                m.blur = 0;
+                m.el.style.setProperty('--mag-x', '0px');
+                m.el.style.setProperty('--mag-y', '0px');
+                m.el.style.setProperty('--mag-blur', '0px');
+            }
+            return;
+        }
+        let needLoop = false;
+        for (const m of this.magnets) {
+            m.rect = null;
+            if (m.tx !== 0 || m.ty !== 0 || Math.abs(m.x) > 0.02 || Math.abs(m.y) > 0.02 || m.blur > 0) {
+                m.tx = 0;
+                m.ty = 0;
+                needLoop = true;
+            }
+        }
+        if (needLoop) {
+            this.startMagnetLoop();
         }
     }
     // ───────────────────────────── пружинный индикатор активной вкладки ─────────────────────────────

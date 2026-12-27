@@ -8,9 +8,137 @@
   <title>Adilet Shamzaev — aDelete</title>
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
 
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem('theme'); } catch (e) {}
+      var isDark = saved === 'dark'
+        ? true
+        : saved === 'light'
+          ? false
+          : Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+    })();
+  </script>
+  <style>
+    html, body {
+      background: #ebe7df;
+    }
+    html[data-theme="dark"],
+    html[data-theme="dark"] body {
+      background: #07070a;
+    }
+    #site-preloader {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #ebe7df;
+      color: #111218;
+      opacity: 1;
+      pointer-events: auto;
+      transition: opacity 0.42s ease-out;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    html[data-theme="dark"] #site-preloader {
+      background: #07070a;
+      color: #f6f6f9;
+    }
+    #site-preloader.is-done {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .site-preloader-inner {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+    .site-preloader-key-wrap {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transform: translate3d(0, 0, 0) scale(1);
+      transition: transform 130ms cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: transform;
+    }
+    .site-preloader-key-wrap.is-pressed {
+      transform: translate3d(0, 2.5px, 0) scale(0.965);
+    }
+    .site-preloader-key {
+      display: block;
+      height: clamp(44px, 7vh, 72px);
+      width: auto;
+      aspect-ratio: 240 / 243;
+      object-fit: contain;
+      pointer-events: none;
+      filter: drop-shadow(0 1px 2px rgba(17, 18, 24, 0.14));
+      animation: site-preloader-key-breathe 2.2s ease-in-out infinite;
+      will-change: transform;
+    }
+    html[data-theme="dark"] .site-preloader-key {
+      filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.45));
+    }
+    .site-preloader-key-wrap.is-pressed .site-preloader-key {
+      animation: none;
+    }
+    @keyframes site-preloader-key-breathe {
+      0%, 100% {
+        transform: scale(1);
+      }
+      50% {
+        transform: scale(0.982);
+      }
+    }
+    .site-preloader-num {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 10.5px;
+      font-weight: 500;
+      letter-spacing: 0.1em;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+      opacity: 0.46;
+    }
+    .site-preloader-bar {
+      width: min(190px, 50vw);
+      height: 2px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(17, 18, 24, 0.14);
+    }
+    html[data-theme="dark"] .site-preloader-bar {
+      background: rgba(246, 246, 249, 0.16);
+    }
+    .site-preloader-fill {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: currentColor;
+      transform-origin: left center;
+      transform: scaleX(0);
+      will-change: transform;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #site-preloader {
+        transition-duration: 0.14s;
+      }
+      .site-preloader-key {
+        animation: none;
+      }
+      .site-preloader-key-wrap,
+      .site-preloader-key-wrap.is-pressed {
+        transform: none;
+        transition: none;
+      }
+    }
+  </style>
+
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,600;12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;600&family=Roboto+Flex:wdth,wght@25..151,100..1000&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,600;12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;600&family=Pixelify+Sans:wght@400;500;600&family=Roboto+Flex:wdth,wght@25..151,100..1000&display=swap" rel="stylesheet">
 
   <script type="importmap">
     {
@@ -23,6 +151,142 @@
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
+
+  <div id="site-preloader" role="status" aria-live="polite" aria-label="Loading">
+    <div class="site-preloader-inner">
+      <div id="site-preloader-key-wrap" class="site-preloader-key-wrap" aria-hidden="true">
+        <img
+          id="site-preloader-key"
+          class="site-preloader-key"
+          width="240"
+          height="243"
+          alt="Delete"
+          decoding="sync"
+          fetchpriority="high"
+        >
+      </div>
+      <div class="site-preloader-bar" aria-hidden="true">
+        <span id="site-preloader-fill" class="site-preloader-fill"></span>
+      </div>
+      <span id="site-preloader-num" class="site-preloader-num">0</span>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var root = document.getElementById('site-preloader');
+      var keyWrap = document.getElementById('site-preloader-key-wrap');
+      var keyEl = document.getElementById('site-preloader-key');
+      var numEl = document.getElementById('site-preloader-num');
+      var fillEl = document.getElementById('site-preloader-fill');
+      var reduced = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+      if (keyEl) {
+        var isDarkInit = document.documentElement.dataset.theme === 'dark';
+        keyEl.src = isDarkInit ? '../assets/preloader-key-dark.webp' : '../assets/preloader-key-light.webp';
+      }
+
+      var stages = { dom: false, fonts: false, bg: false, app: false };
+      var target = 6;
+      var display = 0;
+      var lastInt = 0;
+      var pressed = false;
+      var finished = false;
+      var rafId = 0;
+      var lastTs = performance.now();
+
+      function recomputeTarget() {
+        var sum = 6;
+        if (stages.dom) sum += 14;
+        if (stages.fonts) sum += 20;
+        if (stages.bg) sum += 45;
+        if (stages.app) sum += 15;
+        if (stages.dom && stages.fonts && stages.bg && stages.app) sum = 100;
+        if (sum > target) target = Math.min(100, sum);
+      }
+
+      function renderProgress(val) {
+        var clamped = Math.max(0, Math.min(100, val));
+        var rounded = Math.round(clamped);
+        if (rounded !== lastInt) {
+          lastInt = rounded;
+          if (numEl) numEl.textContent = String(rounded);
+        }
+        if (fillEl) {
+          fillEl.style.transform = 'scaleX(' + (clamped / 100).toFixed(4) + ')';
+        }
+        if (!pressed && !reduced && clamped >= 95 && keyWrap) {
+          pressed = true;
+          keyWrap.classList.add('is-pressed');
+        }
+      }
+
+      function finalize() {
+        if (finished) return;
+        finished = true;
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        renderProgress(100);
+        if (!reduced && keyWrap) {
+          pressed = true;
+          keyWrap.classList.add('is-pressed');
+        }
+        window.clearTimeout(safetyTimer);
+        var holdMs = reduced ? 20 : 150;
+        var fadeMs = reduced ? 160 : 450;
+        window.setTimeout(function () {
+          if (root) root.classList.add('is-done');
+          window.dispatchEvent(new Event('site-preloader-done'));
+          window.setTimeout(function () {
+            if (root && root.parentNode) root.parentNode.removeChild(root);
+          }, fadeMs);
+        }, holdMs);
+      }
+
+      function tick(ts) {
+        if (finished) return;
+        var dt = Math.min(0.05, Math.max(0.004, (ts - lastTs) / 1000));
+        lastTs = ts;
+        var rate = target >= 100 ? 11.5 : 6.5;
+        var next = display + (target - display) * (1 - Math.exp(-rate * dt));
+        if (next > display) display = next;
+        if (target >= 100 && 100 - display < 0.45) {
+          display = 100;
+          finalize();
+          return;
+        }
+        renderProgress(display);
+        rafId = requestAnimationFrame(tick);
+      }
+
+      // Страхующий таймаут 5s: даже при сбое WebGL или сети сайт гарантированно откроется
+      var safetyTimer = window.setTimeout(function () {
+        target = 100;
+      }, 5000);
+
+      rafId = requestAnimationFrame(tick);
+
+      window.__sitePreloader = {
+        markStage: function (name) {
+          if (finished || !(name in stages) || stages[name]) return;
+          stages[name] = true;
+          recomputeTarget();
+        },
+        setTarget: function (pct) {
+          if (finished) return;
+          var n = Number(pct);
+          if (Number.isFinite(n) && n > target) {
+            target = Math.min(100, n);
+          }
+        },
+        isDone: function () {
+          return finished;
+        }
+      };
+    })();
+  </script>
 
   <canvas id="bg-canvas"></canvas>
 
@@ -49,6 +313,17 @@
     let bgPaused = false;
     let bgGateInstalled = false;
     let setWasmPaused = null;
+    let bgRenderedFrames = 0;
+    let bgFirstFramesDone = false;
+
+    function notifyBgFrameRendered() {
+      if (bgFirstFramesDone) return;
+      bgRenderedFrames++;
+      if (bgRenderedFrames >= 2) {
+        bgFirstFramesDone = true;
+        window.__sitePreloader?.markStage('bg');
+      }
+    }
 
     function installBgLoopGate() {
       if (bgGateInstalled) return;
@@ -62,6 +337,11 @@
           bgLastRenderMs = now;
           return true;
         });
+        if (Array.isArray(MainLoop.postMainLoop)) {
+          MainLoop.postMainLoop.push(() => {
+            if (!bgPaused) notifyBgFrameRendered();
+          });
+        }
       }
       if (bgPaused) {
         setWasmPaused?.(1);
@@ -111,7 +391,17 @@
           'number', 'number', 'number',
           'number', 'number', 'number',
         ]);
+        window.__wasmReady = true;
         window.dispatchEvent(new Event('wasm-ready'));
+        // Фолбэк на 2 реальных rAF-кадра после инициализации WASM, если MainLoop.postMainLoop недоступен
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (!bgFirstFramesDone) {
+              bgFirstFramesDone = true;
+              window.__sitePreloader?.markStage('bg');
+            }
+          });
+        });
       }
     };
   </script>
@@ -129,12 +419,22 @@
     <div id="nav-shell" class="nav-shell">
       <nav id="header-nav" class="nav" aria-label="Main navigation">
         <button class="nav-btn" type="button" data-page="1" data-reserve="Музыка"><span class="btn-label" data-i18n="nav.music">Music</span></button>
-        <button class="nav-btn" type="button" data-page="2" data-reserve="Hakkımda"><span class="btn-label" data-i18n="nav.me">Me</span></button>
+        <button class="nav-btn" type="button" data-page="2" data-reserve="Обо мне"><span class="btn-label" data-i18n="nav.me">Me</span></button>
         <button class="nav-btn" type="button" data-page="3" data-reserve="Проекты"><span class="btn-label" data-i18n="nav.dev">Dev</span></button>
-        <button class="nav-btn" type="button" data-page="4" data-reserve="Fotoğraflar"><span class="btn-label" data-i18n="nav.photos">Photos</span></button>
+        <button class="nav-btn" type="button" data-page="4" data-reserve="Photos"><span class="btn-label" data-i18n="nav.photos">Photos</span></button>
         <button class="nav-btn" type="button" data-page="5" data-reserve="Контакты"><span class="btn-label" data-i18n="nav.contact">Contact</span></button>
         <span id="nav-indicator" class="nav-indicator" aria-hidden="true"></span>
       </nav>
+      <div id="header-carousel" class="header-carousel" role="navigation" aria-label="Section navigation">
+        <div id="header-carousel-track" class="header-carousel-track">
+          <button class="header-carousel-btn" type="button" data-page="0"><span class="header-carousel-label" data-i18n="nav.home">Home</span></button>
+          <button class="header-carousel-btn" type="button" data-page="1"><span class="header-carousel-label" data-i18n="nav.music">Music</span></button>
+          <button class="header-carousel-btn" type="button" data-page="2"><span class="header-carousel-label" data-i18n="nav.me">Me</span></button>
+          <button class="header-carousel-btn" type="button" data-page="3"><span class="header-carousel-label" data-i18n="nav.dev">Dev</span></button>
+          <button class="header-carousel-btn" type="button" data-page="4"><span class="header-carousel-label" data-i18n="nav.photos">Photos</span></button>
+          <button class="header-carousel-btn" type="button" data-page="5"><span class="header-carousel-label" data-i18n="nav.contact">Contact</span></button>
+        </div>
+      </div>
     </div>
     <div class="header-actions">
       <div class="header-audio" data-audio-gesture>

@@ -28,6 +28,12 @@ declare global {
     resizeGLCanvas?: () => void;
     setBgPaused?: (paused: boolean) => void;
     setBgTargetFps?: (fps: number) => void;
+    __wasmReady?: boolean;
+    __sitePreloader?: {
+      markStage: (stage: 'dom' | 'fonts' | 'bg' | 'app') => void;
+      setTarget: (pct: number) => void;
+      isDone: () => boolean;
+    };
     __musicPerf?: () => Record<string, unknown>;
   }
 }

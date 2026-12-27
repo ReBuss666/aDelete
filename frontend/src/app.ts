@@ -74,9 +74,19 @@ function initHomeScramble(isDeckScrolling: () => boolean): HomeScrambleControlle
     runSubs(force);
   };
 
-  window.setTimeout(() => {
-    replayAll(true);
-  }, 220);
+  const scheduleInitialReplay = (): void => {
+    window.setTimeout(() => {
+      replayAll(true);
+    }, 120);
+  };
+
+  if (window.__sitePreloader && !window.__sitePreloader.isDone()) {
+    window.addEventListener('site-preloader-done', scheduleInitialReplay, { once: true });
+  } else {
+    window.setTimeout(() => {
+      replayAll(true);
+    }, 220);
+  }
 
   heroName?.addEventListener('pointerenter', (e: PointerEvent) => {
     if (e.pointerType !== 'mouse' || isDeckScrolling()) return;
@@ -99,9 +109,35 @@ function initHomeScramble(isDeckScrolling: () => boolean): HomeScrambleControlle
 }
 
 function bootstrap(): void {
+  window.__sitePreloader?.markStage('dom');
+
+  if (document.fonts && typeof document.fonts.ready?.then === 'function') {
+    void document.fonts.ready
+      .then(() => {
+        window.__sitePreloader?.markStage('fonts');
+      })
+      .catch(() => {
+        window.__sitePreloader?.markStage('fonts');
+      });
+  } else {
+    window.__sitePreloader?.markStage('fonts');
+  }
+
   let currentLang: Lang = getInitialLang();
   let langSwirlDir = 1;
-  let isDark = localStorage.getItem('theme') === 'dark';
+  const savedTheme = (() => {
+    try {
+      return localStorage.getItem('theme');
+    } catch {
+      return null;
+    }
+  })();
+  let isDark =
+    savedTheme === 'dark'
+      ? true
+      : savedTheme === 'light'
+        ? false
+        : (window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false);
   let activePalette = generatePearlPalette(isDark);
   let cassetteScene: CassetteScene | null = null;
   let aboutMeView: AboutMeView | null = null;
@@ -137,21 +173,28 @@ function bootstrap(): void {
     }
   }
 
+  let bootstrapped = false;
   applyTranslations(currentLang);
   syncTheme(false);
-  window.addEventListener('wasm-ready', () => {
+  const onWasmReady = (): void => {
     window.resizeGLCanvas?.();
     window.setReducedMotion?.(isReducedMotion ? 1 : 0);
     syncTheme(false);
-    syncBgLoopPolicy();
-  });
+    if (bootstrapped) syncBgLoopPolicy();
+  };
+  window.addEventListener('wasm-ready', onWasmReady);
+  if (window.__wasmReady) {
+    onWasmReady();
+  }
 
-  document.getElementById('theme-btn')?.addEventListener('click', () => {
+  function toggleSiteTheme(): void {
     isDark = !isDark;
     localStorage.setItem('theme', isDark ? 'dark' : 'light');
     activePalette = generatePearlPalette(isDark);
     syncTheme(true);
-  });
+  }
+
+  document.getElementById('theme-btn')?.addEventListener('click', toggleSiteTheme);
 
   const PAGE_KEYS = [
     'nav.home',
@@ -173,6 +216,9 @@ function bootstrap(): void {
   const navShell = document.getElementById('nav-shell');
   const headerNavEl = document.getElementById('header-nav');
   const navIndicator = document.getElementById('nav-indicator');
+  const headerCarousel = document.getElementById('header-carousel');
+  const headerCarouselTrack = document.getElementById('header-carousel-track');
+  const headerCarouselButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.header-carousel-btn'));
   const homeFoot = document.getElementById('home-foot');
   const pullCue = document.getElementById('pull-cue');
   const pullCueLabel = pullCue?.querySelector<HTMLElement>('.pull-cue-label');
@@ -248,8 +294,9 @@ function bootstrap(): void {
       return;
     }
     const active = getActivePageIndex();
+    const keepVisibleForOutro = active === ME_PAGE_INDEX && Boolean(aboutMeView?.isInOutro());
     const shouldHide =
-      active !== MUSIC_PAGE_INDEX && headerScrollHidden && !headerCursorNearTop;
+      active !== MUSIC_PAGE_INDEX && !keepVisibleForOutro && headerScrollHidden && !headerCursorNearTop;
     header.classList.toggle('is-auto-hidden', shouldHide);
   }
 
@@ -457,6 +504,9 @@ function bootstrap(): void {
         lang: currentLang,
         isDark,
       });
+      mePanel.addEventListener('me:outro-change', () => {
+        syncHeaderVisibility();
+      });
     } catch {
       aboutMeView = null;
     }
@@ -582,7 +632,20 @@ function bootstrap(): void {
       }
     }
 
-    const meActive = active === ME_PAGE_INDEX && Math.abs(pageProgress - ME_PAGE_INDEX) < 0.55;
+    const mePanelEl = panels[ME_PAGE_INDEX];
+    const rawMeVis =
+      deck && mePanelEl && deck.clientWidth > 0
+        ? Math.max(0, Math.min(1, 1 - Math.abs(deck.scrollLeft - mePanelEl.offsetLeft) / deck.clientWidth))
+        : active === ME_PAGE_INDEX
+          ? 1
+          : 0;
+    const smoothMeVis = rawMeVis * rawMeVis * (3 - 2 * rawMeVis);
+    aboutMeView?.setDeckVisibility(smoothMeVis);
+
+    const meDist = Math.abs(pageProgress - ME_PAGE_INDEX);
+    // Гистерезис на свайп: случайный микро-свайп влево/вправо от Me не сбрасывает трек главы;
+    // деактивируем Me только при реальном уходе на соседнюю вкладку (~72% ширины), а активируем обратно на <= 42%.
+    const meActive = lastMeActive === true ? meDist < 0.72 : meDist <= 0.42;
     if (meActive !== lastMeActive) {
       lastMeActive = meActive;
       aboutMeView?.setActive(meActive);
@@ -644,9 +707,10 @@ function bootstrap(): void {
     }
 
     if (audioPlayBtn) {
-      audioPlayBtn.disabled = !hasTracks || hideHeaderControls;
-      audioPlayBtn.classList.toggle('is-playing', state.isPlaying);
-      const aria = t(currentLang, state.isPlaying ? 'audio.pauseAria' : 'audio.playAria');
+      const canTogglePlay = hasTracks || state.hasMeChapterAudio;
+      audioPlayBtn.disabled = !canTogglePlay || hideHeaderControls;
+      audioPlayBtn.classList.toggle('is-playing', state.isAnyPlaying);
+      const aria = t(currentLang, state.isAnyPlaying ? 'audio.pauseAria' : 'audio.playAria');
       audioPlayBtn.setAttribute('aria-label', aria);
       audioPlayBtn.title = aria;
     }
@@ -692,7 +756,7 @@ function bootstrap(): void {
 
   audioPlayBtn?.addEventListener('click', () => {
     audio.unlock(false);
-    audio.togglePlayPause();
+    audio.toggleActivePlayback();
   });
 
   function bindMusicSkipBtn(btn: HTMLButtonElement | null, action: () => void): void {
@@ -945,7 +1009,7 @@ function bootstrap(): void {
       lastNavPage = clamped;
       markDeckScrolling();
       startBarSweep(dir);
-      headerNav?.setActivePage(clamped, true);
+      headerNav?.setActivePage(clamped, true, dir);
     }
     deck.scrollTo({
       left: clamped * window.innerWidth,
@@ -954,12 +1018,40 @@ function bootstrap(): void {
   }
 
   if (header && navShell && headerNavEl && navIndicator) {
+    const logoEl = header.querySelector<HTMLElement>('.logo');
+    const logoTextEl = logoEl?.querySelector<HTMLElement>('.logo-text') ?? null;
+    const themeBtnEl = document.getElementById('theme-btn');
+    const extraMagnets: Array<{ el: HTMLElement; pulseTarget?: HTMLElement | null; scale?: number }> = [];
+
+    if (logoEl) {
+      extraMagnets.push({ el: logoEl, pulseTarget: logoTextEl, scale: 1 });
+    }
+    if (audioPrevBtn) {
+      extraMagnets.push({ el: audioPrevBtn, pulseTarget: null, scale: 0.68 });
+    }
+    if (audioPlayBtn) {
+      extraMagnets.push({ el: audioPlayBtn, pulseTarget: null, scale: 0.68 });
+    }
+    if (audioNextBtn) {
+      extraMagnets.push({ el: audioNextBtn, pulseTarget: null, scale: 0.68 });
+    }
+    if (langBtn) {
+      extraMagnets.push({ el: langBtn, pulseTarget: langBtn.querySelector<HTMLElement>('.btn-label'), scale: 0.92 });
+    }
+    if (themeBtnEl) {
+      extraMagnets.push({ el: themeBtnEl, pulseTarget: themeBtnEl.querySelector<HTMLElement>('.btn-label'), scale: 0.96 });
+    }
+
     headerNav = new HeaderNavController({
       header,
       navShell,
       nav: headerNavEl,
       buttons: navButtons,
       indicator: navIndicator,
+      extraMagnets,
+      carousel: headerCarousel,
+      carouselTrack: headerCarouselTrack,
+      carouselButtons: headerCarouselButtons,
       isDark,
       onSelectPage: (pageIdx) => goToPage(pageIdx),
     });
@@ -992,7 +1084,6 @@ function bootstrap(): void {
     if (e.code === 'KeyM') {
       e.preventDefault();
       audio.toggleMute();
-      if (!audio.isMuted()) audio.unlock(true);
       return;
     }
 
@@ -1001,7 +1092,8 @@ function bootstrap(): void {
         (tag === 'BUTTON' || tag === 'A') && (activeEl?.matches(':focus-visible') ?? false);
       if (!keyboardFocusedControl) {
         e.preventDefault();
-        audio.togglePlay();
+        audio.unlock(false);
+        audio.toggleActivePlayback();
       }
       return;
     }
@@ -1021,6 +1113,13 @@ function bootstrap(): void {
         e.preventDefault();
         cassetteScene.scrollGridByRows(dir * (isPage ? 4 : 1));
         return;
+      }
+      if (!isModalFocused && current === ME_PAGE_INDEX && dir > 0) {
+        if (aboutMeView?.isDownScrollBlocked()) {
+          e.preventDefault();
+          return;
+        }
+        aboutMeView?.notifyManualDownScroll();
       }
       const target = isModalFocused
         ? Array.from(
@@ -1589,8 +1688,8 @@ function bootstrap(): void {
   homeScramble = initHomeScramble(() => isDeckScrolling);
   syncDynamicLabels();
 
-  langBtn?.addEventListener('click', () => {
-    currentLang = getNextLang(currentLang);
+  function setSiteLang(nextLang: Lang): void {
+    currentLang = nextLang;
     applyTranslations(currentLang);
     headerNav?.onLanguageChanged();
     syncDynamicLabels();
@@ -1603,6 +1702,10 @@ function bootstrap(): void {
     }
     langSwirlDir = -langSwirlDir;
     window.triggerSwirl?.(langSwirlDir * 1.15);
+  }
+
+  langBtn?.addEventListener('click', () => {
+    setSiteLang(getNextLang(currentLang));
   });
 
   let targetHuePhase = 0;
@@ -1882,7 +1985,7 @@ function bootstrap(): void {
     }
 
     const bands = audio.getAudioBands();
-    const audioAudible = !audio.isMuted() && audio.isPlaying;
+    const audioAudible = !audio.isMuted() && audio.isAnyPlaying;
     const bgAudioActive = !isReducedMotion && audioAudible;
     window.setAudio?.(
       bgAudioActive ? bands.bass : 0,
@@ -2047,10 +2150,12 @@ function bootstrap(): void {
     }
   });
 
+  bootstrapped = true;
   syncBgLoopPolicy();
   if (!document.hidden) {
     tickRafId = requestAnimationFrame(tick);
   }
+  window.__sitePreloader?.markStage('app');
 }
 
 if (document.readyState === 'loading') {

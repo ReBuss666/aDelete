@@ -12,8 +12,14 @@ export interface AudioBands {
 export interface AudioState {
   tracks: readonly Track[];
   currentIndex: number;
-  /** Намерение «играет» (включая разгон ленты и удержание реверса из PLAYING). */
+  /** Намерение «играет» именно для основной кассеты (включая разгон ленты и удержание реверса из PLAYING). */
   isPlaying: boolean;
+  /** Играет любой активный источник звука (основная кассета ИЛИ трек главы Me). */
+  isAnyPlaying: boolean;
+  /** Прямо сейчас играет трек активной главы Me. */
+  isMeChapterPlaying: boolean;
+  /** На активной главе Me задан собственный аудиофайл (для состояния кнопки ▶/⏸). */
+  hasMeChapterAudio: boolean;
   currentTime: number;
   duration: number;
   loaded: boolean;
@@ -107,6 +113,13 @@ const SYNTH_REWIND_FACTOR = 2.6;
 const MUTE_STORAGE_KEY = 'audioMuted';
 const BASS_WEIGHTS = [0.5, 1.0, 1.0, 1.0, 1.0, 0.6] as const;
 
+// Equal-power кроссфейды для 02 // Me
+const ME_CURVE_POINTS = 96;
+const ME_XFADE_CASSETTE_SEC = 1.7;
+const ME_XFADE_CHAPTER_SEC = 1.5;
+const ME_TOGGLE_FADE_SEC = 0.22;
+const ME_READY_TIMEOUT_MS = 1200;
+
 export function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
   const total = Math.floor(seconds);
@@ -139,6 +152,181 @@ function rampParam(param: AudioParam, target: number, now: number, durationSec: 
   } else {
     param.linearRampToValueAtTime(target, end);
   }
+}
+
+/** Гарантированно сбрасывает запланированные переходы, фиксирует текущее значение и линейно доводит AudioParam до цели. */
+function anchorAndRampLinear(param: AudioParam, target: number, now: number, durationSec: number): void {
+  const current = Number.isFinite(param.value) ? param.value : target;
+  param.cancelScheduledValues(now);
+  param.setValueAtTime(current, now);
+  if (durationSec <= 0.008) {
+    param.setValueAtTime(target, now);
+    return;
+  }
+  param.linearRampToValueAtTime(target, now + durationSec);
+}
+
+/** Аналитический трекер кривой GainNode: позволяет без щелчков перехватывать equal-power фейд в любой миллисекунде. */
+interface EqualPowerTrack {
+  from: number;
+  to: number;
+  startTime: number;
+  duration: number;
+  shape: 'in' | 'out';
+}
+
+function createGainTrack(initial: number): EqualPowerTrack {
+  return { from: initial, to: initial, startTime: 0, duration: 0, shape: 'in' };
+}
+
+function sampleGainTrack(track: EqualPowerTrack, now: number): number {
+  if (track.duration <= 0.001 || now >= track.startTime + track.duration) {
+    return track.to;
+  }
+  if (now <= track.startTime) {
+    return track.from;
+  }
+  const u = clamp((now - track.startTime) / track.duration, 0, 1);
+  if (track.shape === 'in') {
+    return track.from + (track.to - track.from) * Math.sin(u * Math.PI * 0.5);
+  }
+  return track.to + (track.from - track.to) * Math.cos(u * Math.PI * 0.5);
+}
+
+function setGainImmediate(
+  param: AudioParam,
+  track: EqualPowerTrack,
+  value: number,
+  now: number
+): void {
+  const v = clamp(value, 0, 1);
+  // cancelScheduledValues(0) отменяет и уже запущенные активные setValueCurveAtTime (startTime < now),
+  // иначе при быстром свайпе туда-обратно старая кривая может перетереть новый фейд или уронить Gain в 0
+  param.cancelScheduledValues(0);
+  param.setValueAtTime(v, now);
+  track.from = v;
+  track.to = v;
+  track.startTime = now;
+  track.duration = 0;
+  track.shape = v >= 0.5 ? 'in' : 'out';
+}
+
+/**
+ * Бесшовный equal-power фейд через setValueCurveAtTime (Math.sin для нарастания, Math.cos для затухания):
+ * - считывает точное текущее значение (без скачков при перехвате на лету);
+ * - отменяет все прошлые/активные кривые через cancelScheduledValues(0), чтобы не ловить overlap при быстром свайпе;
+ * - фиксирует точку старта на `now`, а кривую запускает с `now + 0.001` (защита от NotSupportedError в Safari/Firefox/Chrome);
+ * - масштабирует длительность пропорционально остатку, если перехват произошёл посреди фейда.
+ */
+function scheduleEqualPowerFade(
+  param: AudioParam,
+  track: EqualPowerTrack,
+  target: number,
+  now: number,
+  baseDurationSec: number,
+  shape: 'in' | 'out',
+  scaleByRemaining = true
+): number {
+  const goal = clamp(target, 0, 1);
+  const current = clamp(sampleGainTrack(track, now), 0, 1);
+  const delta = Math.abs(goal - current);
+
+  param.cancelScheduledValues(0);
+  param.setValueAtTime(current, now);
+
+  if (baseDurationSec <= 0.012 || delta <= 0.0015) {
+    param.setValueAtTime(goal, now);
+    track.from = goal;
+    track.to = goal;
+    track.startTime = now;
+    track.duration = 0;
+    track.shape = shape;
+    return 0;
+  }
+
+  const effectiveDur = scaleByRemaining
+    ? Math.max(0.14, baseDurationSec * clamp(delta, 0.16, 1))
+    : baseDurationSec;
+
+  const curve = new Float32Array(ME_CURVE_POINTS);
+  const denom = ME_CURVE_POINTS - 1;
+  if (shape === 'in') {
+    for (let i = 0; i < ME_CURVE_POINTS; i++) {
+      const u = i / denom;
+      curve[i] = current + (goal - current) * Math.sin(u * Math.PI * 0.5);
+    }
+  } else {
+    for (let i = 0; i < ME_CURVE_POINTS; i++) {
+      const u = i / denom;
+      curve[i] = goal + (current - goal) * Math.cos(u * Math.PI * 0.5);
+    }
+  }
+  curve[0] = current;
+  curve[denom] = goal;
+
+  const curveStart = now + 0.001;
+  try {
+    param.setValueCurveAtTime(curve, curveStart, effectiveDur);
+  } catch {
+    param.linearRampToValueAtTime(goal, curveStart + effectiveDur);
+  }
+
+  track.from = current;
+  track.to = goal;
+  track.startTime = curveStart;
+  track.duration = effectiveDur;
+  track.shape = shape;
+  return effectiveDur;
+}
+
+/** Ждёт фактической готовности буфера (<audio> readyState >= 2), чтобы фейд-ин не «выстреливал» в середине кривой. */
+function waitForMediaDataReady(
+  el: HTMLAudioElement,
+  isStale: () => boolean,
+  timeoutMs = ME_READY_TIMEOUT_MS
+): Promise<boolean> {
+  if (isStale()) return Promise.resolve(false);
+  if (el.readyState >= 2) return Promise.resolve(true);
+
+  return new Promise<boolean>((resolve) => {
+    let done = false;
+    const finish = (ok: boolean): void => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      el.removeEventListener('canplay', onReady);
+      el.removeEventListener('playing', onReady);
+      el.removeEventListener('loadeddata', onReady);
+      el.removeEventListener('timeupdate', onReady);
+      el.removeEventListener('error', onFail);
+      resolve(ok && !isStale());
+    };
+    const onReady = (): void => {
+      if (isStale()) {
+        finish(false);
+      } else if (el.readyState >= 2) {
+        finish(true);
+      }
+    };
+    const onFail = (): void => finish(false);
+    const timer = window.setTimeout(() => finish(!isStale()), timeoutMs);
+
+    el.addEventListener('canplay', onReady);
+    el.addEventListener('playing', onReady);
+    el.addEventListener('loadeddata', onReady);
+    el.addEventListener('timeupdate', onReady);
+    el.addEventListener('error', onFail);
+  });
+}
+
+interface MeChapterSlot {
+  audio: HTMLAudioElement;
+  source: MediaElementAudioSourceNode | null;
+  gain: GainNode | null;
+  gainTrack: EqualPowerTrack;
+  fadeTimer: number;
+  url: string;
+  version: number;
 }
 
 function getAudioContextCtor(): typeof AudioContext | undefined {
@@ -178,11 +366,9 @@ export class AudioController {
   private peaking: BiquadFilterNode | null = null;
   private muffleGain: GainNode | null = null;
   private cassetteDuckGain: GainNode | null = null;
+  private readonly cassetteDuckTrack: EqualPowerTrack = createGainTrack(1);
   private meChapterMaster: GainNode | null = null;
-  private readonly meChapterSlots: [
-    { audio: HTMLAudioElement; source: MediaElementAudioSourceNode | null; gain: GainNode | null; fadeTimer: number; url: string },
-    { audio: HTMLAudioElement; source: MediaElementAudioSourceNode | null; gain: GainNode | null; fadeTimer: number; url: string },
-  ];
+  private readonly meChapterSlots: [MeChapterSlot, MeChapterSlot];
   private meActiveSlotIdx: 0 | 1 = 0;
   private mePendingChapterParams: MeChapterAudioParams | null = null;
   private meOneShotAnalyser: AnalyserNode | null = null;
@@ -193,6 +379,8 @@ export class AudioController {
   private analyser: AnalyserNode | null = null;
   private muteGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
+  private sfxLimiter: DynamicsCompressorNode | null = null;
+  private lisRewindStopper: ((fadeSec?: number) => void) | null = null;
   private hissGain: GainNode | null = null;
   private hissSource: AudioBufferSourceNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
@@ -202,6 +390,8 @@ export class AudioController {
   private activeTag: string | null = null;
   private currentIndex = -1;
   private loaded = false;
+  /** Единственный честный флаг намерения пользователя слушать музыку (меняется ТОЛЬКО по явному действию). */
+  private playingIntent = false;
   private wantsPlay = false;
   private engaged = false;
   private unlocked = false;
@@ -211,10 +401,15 @@ export class AudioController {
   private currentRate = 1;
   private meChapterParams: MeChapterAudioParams | null = null;
   private meUsingChapterTrack = false;
+  private meUserPaused = false;
+  private meCassetteOverride = false;
   private mePausedCassette = false;
   private meSavedCassetteTime = 0;
   private meDuckPauseTimer = 0;
+  private meDuckVersion = 0;
   private meChapterToken = 0;
+  /** Монотонный токен аудио-переходов: отсекает устаревшие таймеры пауз/кроссфейдов при быстрых свайпах. */
+  private transitionToken = 0;
   private readonly meBufferCache = new Map<string, AudioBuffer>();
   private readonly meMissingUrls = new Set<string>();
   private readonly meBufferJobs = new Map<string, Promise<AudioBuffer | null>>();
@@ -235,7 +430,6 @@ export class AudioController {
     dir: 0,
     strength: 0,
   };
-  private removeUnlockListeners: (() => void) | null = null;
 
   private scrub: ScrubState | null = null;
   private readonly reverseCache = new Map<string, AudioBuffer>();
@@ -258,12 +452,20 @@ export class AudioController {
     this.setPreservesPitch(false);
     this.muted = readStoredMute();
 
-    const makeMeSlot = () => {
+    const makeMeSlot = (): MeChapterSlot => {
       const el = new Audio();
       el.crossOrigin = 'anonymous';
       el.loop = true;
       el.preload = 'none';
-      return { audio: el, source: null, gain: null, fadeTimer: 0, url: '' };
+      return {
+        audio: el,
+        source: null,
+        gain: null,
+        gainTrack: createGainTrack(0),
+        fadeTimer: 0,
+        url: '',
+        version: 0,
+      };
     };
     this.meChapterSlots = [makeMeSlot(), makeMeSlot()];
 
@@ -272,10 +474,13 @@ export class AudioController {
     this.reverseCacheLimit = deviceMemory <= 4 || coarse ? 1 : 2;
 
     this.audio.addEventListener('play', () => {
-      if (!this.engaged && !this.scrub) {
+      const ctxLive = !this.ctx || this.ctx.state === 'running';
+      if (!this.engaged && !this.scrub && ctxLive) {
         // Внешний запуск (media keys / системный плеер)
         this.engaged = true;
         this.wantsPlay = true;
+        this.playingIntent = true;
+        this.meUserPaused = false;
       }
       this.emit();
     });
@@ -291,6 +496,9 @@ export class AudioController {
         // Внешняя пауза (наушники, системный плеер)
         this.engaged = false;
         this.wantsPlay = false;
+        if (!this.mePausedCassette && !this.meUsingChapterTrack) {
+          this.playingIntent = false;
+        }
       }
       this.emit();
     });
@@ -310,6 +518,7 @@ export class AudioController {
       } else {
         this.engaged = false;
         this.wantsPlay = false;
+        this.playingIntent = false;
         this.emit();
       }
     });
@@ -319,7 +528,6 @@ export class AudioController {
       this.emit();
     });
 
-    this.installUnlockListeners();
     this.installMediaSession();
   }
 
@@ -330,6 +538,9 @@ export class AudioController {
       tracks: this.tracks,
       currentIndex: this.currentIndex,
       isPlaying: this.isPlaying,
+      isAnyPlaying: this.isAnyPlaying,
+      isMeChapterPlaying: this.meUsingChapterTrack,
+      hasMeChapterAudio: Boolean(this.meChapterParams?.src && this.meChapterParams.mode !== 'oneshot'),
       currentTime: this.getPosition(),
       duration: this.getDuration(),
       loaded: this.loaded,
@@ -340,7 +551,17 @@ export class AudioController {
   }
 
   public get isPlaying(): boolean {
-    return this.wantsPlay && this.engaged;
+    const mediaLive = !this.audio.paused || this.scrub !== null;
+    const ctxLive = !this.ctx || this.ctx.state === 'running';
+    return this.wantsPlay && this.engaged && !this.mePausedCassette && mediaLive && ctxLive;
+  }
+
+  public get isAnyPlaying(): boolean {
+    return this.isPlaying || this.meUsingChapterTrack;
+  }
+
+  public get isMeChapterPlaying(): boolean {
+    return this.meUsingChapterTrack;
   }
 
   public subscribe(listener: AudioListener): () => void {
@@ -442,7 +663,9 @@ export class AudioController {
     if (isFirst) {
       const idx = Math.floor(Math.random() * tracks.length);
       this.loadIndex(idx);
-      this.wantsPlay = true;
+      this.playingIntent = false;
+      this.wantsPlay = false;
+      this.engaged = false;
     } else if (activeSrc) {
       const newIdx = tracks.findIndex((t) => t.src === activeSrc);
       this.currentIndex = newIdx >= 0 ? newIdx : tracks.length > 0 ? Math.min(this.currentIndex, tracks.length - 1) : -1;
@@ -485,34 +708,87 @@ export class AudioController {
 
   // ───────────────────────────── транспорт ─────────────────────────────
 
+  private beginMeTransition(): number {
+    const token = ++this.transitionToken;
+    this.meDuckVersion++;
+    window.clearTimeout(this.meDuckPauseTimer);
+    this.meDuckPauseTimer = 0;
+    return token;
+  }
+
   private releaseMeChapterForCassette(): void {
-    if (!this.meUsingChapterTrack && !this.mePausedCassette && !this.mePendingChapterParams) return;
+    const hadMeActivity =
+      this.meUsingChapterTrack ||
+      this.mePausedCassette ||
+      this.mePendingChapterParams !== null ||
+      this.meDuckPauseTimer !== 0 ||
+      this.hasAnyAudibleMeSlot();
+
+    if (!hadMeActivity) {
+      if (this.ctx && this.cassetteDuckGain) {
+        scheduleEqualPowerFade(
+          this.cassetteDuckGain.gain,
+          this.cassetteDuckTrack,
+          1,
+          this.ctx.currentTime,
+          ME_TOGGLE_FADE_SEC,
+          'in'
+        );
+      }
+      return;
+    }
+
+    const tToken = this.beginMeTransition();
     this.meChapterToken++;
     this.mePendingChapterParams = null;
     this.mePausedCassette = false;
-    this.stopMeChapterVoice(0.32);
-    if (this.ctx && this.cassetteDuckGain) {
-      const now = this.ctx.currentTime;
-      this.cassetteDuckGain.gain.cancelScheduledValues(now);
-      this.cassetteDuckGain.gain.setTargetAtTime(1, now, 0.1);
+    if (this.audio.paused) {
+      this.engaged = false;
     }
+    const now = this.ctx?.currentTime;
+    this.stopMeChapterVoice(0.28, now, tToken);
+    if (this.ctx && this.cassetteDuckGain) {
+      scheduleEqualPowerFade(
+        this.cassetteDuckGain.gain,
+        this.cassetteDuckTrack,
+        1,
+        now ?? this.ctx.currentTime,
+        0.25,
+        'in'
+      );
+    }
+  }
+
+  private enterMeCassetteOverride(): void {
+    if (this.meChapterParams?.src && this.meChapterParams.mode !== 'oneshot') {
+      this.meCassetteOverride = true;
+    }
+    this.meUserPaused = false;
+    this.releaseMeChapterForCassette();
   }
 
   public play(startDelayMs = 0): void {
     if (this.tracks.length === 0) return;
     if (this.currentIndex < 0) this.loadIndex(0);
     if (this.scrub) this.cancelScrub();
+    this.meUserPaused = false;
     this.releaseMeChapterForCassette();
-    this.wantsPlay = true;
     this.ensureGraph();
-    this.resumeContext();
-    if (!this.engaged || this.audio.paused) this.startPlayback('spinUp', startDelayMs);
-    this.emit();
+    if (!this.engaged || this.audio.paused || (this.ctx && this.ctx.state !== 'running')) {
+      void this.startPlayback('spinUp', startDelayMs);
+    }
   }
 
   public pause(): void {
     if (this.scrub) this.cancelScrub();
+    const tToken = this.beginMeTransition();
+    this.meChapterToken++;
+    this.playingIntent = false;
     this.wantsPlay = false;
+    this.meUserPaused = true;
+    if (this.hasAnyAudibleMeSlot()) {
+      this.stopMeChapterVoice(ME_TOGGLE_FADE_SEC, undefined, tToken);
+    }
     this.tapeStop();
     this.emit();
   }
@@ -526,15 +802,49 @@ export class AudioController {
     this.togglePlay();
   }
 
+  /**
+   * Единый владелец кнопки ▶ / ⏸ (и пробела) в шапке:
+   * - на главе Me с audioSrc (если пользователь не переключился на кассету кнопками < / >) управляет треком этой главы;
+   * - на интро «Обо мне», главах без audioSrc и любых других вкладках управляет основной кассетой.
+   */
+  public toggleActivePlayback(): void {
+    const hasChapterTrack = Boolean(
+      this.meChapterParams?.src && this.meChapterParams.mode !== 'oneshot'
+    );
+    if (hasChapterTrack && !this.meCassetteOverride) {
+      if (this.meUsingChapterTrack) {
+        this.pauseMeChapterAudio();
+      } else {
+        void this.resumeMeChapterAudio();
+      }
+      return;
+    }
+    this.togglePlay();
+  }
+
+  /** Ставит всю музыку сайта (трек главы Me и основную кассету) на паузу при запуске встроенного видео YouTube. */
+  public pauseAllForExternalMedia(): void {
+    const hasChapterContext = Boolean(this.meChapterParams?.src && this.meChapterParams.mode !== 'oneshot');
+    if (this.meUsingChapterTrack || this.hasAnyAudibleMeSlot() || hasChapterContext) {
+      this.pauseMeChapterAudio();
+    }
+    if (this.isPlaying || !this.audio.paused) {
+      this.pause();
+    }
+  }
+
   public playIndex(index: number, autoplay = true, direction?: 1 | -1, startDelayMs = 0): void {
     const track = this.tracks[index];
     if (!track) return;
     if (this.scrub) this.cancelScrub();
-    if (autoplay) this.releaseMeChapterForCassette();
+    if (autoplay) {
+      this.meUserPaused = false;
+      this.releaseMeChapterForCassette();
+    }
     this.progressScrubbing = false;
 
     if (index === this.currentIndex && this.audio.src) {
-      if (autoplay && !this.isPlaying) this.play(startDelayMs);
+      if (autoplay && (!this.isPlaying || this.audio.paused)) this.play(startDelayMs);
       return;
     }
 
@@ -550,6 +860,7 @@ export class AudioController {
       this.ensureGraph();
       this.resumeContext();
       this.clearStartHold();
+      this.playingIntent = true;
       this.wantsPlay = true;
       this.engaged = true;
       this.currentIndex = index;
@@ -589,11 +900,11 @@ export class AudioController {
     this.clearStartHold();
     this.loadIndex(index);
     if (autoplay) {
-      this.wantsPlay = true;
       this.ensureGraph();
-      this.resumeContext();
-      this.startPlayback('catch', startDelayMs);
+      void this.startPlayback('catch', startDelayMs);
     } else {
+      this.playingIntent = false;
+      this.wantsPlay = false;
       this.engaged = false;
     }
     this.updateMediaSession();
@@ -603,6 +914,7 @@ export class AudioController {
   public next(): void {
     const nav = this.getNavigableIndices();
     if (nav.length === 0) return;
+    this.enterMeCassetteOverride();
     const pos = nav.indexOf(this.currentIndex);
     const nextIdx = nav[(pos + 1) % nav.length] ?? 0;
     this.playIndex(nextIdx, true, 1);
@@ -611,11 +923,12 @@ export class AudioController {
   public prev(): void {
     const nav = this.getNavigableIndices();
     if (nav.length === 0) return;
+    this.enterMeCassetteOverride();
     if (this.getPosition() > 3 && this.currentIndex >= 0) {
       if (this.scrub) this.cancelScrub();
       this.triggerSkipWind(-1);
       this.audio.currentTime = 0;
-      if (!this.isPlaying) this.play();
+      if (!this.isPlaying || this.audio.paused) this.play();
       this.emit();
       return;
     }
@@ -677,47 +990,243 @@ export class AudioController {
   // ───────────────────────────── Me: чистые ручные треки по главам (без фильтров и питч-шифта) ─────────────────────────────
 
   /**
-   * Ручная привязка аудио к активной главе 02 // Me (после debounce 350 мс):
-   * - если `src` не задан или файл отсутствует (404 — тихо кэшируется) — основная кассета продолжает играть чисто;
-   * - если `src` есть и `mode === 'loop'` — чистый кроссфейд через GainNode (пауза кассеты с сохранением позиции,
-   *   запуск трека главы в оригинальном звучании без lowpass, реверба и изменения скорости);
-   * - если `mode === 'oneshot'` — проигрывает короткий звук поверх и не трогает кассету.
+   * Синхронно обновляет контекст активной главы Me (вызывается сразу при смене главы до debounce),
+   * чтобы нажатие ▶ / ⏸ в шапке всегда знало актуальный трек текущей главы и чтобы любая
+   * асинхронная загрузка предыдущей главы (например, Portal 2 при быстром вверх→вниз на Terraria)
+   * немедленно отменялась и не могла включиться поверх новой главы.
+   */
+  public setMeChapterContext(params: MeChapterAudioParams | null): void {
+    const prevId = this.meChapterParams?.id ?? null;
+    const prevSrc = this.meChapterParams?.src ?? null;
+    const nextId = params?.id ?? null;
+    const nextSrc = params?.src ?? null;
+    if (nextId !== prevId) {
+      this.meCassetteOverride = false;
+    }
+    if (nextId !== prevId || nextSrc !== prevSrc) {
+      this.meChapterToken++;
+    }
+    this.meChapterParams = params;
+    this.emit();
+  }
+
+  /** Ставит на паузу именно трек активной главы Me (кассета остаётся на паузе; полная тишина без щелчка). */
+  public pauseMeChapterAudio(): void {
+    const tToken = this.beginMeTransition();
+    this.meChapterToken++;
+    this.playingIntent = false;
+    this.wantsPlay = false;
+    this.meUserPaused = true;
+    this.mePendingChapterParams = null;
+
+    // Если кассета ещё доигрывала хвост затухания — мягко и быстро гасим её без щелчка
+    const duckVer = this.meDuckVersion;
+    if (!this.audio.paused) {
+      this.meSavedCassetteTime = this.audio.currentTime || this.meSavedCassetteTime;
+      const ctx = this.ctx;
+      if (ctx && this.cassetteDuckGain) {
+        const dur = scheduleEqualPowerFade(
+          this.cassetteDuckGain.gain,
+          this.cassetteDuckTrack,
+          0,
+          ctx.currentTime,
+          0.14,
+          'out'
+        );
+        if (dur > 0.01) {
+          this.meDuckPauseTimer = window.setTimeout(() => {
+            this.meDuckPauseTimer = 0;
+            if (this.meDuckVersion !== duckVer || this.transitionToken !== tToken) return;
+            if (!this.audio.paused) {
+              this.meSavedCassetteTime = this.audio.currentTime || this.meSavedCassetteTime;
+              this.pauseMediaSilently();
+            }
+          }, Math.round(dur * 1000) + 24);
+        } else {
+          this.pauseMediaSilently();
+        }
+      } else {
+        this.pauseMediaSilently();
+      }
+    }
+
+    this.stopMeOneShot();
+    this.stopMeChapterVoice(ME_TOGGLE_FADE_SEC, undefined, tToken);
+    this.emit();
+  }
+
+  /** Запускает или возобновляет с той же позиции трек активной главы Me на полной громкости (gain = 1.0). */
+  public async resumeMeChapterAudio(): Promise<boolean> {
+    const params = this.meChapterParams;
+    if (!params || !params.src || params.mode === 'oneshot') {
+      this.play();
+      return false;
+    }
+
+    const src = params.src;
+    if (this.meMissingUrls.has(src)) {
+      this.play();
+      return false;
+    }
+
+    const tToken = this.beginMeTransition();
+    const token = ++this.meChapterToken;
+    this.meUserPaused = false;
+    this.meCassetteOverride = false;
+    this.mePendingChapterParams = null;
+
+    this.ensureGraph();
+    const ctx = this.ctx;
+    if (!ctx || !this.meChapterMaster) return false;
+
+    if (ctx.state !== 'running') {
+      try {
+        await ctx.resume();
+      } catch {
+        return false;
+      }
+      if (
+        this.disposed ||
+        token !== this.meChapterToken ||
+        tToken !== this.transitionToken ||
+        (ctx.state as AudioContextState) !== 'running'
+      ) {
+        return false;
+      }
+    }
+    this.markUnlocked();
+
+    // Гарантируем чистую мастер-шину и рабочую громкость muteGain без остаточного залипания в 0
+    const masterNow = ctx.currentTime;
+    this.meChapterMaster.gain.cancelScheduledValues(0);
+    this.meChapterMaster.gain.setValueAtTime(1, masterNow);
+    if (this.muteGain) {
+      rampParam(this.muteGain.gain, this.muted ? 0 : 1, masterNow, 0.04, false);
+    }
+
+    // Ищем слот, где этот трек уже загружен (активный или соседний хвост) — возобновляем с той же позиции
+    const activeIdx = this.meActiveSlotIdx;
+    const altIdx: 0 | 1 = activeIdx === 0 ? 1 : 0;
+    const matchedIdx: 0 | 1 | -1 =
+      this.meChapterSlots[activeIdx].url === src && this.meChapterSlots[activeIdx].audio.src
+        ? activeIdx
+        : this.meChapterSlots[altIdx].url === src && this.meChapterSlots[altIdx].audio.src
+          ? altIdx
+          : -1;
+
+    if (matchedIdx !== -1) {
+      const slot = this.meChapterSlots[matchedIdx];
+      const otherSlot = this.meChapterSlots[matchedIdx === 0 ? 1 : 0];
+      if (!slot.gain) return false;
+
+      window.clearTimeout(slot.fadeTimer);
+      slot.fadeTimer = 0;
+      const version = ++slot.version;
+      slot.audio.loop = true;
+      slot.audio.playbackRate = 1;
+
+      if (slot.audio.paused) {
+        setGainImmediate(slot.gain.gain, slot.gainTrack, 0, ctx.currentTime);
+        try {
+          await slot.audio.play();
+        } catch (err) {
+          if (
+            this.disposed ||
+            token !== this.meChapterToken ||
+            tToken !== this.transitionToken ||
+            slot.version !== version
+          ) {
+            return false;
+          }
+          const name = err instanceof Error ? err.name : '';
+          if (name !== 'NotAllowedError' && name !== 'AbortError') {
+            this.meMissingUrls.add(src);
+          }
+          return false;
+        }
+        const isStale = (): boolean =>
+          this.disposed ||
+          token !== this.meChapterToken ||
+          tToken !== this.transitionToken ||
+          slot.version !== version;
+        const ready = await waitForMediaDataReady(slot.audio, isStale);
+        if (!ready || isStale()) {
+          // Паузим слот ТОЛЬКО если его ещё не перехватил более новый вызов
+          if (slot.version === version) {
+            slot.audio.pause();
+          }
+          return false;
+        }
+      }
+
+      const t0 = ctx.currentTime;
+      this.playingIntent = true;
+      this.fadeOutMeSlot(otherSlot, ME_TOGGLE_FADE_SEC, t0, tToken);
+      this.duckAndPauseCassetteForMe(ME_TOGGLE_FADE_SEC, t0, tToken);
+      scheduleEqualPowerFade(slot.gain.gain, slot.gainTrack, 1, t0, ME_TOGGLE_FADE_SEC, 'in');
+      this.meActiveSlotIdx = matchedIdx;
+      this.meUsingChapterTrack = true;
+      this.emit();
+      return true;
+    }
+
+    const started = await this.startMeChapterStream(src, token, tToken, ME_TOGGLE_FADE_SEC, true);
+    if (!started) return false;
+
+    this.playingIntent = true;
+    this.emit();
+    return true;
+  }
+
+  /**
+   * Ручная привязка аудио к активной главе 02 // Me (после debounce ~250 мс или сразу при возврате на Me):
+   * - если `src` не задан или файл отсутствует (404 — тихо кэшируется) — плавный equal-power возврат к кассете;
+   * - если стоит пауза (`!playingIntent` или `meUserPaused`) — обновляет контекст главы без автозапуска;
+   * - если тот же трек ещё доигрывает хвост в любом из 2 слотов — бесшовно подхватывает его с текущего gain → 1;
+   * - иначе — держит входящий GainNode в 0 до фактического старта буфера и запускает синхронный equal-power кроссфейд.
    */
   public async setMeChapterAudio(params: MeChapterAudioParams | null): Promise<boolean> {
+    const tToken = this.beginMeTransition();
     const token = ++this.meChapterToken;
+    const prevId = this.meChapterParams?.id ?? null;
+    const nextId = params?.id ?? null;
+    if (nextId !== prevId) {
+      this.meCassetteOverride = false;
+    }
     this.meChapterParams = params;
     this.mePendingChapterParams = null;
 
-    if (!params || !params.src) {
-      this.stopMeChapterVoice(0.42);
-      this.restoreCassetteFromMeDuck(0.42);
+    if (!params || !params.src || params.mode === 'oneshot') {
+      this.crossfadeMeBackToCassette(ME_XFADE_CASSETTE_SEC);
       this.emit();
       return false;
     }
 
-    if (params.mode === 'oneshot') {
-      this.stopMeChapterVoice(0.42);
-      this.restoreCassetteFromMeDuck(0.42);
+    // Пользователь переключил трек кассеты кнопками < / > на этой главе — не перебиваем кассету
+    if (this.meCassetteOverride) {
       this.emit();
       return false;
     }
 
     const src = params.src;
     if (this.meMissingUrls.has(src)) {
-      this.stopMeChapterVoice(0.4);
-      this.restoreCassetteFromMeDuck(0.4);
+      this.crossfadeMeBackToCassette(ME_XFADE_CASSETTE_SEC);
       this.emit();
       return false;
     }
 
-    // Если этот же трек уже играет в активном слоте — не прерываем его
-    const currentSlot = this.meChapterSlots[this.meActiveSlotIdx];
-    if (this.meUsingChapterTrack && currentSlot.url === src && !currentSlot.audio.paused) {
-      return true;
+    // Опираемся строго на намерение пользователя (playingIntent): внутренние свайпы его не сбрасывают,
+    // а если пользователь музыку не включал или нажал паузу — скролл/возврат остаётся тихим
+    const shouldAutoPlay = this.playingIntent && !this.meUserPaused;
+    if (!shouldAutoPlay) {
+      this.stopMeChapterVoice(ME_TOGGLE_FADE_SEC, undefined, tToken);
+      this.emit();
+      return false;
     }
 
     if (!this.unlocked) {
       this.mePendingChapterParams = params;
+      this.emit();
       return false;
     }
 
@@ -725,6 +1234,7 @@ export class AudioController {
     const ctx = this.ctx;
     if (!ctx || !this.meChapterMaster) {
       this.mePendingChapterParams = params;
+      this.emit();
       return false;
     }
 
@@ -733,26 +1243,72 @@ export class AudioController {
         await ctx.resume();
       } catch {
         this.mePendingChapterParams = params;
+        this.emit();
         return false;
       }
-      if (this.disposed || token !== this.meChapterToken || (ctx.state as AudioContextState) !== 'running') {
-        if (!this.disposed && token === this.meChapterToken) {
+      if (
+        this.disposed ||
+        token !== this.meChapterToken ||
+        tToken !== this.transitionToken ||
+        (ctx.state as AudioContextState) !== 'running'
+      ) {
+        if (!this.disposed && token === this.meChapterToken && tToken === this.transitionToken) {
           this.mePendingChapterParams = params;
         }
         return false;
       }
     }
 
-    const started = await this.startMeChapterStream(src, token);
+    // Гарантируем чистую мастер-шину и рабочую громкость muteGain без остаточного залипания в 0
+    const masterNow = ctx.currentTime;
+    this.meChapterMaster.gain.cancelScheduledValues(0);
+    this.meChapterMaster.gain.setValueAtTime(1, masterNow);
+    if (this.muteGain) {
+      rampParam(this.muteGain.gain, this.muted ? 0 : 1, masterNow, 0.04, false);
+    }
+
+    // 1) Бесшовный подхват (tail-catch): если этот трек ещё играет в активном ИЛИ затухающем соседнем слоте
+    const playingIdx = this.findPlayingMeSlotByUrl(src);
+    if (playingIdx !== -1) {
+      const slot = this.meChapterSlots[playingIdx];
+      const otherSlot = this.meChapterSlots[playingIdx === 0 ? 1 : 0];
+      if (slot.gain) {
+        window.clearTimeout(slot.fadeTimer);
+        slot.fadeTimer = 0;
+        slot.version++;
+
+        const t0 = ctx.currentTime;
+        const fromCassette = otherSlot.audio.paused && !this.audio.paused;
+        const xfadeSec = fromCassette ? ME_XFADE_CASSETTE_SEC : ME_XFADE_CHAPTER_SEC;
+
+        this.fadeOutMeSlot(otherSlot, xfadeSec, t0, tToken);
+        this.duckAndPauseCassetteForMe(ME_XFADE_CASSETTE_SEC, t0, tToken);
+        scheduleEqualPowerFade(slot.gain.gain, slot.gainTrack, 1, t0, xfadeSec, 'in');
+
+        this.meActiveSlotIdx = playingIdx;
+        this.meUsingChapterTrack = true;
+        this.emit();
+        return true;
+      }
+    }
+
+    // 2) Новый (или ранее остановленный) трек: выбираем тайминг кроссфейда (1.7s из кассеты, 1.5s между постами)
+    const comingFromCassette = !this.meUsingChapterTrack && !this.hasAnyAudibleMeSlot();
+    const xfadeSec = comingFromCassette ? ME_XFADE_CASSETTE_SEC : ME_XFADE_CHAPTER_SEC;
+
+    const started = await this.startMeChapterStream(src, token, tToken, xfadeSec, false);
     if (!started) {
-      if (!this.disposed && token === this.meChapterToken && !this.meMissingUrls.has(src)) {
+      if (
+        !this.disposed &&
+        token === this.meChapterToken &&
+        tToken === this.transitionToken &&
+        !this.meMissingUrls.has(src)
+      ) {
         this.mePendingChapterParams = params;
       }
       return false;
     }
 
-    // Плавно уводим кассету через GainNode и ставим на паузу с сохранением позиции
-    this.duckAndPauseCassetteForMe(0.45);
     this.emit();
     return true;
   }
@@ -797,9 +1353,7 @@ export class AudioController {
 
     // Мягкий короткий ducking кассеты на время one-shot сэмпла (без паузы и фильтров)
     if (!this.meUsingChapterTrack && this.cassetteDuckGain) {
-      const now = ctx.currentTime;
-      this.cassetteDuckGain.gain.cancelScheduledValues(now);
-      this.cassetteDuckGain.gain.setTargetAtTime(0.26, now, 0.06);
+      scheduleEqualPowerFade(this.cassetteDuckGain.gain, this.cassetteDuckTrack, 0.26, ctx.currentTime, 0.1, 'out');
     }
 
     const restoreAfter = (): void => {
@@ -812,9 +1366,7 @@ export class AudioController {
       window.clearTimeout(this.meOneShotDuckTimer);
       this.meOneShotDuckTimer = 0;
       if (!this.disposed && !this.meUsingChapterTrack && this.ctx && this.cassetteDuckGain) {
-        const t = this.ctx.currentTime;
-        this.cassetteDuckGain.gain.cancelScheduledValues(t);
-        this.cassetteDuckGain.gain.setTargetAtTime(1, t, 0.14);
+        scheduleEqualPowerFade(this.cassetteDuckGain.gain, this.cassetteDuckTrack, 1, this.ctx.currentTime, 0.18, 'in');
       }
     };
 
@@ -839,7 +1391,7 @@ export class AudioController {
   }
 
   /** Заполняет массив [0..1] живыми частотными полосами для EugeneZone (поддерживает и one-shot, и потоковый loop-трек). */
-  public fillMeOneShotBars(out: Float32Array): boolean {
+  public fillMeOneShotBars(out: Float32Array, chapterId = 'eugene'): boolean {
     const count = out.length;
     if (count === 0) return false;
     if (this.muted) {
@@ -856,7 +1408,7 @@ export class AudioController {
       maxBinCap = 44;
     } else if (
       this.meUsingChapterTrack &&
-      this.meChapterParams?.id === 'eugene' &&
+      (!chapterId || this.meChapterParams?.id === chapterId) &&
       this.analyser &&
       this.freqData
     ) {
@@ -905,15 +1457,40 @@ export class AudioController {
     }
   }
 
-  /** Чистый возврат к основной кассете при возврате на интро, нажатии ^ или уходе с вкладки Me. */
-  public resetMeAudio(durationSec = 0.45): void {
+  /** Чистый equal-power возврат к основной кассете при возврате на интро, нажатии ^ или уходе с вкладки Me. */
+  public resetMeAudio(durationSec = ME_XFADE_CASSETTE_SEC): void {
+    const hasBusySlot = this.meChapterSlots.some((s) => !s.audio.paused || s.url !== '');
+    const hadAnyMeState =
+      this.meChapterParams !== null ||
+      this.mePendingChapterParams !== null ||
+      this.meUsingChapterTrack ||
+      this.mePausedCassette ||
+      this.meUserPaused ||
+      this.meCassetteOverride ||
+      this.meOneShotPlaying ||
+      this.meDuckPauseTimer !== 0 ||
+      hasBusySlot ||
+      this.hasAnyAudibleMeSlot();
+
+    // Всегда инвалидируем летящие async-запросы глав, даже если они ещё ждут буфер до readyState
     this.meChapterToken++;
+
+    if (!hadAnyMeState) return;
+
+    const wasUserPaused = this.meUserPaused;
     this.meChapterParams = null;
     this.mePendingChapterParams = null;
+    this.meCassetteOverride = false;
 
     this.stopMeOneShot();
-    this.stopMeChapterVoice(durationSec);
-    this.restoreCassetteFromMeDuck(durationSec);
+    this.stopLisRewind(0.04);
+    // Внутренний уход с Me НИКОГДА не сбрасывает playingIntent: если пользователь слушал музыку —
+    // crossfadeMeBackToCassette плавно переведёт её на кассету; если была пауза — сохранит тишину
+    this.crossfadeMeBackToCassette(durationSec);
+    if (wasUserPaused || !this.playingIntent) {
+      this.wantsPlay = false;
+    }
+    this.meUserPaused = false;
     this.emit();
   }
 
@@ -979,138 +1556,413 @@ export class AudioController {
     return job;
   }
 
-  private async startMeChapterStream(url: string, token: number): Promise<boolean> {
+  private hasAnyAudibleMeSlot(): boolean {
+    const now = this.ctx?.currentTime ?? 0;
+    for (const slot of this.meChapterSlots) {
+      if (!slot.audio.paused && sampleGainTrack(slot.gainTrack, now) > 0.002) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public getPlayingMeChapterSrc(): string | null {
+    if (!this.meUsingChapterTrack) return null;
+    const slot = this.meChapterSlots[this.meActiveSlotIdx];
+    return !slot.audio.paused && slot.url ? slot.url : null;
+  }
+
+  /**
+   * Проверяет, что прямо сейчас в Me без рассинхрона играет именно ожидаемый трек главы `expectedSrc`
+   * (или если пользователь сам поставил паузу / переключился на кассету — ничего догружать не нужно).
+   */
+  public isMeChapterAudioSettled(expectedSrc: string): boolean {
+    if (!this.unlocked || this.meUserPaused || this.meCassetteOverride) return true;
+    if (this.meMissingUrls.has(expectedSrc)) return true;
+    if (!this.playingIntent) return true;
+    if (!this.meUsingChapterTrack) return false;
+
+    const activeSlot = this.meChapterSlots[this.meActiveSlotIdx];
+    const otherSlot = this.meChapterSlots[this.meActiveSlotIdx === 0 ? 1 : 0];
+    if (activeSlot.url !== expectedSrc || activeSlot.audio.paused) return false;
+    if (activeSlot.gainTrack.to < 0.95) return false;
+    if (!otherSlot.audio.paused && otherSlot.gainTrack.to > 0.05) return false;
+    return true;
+  }
+
+  private findPlayingMeSlotByUrl(url: string): 0 | 1 | -1 {
+    const activeIdx = this.meActiveSlotIdx;
+    const altIdx: 0 | 1 = activeIdx === 0 ? 1 : 0;
+    const activeSlot = this.meChapterSlots[activeIdx];
+    if (activeSlot.url === url && !activeSlot.audio.paused) return activeIdx;
+    const altSlot = this.meChapterSlots[altIdx];
+    if (altSlot.url === url && !altSlot.audio.paused) return altIdx;
+    return -1;
+  }
+
+  /**
+   * Запускает новый поток главы Me с защитой от буферных скачков:
+   * держит входящий GainNode строго в 0 до `await play()` и `readyState >= 2`,
+   * после чего в один и тот же тик `ctx.currentTime` запускает equal-power sin (0 → 1)
+   * и одновременный equal-power cos (current → 0) на предыдущем слоте и основной кассете.
+   */
+  private async startMeChapterStream(
+    url: string,
+    token: number,
+    tToken: number,
+    xfadeSec: number,
+    fromManualToggle: boolean
+  ): Promise<boolean> {
     const ctx = this.ctx;
     if (!ctx || !this.meChapterMaster) return false;
 
-    const prevIdx = this.meActiveSlotIdx;
-    const nextIdx: 0 | 1 = prevIdx === 0 ? 1 : 0;
+    const activeIdx = this.meActiveSlotIdx;
+    const altIdx: 0 | 1 = activeIdx === 0 ? 1 : 0;
+    const activeSlot = this.meChapterSlots[activeIdx];
+    // Если нужный трек уже загружен в остановленном активном слоте (например, вернулись в Me после ухода),
+    // переиспользуем именно его без повторного скачивания и риска AbortError
+    const nextIdx: 0 | 1 =
+      activeSlot.audio.paused && activeSlot.url === url && Boolean(activeSlot.audio.src)
+        ? activeIdx
+        : altIdx;
+    const prevIdx: 0 | 1 = nextIdx === 0 ? 1 : 0;
     const prevSlot = this.meChapterSlots[prevIdx];
     const nextSlot = this.meChapterSlots[nextIdx];
 
     if (!nextSlot.gain) return false;
 
-    // Отменяем прошлый таймер затухания на выбранном слоте и готовим поток
+    // Гарантируем полную громкость чистой шины Me (без случайного дрейфа GainNode)
+    const masterNow = ctx.currentTime;
+    this.meChapterMaster.gain.cancelScheduledValues(0);
+    this.meChapterMaster.gain.setValueAtTime(1, masterNow);
+
+    // Отменяем прошлый таймер затухания на выбранном слоте и поднимаем токен версии
     window.clearTimeout(nextSlot.fadeTimer);
     nextSlot.fadeTimer = 0;
+    const version = ++nextSlot.version;
+
+    // Если переиспользуемый слот ещё слышно доигрывал хвост (быстрый скролл через 3+ глав) — 20мс de-click до смены src
+    const recycleGain = sampleGainTrack(nextSlot.gainTrack, ctx.currentTime);
+    if (!nextSlot.audio.paused && recycleGain > 0.01) {
+      scheduleEqualPowerFade(nextSlot.gain.gain, nextSlot.gainTrack, 0, ctx.currentTime, 0.02, 'out', false);
+      await new Promise<void>((r) => window.setTimeout(r, 24));
+      if (
+        this.disposed ||
+        token !== this.meChapterToken ||
+        tToken !== this.transitionToken ||
+        nextSlot.version !== version
+      ) {
+        return false;
+      }
+      nextSlot.audio.pause();
+    }
+
+    // Если в этом слоте уже загружен тот же самый трек (например, быстрый вверх→вниз или возврат на Me),
+    // не сбрасываем src повторно (в Firefox/Zen это вызывает AbortError и срыв загрузки)
+    const reuseLoaded = nextSlot.url === url && Boolean(nextSlot.audio.src) && nextSlot.audio.readyState >= 2;
     nextSlot.url = url;
     nextSlot.audio.loop = true;
-    nextSlot.audio.src = url;
-    nextSlot.audio.currentTime = 0;
-
-    const now = ctx.currentTime;
-    nextSlot.gain.gain.cancelScheduledValues(now);
-    nextSlot.gain.gain.setValueAtTime(0.0001, now);
-
-    try {
-      await nextSlot.audio.play();
-    } catch (err) {
-      const name = err instanceof Error ? err.name : '';
-      if (name !== 'NotAllowedError' && name !== 'AbortError') {
-        this.meMissingUrls.add(url);
+    nextSlot.audio.playbackRate = 1;
+    if (!reuseLoaded) {
+      nextSlot.audio.src = url;
+      try {
+        nextSlot.audio.currentTime = 0;
+      } catch {
+        /* ignore until metadata loads */
       }
-      nextSlot.url = '';
+    }
+
+    // Держим GainNode строго в 0 до реального старта буфера
+    setGainImmediate(nextSlot.gain.gain, nextSlot.gainTrack, 0, ctx.currentTime);
+
+    const isStale = (): boolean =>
+      this.disposed ||
+      token !== this.meChapterToken ||
+      tToken !== this.transitionToken ||
+      nextSlot.version !== version;
+
+    const tryPlaySlot = async (): Promise<boolean> => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await nextSlot.audio.play();
+          return true;
+        } catch (err) {
+          if (isStale()) return false;
+          const name = err instanceof Error ? err.name : '';
+          if (name === 'AbortError' && attempt === 0) {
+            await new Promise<void>((r) => window.setTimeout(r, 36));
+            if (isStale()) return false;
+            continue;
+          }
+          // Помечаем URL отсутствующим ТОЛЬКО если браузер явно сообщил MEDIA_ERR_SRC_NOT_SUPPORTED (реальный 404/битый файл)
+          if (
+            name !== 'NotAllowedError' &&
+            name !== 'AbortError' &&
+            nextSlot.audio.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+          ) {
+            this.meMissingUrls.add(url);
+          }
+          return false;
+        }
+      }
+      return false;
+    };
+
+    const played = await tryPlaySlot();
+    if (!played || isStale()) {
+      if (nextSlot.version === version) {
+        nextSlot.audio.pause();
+        if (!reuseLoaded) nextSlot.url = '';
+      }
       return false;
     }
 
-    if (this.disposed || token !== this.meChapterToken) {
-      nextSlot.audio.pause();
-      nextSlot.url = '';
+    const ready = await waitForMediaDataReady(nextSlot.audio, isStale);
+    if (!ready || isStale()) {
+      // Никогда не трогаем слот, если его уже перехватил более новый вызов (nextSlot.version !== version)
+      if (nextSlot.version === version) {
+        nextSlot.audio.pause();
+        if (!reuseLoaded) nextSlot.url = '';
+      }
       return false;
     }
 
-    // Плавно уводим предыдущий слот и поднимаем новый (чистый GainNode-кроссфейд без фильтров)
-    this.fadeOutMeSlot(prevSlot, 0.48);
+    // Точка синхронного equal-power кроссфейда: оба трека (входящий и уходящий/кассета) перекрываются одновременно
+    const t0 = ctx.currentTime;
+    const fadeSec = Math.max(0.12, xfadeSec);
+    const cassetteFadeSec = fromManualToggle ? ME_TOGGLE_FADE_SEC : ME_XFADE_CASSETTE_SEC;
 
-    const startTime = ctx.currentTime;
-    nextSlot.gain.gain.cancelScheduledValues(startTime);
-    nextSlot.gain.gain.setValueAtTime(0.0001, startTime);
-    nextSlot.gain.gain.setTargetAtTime(1, startTime, 0.22);
+    this.fadeOutMeSlot(prevSlot, fadeSec, t0, tToken);
+    this.duckAndPauseCassetteForMe(cassetteFadeSec, t0, tToken);
+
+    setGainImmediate(nextSlot.gain.gain, nextSlot.gainTrack, 0, t0);
+    scheduleEqualPowerFade(nextSlot.gain.gain, nextSlot.gainTrack, 1, t0, fadeSec, 'in', false);
 
     this.meActiveSlotIdx = nextIdx;
     this.meUsingChapterTrack = true;
     return true;
   }
 
-  private fadeOutMeSlot(
-    slot: { audio: HTMLAudioElement; gain: GainNode | null; fadeTimer: number; url: string },
-    fadeSec: number
-  ): void {
+  private fadeOutMeSlot(slot: MeChapterSlot, fadeSec: number, atTime?: number, expectedToken?: number): void {
     window.clearTimeout(slot.fadeTimer);
     slot.fadeTimer = 0;
+    const version = ++slot.version;
+    const token = expectedToken ?? this.transitionToken;
     const ctx = this.ctx;
-    if (ctx && slot.gain && fadeSec > 0.01) {
-      const now = ctx.currentTime;
-      slot.gain.gain.cancelScheduledValues(now);
-      slot.gain.gain.setTargetAtTime(0, now, Math.max(0.04, fadeSec * 0.34));
-      slot.fadeTimer = window.setTimeout(() => {
-        slot.fadeTimer = 0;
+    if (ctx && slot.gain && fadeSec > 0.01 && !slot.audio.paused) {
+      const t0 = atTime ?? ctx.currentTime;
+      const effectiveDur = scheduleEqualPowerFade(
+        slot.gain.gain,
+        slot.gainTrack,
+        0,
+        t0,
+        fadeSec,
+        'out'
+      );
+      if (effectiveDur > 0.01) {
+        slot.fadeTimer = window.setTimeout(() => {
+          slot.fadeTimer = 0;
+          if (slot.version !== version) return;
+          if (this.transitionToken !== token) return;
+          if (this.meUsingChapterTrack && this.meChapterSlots[this.meActiveSlotIdx] === slot) return;
+          slot.audio.pause();
+        }, Math.round(effectiveDur * 1000) + 60);
+      } else {
         slot.audio.pause();
-      }, Math.round(fadeSec * 1000) + 120);
+      }
     } else {
       if (ctx && slot.gain) {
-        slot.gain.gain.cancelScheduledValues(ctx.currentTime);
-        slot.gain.gain.setValueAtTime(0, ctx.currentTime);
+        setGainImmediate(slot.gain.gain, slot.gainTrack, 0, atTime ?? ctx.currentTime);
       }
       slot.audio.pause();
     }
   }
 
-  private stopMeChapterVoice(fadeSec: number): void {
+  private stopMeChapterVoice(fadeSec: number, atTime?: number, expectedToken?: number): void {
     this.meUsingChapterTrack = false;
     for (const slot of this.meChapterSlots) {
-      this.fadeOutMeSlot(slot, fadeSec);
+      this.fadeOutMeSlot(slot, fadeSec, atTime, expectedToken);
     }
   }
 
-  private duckAndPauseCassetteForMe(fadeSec: number): void {
+  /** Одновременный equal-power увод кассеты (current → 0); реальный pause() вызывается строго после конца хвоста. */
+  private duckAndPauseCassetteForMe(fadeSec: number, atTime?: number, expectedToken?: number): void {
     window.clearTimeout(this.meDuckPauseTimer);
     this.meDuckPauseTimer = 0;
+    const ver = ++this.meDuckVersion;
+    const token = expectedToken ?? this.transitionToken;
 
     const ctx = this.ctx;
+    let effectiveDur = 0;
     if (ctx && this.cassetteDuckGain) {
-      const now = ctx.currentTime;
-      this.cassetteDuckGain.gain.cancelScheduledValues(now);
-      this.cassetteDuckGain.gain.setTargetAtTime(0, now, Math.max(0.05, fadeSec * 0.35));
+      effectiveDur = scheduleEqualPowerFade(
+        this.cassetteDuckGain.gain,
+        this.cassetteDuckTrack,
+        0,
+        atTime ?? ctx.currentTime,
+        fadeSec,
+        'out'
+      );
     }
 
-    if (!this.audio.paused && this.wantsPlay) {
+    if ((!this.audio.paused || this.engaged) && (this.wantsPlay || this.playingIntent)) {
       this.mePausedCassette = true;
-      this.meSavedCassetteTime = this.audio.currentTime || 0;
-      this.meDuckPauseTimer = window.setTimeout(() => {
-        this.meDuckPauseTimer = 0;
-        if (this.mePausedCassette && !this.audio.paused) {
-          this.meSavedCassetteTime = this.audio.currentTime || this.meSavedCassetteTime;
+      this.clearStartHold();
+      this.tapeToken++;
+      this.meSavedCassetteTime = this.audio.currentTime || this.meSavedCassetteTime;
+      if (!this.audio.paused) {
+        if (effectiveDur > 0.01) {
+          this.meDuckPauseTimer = window.setTimeout(() => {
+            this.meDuckPauseTimer = 0;
+            if (this.meDuckVersion !== ver || this.transitionToken !== token) return;
+            if (this.mePausedCassette && !this.audio.paused) {
+              this.meSavedCassetteTime = this.audio.currentTime || this.meSavedCassetteTime;
+              this.pauseMediaSilently();
+            }
+          }, Math.round(effectiveDur * 1000) + 60);
+        } else {
           this.pauseMediaSilently();
         }
-      }, Math.round(fadeSec * 1000) + 60);
+      }
     }
   }
 
-  private restoreCassetteFromMeDuck(fadeSec: number): void {
-    window.clearTimeout(this.meDuckPauseTimer);
-    this.meDuckPauseTimer = 0;
+  /**
+   * Настоящее одновременное наложение при выходе из главы Me обратно в кассету:
+   * - если `playingIntent === true` (пользователь слушает музыку — неважно, запускал ли он кассету или стартовал сразу с главы Me),
+   *   кассета возобновляется на gain = 0 и синхронно с уходом слота главы (cos) выходит по equal-power sin (0 → 1);
+   * - при быстром свайпе обратно в Me `transitionToken` мгновенно отменяет все летящие таймеры и async-колбэки.
+   */
+  private crossfadeMeBackToCassette(fadeSec: number): void {
+    const tToken = this.beginMeTransition();
+    const duckVer = this.meDuckVersion;
+    const ctx = this.ctx;
 
-    if (this.mePausedCassette) {
+    const shouldResumeCassette =
+      this.playingIntent && !this.meUserPaused && this.currentIndex >= 0 && this.tracks.length > 0;
+
+    if (shouldResumeCassette) {
       this.mePausedCassette = false;
-      if (this.wantsPlay && this.audio.paused && this.currentIndex >= 0) {
-        if (Number.isFinite(this.meSavedCassetteTime) && this.meSavedCassetteTime > 0) {
-          try {
-            this.audio.currentTime = this.meSavedCassetteTime;
-          } catch {
-            /* ignore */
-          }
+      this.wantsPlay = true;
+
+      // Случай A: кассета ещё не успела встать на паузу (быстрый возврат) — подхватываем хвост синхронно
+      if (!this.audio.paused) {
+        const t0 = ctx?.currentTime;
+        this.engaged = true;
+        this.stopMeChapterVoice(fadeSec, t0, tToken);
+        if (ctx && this.cassetteDuckGain) {
+          scheduleEqualPowerFade(
+            this.cassetteDuckGain.gain,
+            this.cassetteDuckTrack,
+            1,
+            t0 ?? ctx.currentTime,
+            fadeSec,
+            'in'
+          );
         }
-        this.setRate(1);
-        void this.audio.play().catch(() => { /* ignore */ });
+        return;
       }
+
+      // Случай B: кассета на паузе (либо пользователь стартовал воспроизведение прямо на главе Me) —
+      // восстанавливаем позицию на gain = 0, ждём буфер и делаем синхронный equal-power кроссфейд
+      this.ensureGraph();
+      const activeCtx = this.ctx;
+      if (Number.isFinite(this.meSavedCassetteTime) && this.meSavedCassetteTime > 0) {
+        try {
+          this.audio.currentTime = this.meSavedCassetteTime;
+        } catch {
+          /* ignore */
+        }
+      }
+      this.setRate(1);
+      if (activeCtx) {
+        const now = activeCtx.currentTime;
+        if (this.muteGain) {
+          rampParam(this.muteGain.gain, this.muted ? 0 : 1, now, 0.03, false);
+        }
+        if (this.tapeGain) {
+          anchorAndRampLinear(this.tapeGain.gain, 1, now, 0.02);
+        }
+        if (this.cassetteDuckGain) {
+          setGainImmediate(this.cassetteDuckGain.gain, this.cassetteDuckTrack, 0, now);
+        }
+      }
+      this.engaged = true;
+      this.meUsingChapterTrack = false;
+
+      const isStale = (): boolean =>
+        this.disposed || this.transitionToken !== tToken || this.meDuckVersion !== duckVer;
+
+      const resumeCtxIfNeeded =
+        activeCtx && activeCtx.state !== 'running'
+          ? activeCtx.resume().catch(() => { /* ignore */ })
+          : Promise.resolve();
+
+      void resumeCtxIfNeeded
+        .then(() => {
+          if (isStale()) return false;
+          return Promise.resolve(this.audio.play()).then(() => waitForMediaDataReady(this.audio, isStale));
+        })
+        .then((ready) => {
+          if (isStale()) {
+            // Если за время ожидания буфера пользователь уже вернулся в главу Me или нажал паузу,
+            // гарантируем, что кассета не останется играть поверх главы или в паузе
+            if (!this.disposed && !this.audio.paused) {
+              if (!this.playingIntent) {
+                this.pauseMediaSilently();
+              } else if (this.meUsingChapterTrack && this.meDuckPauseTimer === 0) {
+                this.mePausedCassette = true;
+                this.meSavedCassetteTime = this.audio.currentTime || this.meSavedCassetteTime;
+                this.pauseMediaSilently();
+              }
+            }
+            return;
+          }
+          if (!ready) {
+            if (!this.disposed && !this.meUsingChapterTrack && this.transitionToken === tToken) {
+              this.stopMeChapterVoice(fadeSec, undefined, tToken);
+            }
+            return;
+          }
+          const t0 = this.ctx?.currentTime;
+          this.stopMeChapterVoice(fadeSec, t0, tToken);
+          if (this.ctx && this.cassetteDuckGain) {
+            setGainImmediate(this.cassetteDuckGain.gain, this.cassetteDuckTrack, 0, t0 ?? this.ctx.currentTime);
+            scheduleEqualPowerFade(
+              this.cassetteDuckGain.gain,
+              this.cassetteDuckTrack,
+              1,
+              t0 ?? this.ctx.currentTime,
+              fadeSec,
+              'in',
+              false
+            );
+          }
+          this.emit();
+        })
+        .catch(() => {
+          if (isStale()) return;
+          // Никогда не сбрасываем playingIntent при временной ошибке перехода
+          this.engaged = false;
+          this.stopMeChapterVoice(fadeSec, undefined, tToken);
+          if (this.ctx && this.cassetteDuckGain) {
+            setGainImmediate(this.cassetteDuckGain.gain, this.cassetteDuckTrack, 1, this.ctx.currentTime);
+          }
+          this.emit();
+        });
+      return;
     }
 
-    const ctx = this.ctx;
+    // Пользователь не включал музыку или явно поставил паузу — держим тишину без автозапуска
+    this.mePausedCassette = false;
+    this.stopMeChapterVoice(this.meUserPaused ? ME_TOGGLE_FADE_SEC : fadeSec, undefined, tToken);
+    if (!this.audio.paused) {
+      this.pauseMediaSilently();
+    }
+    this.wantsPlay = false;
+    this.engaged = false;
     if (ctx && this.cassetteDuckGain) {
-      const now = ctx.currentTime;
-      this.cassetteDuckGain.gain.cancelScheduledValues(now);
-      this.cassetteDuckGain.gain.setTargetAtTime(1, now, Math.max(0.04, fadeSec * 0.35));
+      setGainImmediate(this.cassetteDuckGain.gain, this.cassetteDuckTrack, 1, ctx.currentTime);
     }
   }
 
@@ -1127,7 +1979,11 @@ export class AudioController {
   }
 
   private get isSounding(): boolean {
-    return (!this.audio.paused || this.scrub !== null || this.meUsingChapterTrack) && this.analyser !== null && this.freqData !== null;
+    return (
+      ((!this.audio.paused && !this.mePausedCassette) || this.scrub !== null || this.meUsingChapterTrack) &&
+      this.analyser !== null &&
+      this.freqData !== null
+    );
   }
 
   public getAudioBands(): AudioBands {
@@ -1599,6 +2455,455 @@ export class AudioController {
     this.synthesizeSfx(ctx, kind, volume);
   }
 
+  /**
+   * Короткий 8-битный голос рассказчика Undertale (square + мягкий lowpass ~2350 Hz, ~285–310 Hz, ~36ms).
+   * - При авто-печати звучит только если AudioContext уже разблокирован и музыка не на паузе (`!meUserPaused`).
+   * - При явном клике по боксу мягко разблокирует AudioContext (не запуская кассету) и звучит, если не замьючено.
+   */
+  public playUndertaleBlip(fromUserClick = false): void {
+    if (this.muted || this.disposed) return;
+
+    if (fromUserClick) {
+      this.ensureGraph();
+      this.resumeContext();
+    } else {
+      if (!this.unlocked || this.meUserPaused) return;
+      if (!this.isAnyPlaying && !this.playingIntent) return;
+    }
+
+    const ctx = this.ctx;
+    const sfx = this.sfxGain;
+    if (!ctx || !sfx || ctx.state !== 'running') return;
+
+    const t0 = ctx.currentTime + 0.002;
+    const osc = ctx.createOscillator();
+    osc.type = 'square';
+    const baseFreq = 294 * (0.97 + Math.random() * 0.06);
+    osc.frequency.setValueAtTime(baseFreq, t0);
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 2350;
+    lp.Q.value = 0.7;
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, t0);
+    env.gain.linearRampToValueAtTime(0.08, t0 + 0.002);
+    env.gain.setValueAtTime(0.072, t0 + 0.022);
+    env.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.036);
+
+    osc.connect(lp);
+    lp.connect(env);
+    env.connect(sfx);
+
+    osc.start(t0);
+    osc.stop(t0 + 0.042);
+    osc.addEventListener('ended', () => {
+      osc.disconnect();
+      lp.disconnect();
+      env.disconnect();
+    });
+  }
+
+  /**
+   * Каноничный 8-битный звук раскола и взрыва души (сердечка) Undertale:
+   * - Фаза 1 (t0, ~45ms): сухой 8-битный хруст/трещина (square + короткий шум).
+   * - Фаза 2 (t0 + shatterDelaySec, ~260ms): нисходящий 8-битный noise-burst + каскад из 4 падающих импульсов.
+   * Звучит только если AudioContext уже разблокирован и пользователь не держит музыку на паузе.
+   */
+  public playUndertaleShatter(shatterDelaySec = 0.18): void {
+    if (this.muted || this.disposed) return;
+    if (!this.unlocked || this.meUserPaused) return;
+    if (!this.isAnyPlaying && !this.playingIntent) return;
+
+    const ctx = this.ctx;
+    const sfx = this.sfxGain;
+    if (!ctx || !sfx || ctx.state !== 'running') return;
+
+    const noiseBuf = this.getNoiseBuffer();
+    const t0 = ctx.currentTime + 0.004;
+
+    // ── Фаза 1: трещина (~45ms) ──
+    const crackOsc = ctx.createOscillator();
+    crackOsc.type = 'square';
+    crackOsc.frequency.setValueAtTime(590, t0);
+    crackOsc.frequency.setValueAtTime(340, t0 + 0.014);
+    crackOsc.frequency.setValueAtTime(195, t0 + 0.028);
+
+    const crackLp = ctx.createBiquadFilter();
+    crackLp.type = 'lowpass';
+    crackLp.frequency.value = 2600;
+
+    const crackEnv = ctx.createGain();
+    crackEnv.gain.setValueAtTime(0.0001, t0);
+    crackEnv.gain.linearRampToValueAtTime(0.085, t0 + 0.002);
+    crackEnv.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.045);
+
+    crackOsc.connect(crackLp);
+    crackLp.connect(crackEnv);
+    crackEnv.connect(sfx);
+
+    crackOsc.start(t0);
+    crackOsc.stop(t0 + 0.05);
+    crackOsc.addEventListener('ended', () => {
+      crackOsc.disconnect();
+      crackLp.disconnect();
+      crackEnv.disconnect();
+    });
+
+    const crackNoise = ctx.createBufferSource();
+    crackNoise.buffer = noiseBuf;
+    const crackBp = ctx.createBiquadFilter();
+    crackBp.type = 'bandpass';
+    crackBp.frequency.value = 2400;
+    crackBp.Q.value = 1.4;
+
+    const crackNoiseEnv = ctx.createGain();
+    crackNoiseEnv.gain.setValueAtTime(0.0001, t0);
+    crackNoiseEnv.gain.linearRampToValueAtTime(0.075, t0 + 0.002);
+    crackNoiseEnv.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.036);
+
+    crackNoise.connect(crackBp);
+    crackBp.connect(crackNoiseEnv);
+    crackNoiseEnv.connect(sfx);
+
+    crackNoise.start(t0);
+    crackNoise.stop(t0 + 0.042);
+    crackNoise.addEventListener('ended', () => {
+      crackNoise.disconnect();
+      crackBp.disconnect();
+      crackNoiseEnv.disconnect();
+    });
+
+    // ── Фаза 2: взрыв (~260ms, с задержкой под раскол) ──
+    const t1 = t0 + Math.max(0.04, shatterDelaySec);
+
+    // 2a) Нисходящий 8-битный noise-burst
+    const burstNoise = ctx.createBufferSource();
+    burstNoise.buffer = noiseBuf;
+    const burstLp = ctx.createBiquadFilter();
+    burstLp.type = 'lowpass';
+    burstLp.frequency.setValueAtTime(2800, t1);
+    burstLp.frequency.exponentialRampToValueAtTime(520, t1 + 0.255);
+    burstLp.Q.value = 1.1;
+
+    const burstEnv = ctx.createGain();
+    burstEnv.gain.setValueAtTime(0.0001, t1);
+    burstEnv.gain.linearRampToValueAtTime(0.09, t1 + 0.008);
+    burstEnv.gain.setValueAtTime(0.078, t1 + 0.06);
+    burstEnv.gain.exponentialRampToValueAtTime(0.0001, t1 + 0.265);
+
+    burstNoise.connect(burstLp);
+    burstLp.connect(burstEnv);
+    burstEnv.connect(sfx);
+
+    burstNoise.start(t1);
+    burstNoise.stop(t1 + 0.275);
+    burstNoise.addEventListener('ended', () => {
+      burstNoise.disconnect();
+      burstLp.disconnect();
+      burstEnv.disconnect();
+    });
+
+    // 2b) Каскад из 4 быстрых падающих 8-битных импульсов
+    const steps: ReadonlyArray<readonly [number, number, number]> = [
+      [0.0, 420, 0.075],
+      [0.056, 305, 0.068],
+      [0.114, 215, 0.058],
+      [0.174, 142, 0.046],
+    ];
+    for (const [offset, freq, peak] of steps) {
+      const st = t1 + offset;
+      const osc = ctx.createOscillator();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(freq, st);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(70, freq * 0.62), st + 0.054);
+
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 2100;
+
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0.0001, st);
+      env.gain.linearRampToValueAtTime(peak, st + 0.003);
+      env.gain.exponentialRampToValueAtTime(0.0001, st + 0.058);
+
+      osc.connect(lp);
+      lp.connect(env);
+      env.connect(sfx);
+
+      osc.start(st);
+      osc.stop(st + 0.064);
+      osc.addEventListener('ended', () => {
+        osc.disconnect();
+        lp.disconnect();
+        env.disconnect();
+      });
+    }
+  }
+
+  /**
+   * Чисто останавливает текущий хвост звука перемотки времени Life is Strange (без щелчков и наложений).
+   */
+  public stopLisRewind(fadeSec = 0.055): void {
+    const stop = this.lisRewindStopper;
+    if (stop) {
+      this.lisRewindStopper = null;
+      stop(fadeSec);
+    }
+  }
+
+  /**
+   * Кинематографичный аналоговый звук перемотки времени в духе Life is Strange (~0.95s):
+   * - Глубокий тёплый sub-swell (вдох/сжатие пространства, без визжащих сирен);
+   * - Плёночная обратная прокрутка (filtered noise с LFO-флаттером 16 → 28 Hz);
+   * - «Перевёрнутый» тёплый реверб-аккорд (F#m/Dmaj7 reverse swell с tape-wow вибрато);
+   * - Мягкий глубокий плёночный thump + деликатный щелчок фиксации времени в конце (~0.84s);
+   * - Лёгкое временное приглушение музыки главы на время удержания (эффект вакуума) с чистым возвратом.
+   */
+  public playLisRewind(): void {
+    if (this.muted || this.disposed) return;
+    if (!this.unlocked || this.meUserPaused) return;
+    if (!this.isAnyPlaying && !this.wantsPlay) return;
+
+    this.stopLisRewind(0.03);
+
+    const ctx = this.ctx;
+    const sfx = this.sfxGain;
+    if (!ctx || !sfx || ctx.state !== 'running') return;
+
+    const noiseBuf = this.getNoiseBuffer();
+    const t0 = ctx.currentTime + 0.004;
+    const sweepDur = 0.84;
+    const totalDur = 0.98;
+
+    const masterEnv = ctx.createGain();
+    masterEnv.gain.setValueAtTime(1, t0);
+    masterEnv.connect(sfx);
+
+    // Лёгкий «вакуум» на музыке главы во время перемотки (1.0 → 0.58 → 1.0 на фиксации)
+    const chapterMaster = this.meChapterMaster;
+    if (chapterMaster && this.meUsingChapterTrack) {
+      chapterMaster.gain.cancelScheduledValues(t0);
+      chapterMaster.gain.setValueAtTime(chapterMaster.gain.value, t0);
+      chapterMaster.gain.linearRampToValueAtTime(0.58, t0 + 0.18);
+      chapterMaster.gain.setValueAtTime(0.58, t0 + sweepDur - 0.02);
+      chapterMaster.gain.linearRampToValueAtTime(1, t0 + sweepDur + 0.12);
+    }
+
+    const sources: AudioScheduledSourceNode[] = [];
+    const nodes: AudioNode[] = [masterEnv];
+
+    // ── Слой 1: Глубокий аналоговый sub-swell (вдох пространства, проседает 96 → 62 Hz) ──
+    const subOsc = ctx.createOscillator();
+    subOsc.type = 'sine';
+    subOsc.frequency.setValueAtTime(96, t0);
+    subOsc.frequency.exponentialRampToValueAtTime(62, t0 + sweepDur);
+
+    const subEnv = ctx.createGain();
+    subEnv.gain.setValueAtTime(0.0008, t0);
+    subEnv.gain.exponentialRampToValueAtTime(0.045, t0 + sweepDur * 0.45);
+    subEnv.gain.exponentialRampToValueAtTime(0.22, t0 + sweepDur - 0.015);
+    subEnv.gain.exponentialRampToValueAtTime(0.0001, t0 + sweepDur + 0.018);
+
+    subOsc.connect(subEnv);
+    subEnv.connect(masterEnv);
+    sources.push(subOsc);
+    nodes.push(subEnv);
+
+    // ── Слой 2: Аналоговая плёночная перемотка назад (bandpass-шум + LFO flutter 16 → 28 Hz) ──
+    const tapeNoise = ctx.createBufferSource();
+    tapeNoise.buffer = noiseBuf;
+    tapeNoise.loop = true;
+
+    const tapeBp = ctx.createBiquadFilter();
+    tapeBp.type = 'bandpass';
+    tapeBp.frequency.setValueAtTime(380, t0);
+    tapeBp.frequency.exponentialRampToValueAtTime(1320, t0 + sweepDur);
+    tapeBp.Q.value = 1.5;
+
+    const flutterGain = ctx.createGain();
+    flutterGain.gain.setValueAtTime(0.65, t0);
+
+    const flutterLfo = ctx.createOscillator();
+    flutterLfo.type = 'sine';
+    flutterLfo.frequency.setValueAtTime(15, t0);
+    flutterLfo.frequency.exponentialRampToValueAtTime(28, t0 + sweepDur);
+
+    const flutterDepth = ctx.createGain();
+    flutterDepth.gain.setValueAtTime(0.35, t0);
+    flutterLfo.connect(flutterDepth);
+    flutterDepth.connect(flutterGain.gain);
+
+    const tapeEnv = ctx.createGain();
+    tapeEnv.gain.setValueAtTime(0.001, t0);
+    tapeEnv.gain.exponentialRampToValueAtTime(0.055, t0 + sweepDur * 0.4);
+    tapeEnv.gain.exponentialRampToValueAtTime(0.24, t0 + sweepDur - 0.015);
+    tapeEnv.gain.exponentialRampToValueAtTime(0.0001, t0 + sweepDur + 0.018);
+
+    tapeNoise.connect(tapeBp);
+    tapeBp.connect(flutterGain);
+    flutterGain.connect(tapeEnv);
+    tapeEnv.connect(masterEnv);
+    sources.push(tapeNoise, flutterLfo);
+    nodes.push(tapeBp, flutterGain, flutterDepth, tapeEnv);
+
+    // ── Слой 3: «Перевёрнутый» тёплый аккорд (reverse reverb swell + tape wow) ──
+    const chordLp = ctx.createBiquadFilter();
+    chordLp.type = 'lowpass';
+    chordLp.frequency.setValueAtTime(520, t0);
+    chordLp.frequency.exponentialRampToValueAtTime(1480, t0 + sweepDur);
+    chordLp.Q.value = 0.85;
+
+    const chordEnv = ctx.createGain();
+    chordEnv.gain.setValueAtTime(0.0006, t0);
+    chordEnv.gain.exponentialRampToValueAtTime(0.025, t0 + sweepDur * 0.48);
+    chordEnv.gain.exponentialRampToValueAtTime(0.115, t0 + sweepDur - 0.015);
+    chordEnv.gain.exponentialRampToValueAtTime(0.0001, t0 + sweepDur + 0.016);
+
+    const wowLfo = ctx.createOscillator();
+    wowLfo.type = 'sine';
+    wowLfo.frequency.setValueAtTime(6.2, t0);
+    wowLfo.frequency.linearRampToValueAtTime(9.5, t0 + sweepDur);
+    const wowDepth = ctx.createGain();
+    wowDepth.gain.setValueAtTime(22, t0); // ±22 cents аналогового «плавания» ленты
+    wowLfo.connect(wowDepth);
+    sources.push(wowLfo);
+    nodes.push(chordLp, chordEnv, wowDepth);
+
+    // Ностальгический тёплый аккорд (F#3, A3, C#4 — в духе инди-акустики Arcadia Bay)
+    const chordNotes: ReadonlyArray<readonly [number, OscillatorType, number]> = [
+      [185.0, 'triangle', 0.44],
+      [220.0, 'sine', 0.34],
+      [277.18, 'triangle', 0.26],
+    ];
+    for (const [freq, type, weight] of chordNotes) {
+      const o = ctx.createOscillator();
+      o.type = type;
+      // Лёгкий обратный наплыв питча (~полтона вниз → в ноту, как в reverse-сэмпле)
+      o.frequency.setValueAtTime(freq * 0.94, t0);
+      o.frequency.exponentialRampToValueAtTime(freq, t0 + sweepDur);
+      wowDepth.connect(o.detune);
+
+      const g = ctx.createGain();
+      g.gain.value = weight;
+      o.connect(g);
+      g.connect(chordLp);
+      sources.push(o);
+      nodes.push(g);
+    }
+
+    chordLp.connect(chordEnv);
+    chordEnv.connect(masterEnv);
+
+    // ── Слой 4: Мягкий глубокий плёночный thump + сухой щелчок фиксации времени ──
+    const lockAt = t0 + sweepDur;
+    const thumpOsc = ctx.createOscillator();
+    thumpOsc.type = 'sine';
+    thumpOsc.frequency.setValueAtTime(118, lockAt);
+    thumpOsc.frequency.exponentialRampToValueAtTime(44, lockAt + 0.095);
+
+    const thumpEnv = ctx.createGain();
+    thumpEnv.gain.setValueAtTime(0.0001, lockAt);
+    thumpEnv.gain.linearRampToValueAtTime(0.24, lockAt + 0.005);
+    thumpEnv.gain.exponentialRampToValueAtTime(0.0001, lockAt + 0.11);
+
+    thumpOsc.connect(thumpEnv);
+    thumpEnv.connect(masterEnv);
+    sources.push(thumpOsc);
+    nodes.push(thumpEnv);
+
+    const snapNoise = ctx.createBufferSource();
+    snapNoise.buffer = noiseBuf;
+    const snapBp = ctx.createBiquadFilter();
+    snapBp.type = 'bandpass';
+    snapBp.frequency.value = 1850;
+    snapBp.Q.value = 1.2;
+
+    const snapEnv = ctx.createGain();
+    snapEnv.gain.setValueAtTime(0.0001, lockAt);
+    snapEnv.gain.linearRampToValueAtTime(0.085, lockAt + 0.002);
+    snapEnv.gain.exponentialRampToValueAtTime(0.0001, lockAt + 0.022);
+
+    snapNoise.connect(snapBp);
+    snapBp.connect(snapEnv);
+    snapEnv.connect(masterEnv);
+    sources.push(snapNoise);
+    nodes.push(snapBp, snapEnv);
+
+    let cleaned = false;
+    let cleanupTimer = 0;
+    const disconnectAll = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      window.clearTimeout(cleanupTimer);
+      cleanupTimer = 0;
+      if (this.lisRewindStopper === stopFn) {
+        this.lisRewindStopper = null;
+      }
+      for (const src of sources) {
+        try {
+          src.stop();
+        } catch {
+          /* already stopped */
+        }
+        try {
+          src.disconnect();
+        } catch {
+          /* ignore */
+        }
+      }
+      for (const node of nodes) {
+        try {
+          node.disconnect();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    const stopFn = (fadeSec = 0.055): void => {
+      if (cleaned) return;
+      const now = ctx.currentTime;
+      const dur = Math.max(0.015, fadeSec);
+      masterEnv.gain.cancelScheduledValues(now);
+      masterEnv.gain.setValueAtTime(Math.max(0.0001, masterEnv.gain.value), now);
+      masterEnv.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+      if (chapterMaster && this.meUsingChapterTrack) {
+        chapterMaster.gain.cancelScheduledValues(now);
+        chapterMaster.gain.setValueAtTime(chapterMaster.gain.value, now);
+        chapterMaster.gain.linearRampToValueAtTime(1, now + 0.14);
+      }
+
+      window.clearTimeout(cleanupTimer);
+      cleanupTimer = window.setTimeout(disconnectAll, Math.round(dur * 1000) + 25);
+    };
+
+    this.lisRewindStopper = stopFn;
+
+    subOsc.start(t0);
+    subOsc.stop(t0 + sweepDur + 0.03);
+    tapeNoise.start(t0);
+    tapeNoise.stop(t0 + sweepDur + 0.03);
+    flutterLfo.start(t0);
+    flutterLfo.stop(t0 + sweepDur + 0.03);
+    wowLfo.start(t0);
+    wowLfo.stop(t0 + sweepDur + 0.03);
+    for (const src of sources) {
+      if (src !== subOsc && src !== tapeNoise && src !== flutterLfo && src !== wowLfo && src !== thumpOsc && src !== snapNoise) {
+        src.start(t0);
+        src.stop(t0 + sweepDur + 0.03);
+      }
+    }
+    thumpOsc.start(lockAt);
+    thumpOsc.stop(lockAt + 0.12);
+    snapNoise.start(lockAt);
+    snapNoise.stop(lockAt + 0.03);
+
+    cleanupTimer = window.setTimeout(disconnectAll, Math.round(totalDur * 1000) + 60);
+  }
+
   private synthesizeSfx(ctx: AudioContext, kind: SfxKind, volume = 1): void {
     if (!this.sfxGain) return;
 
@@ -1888,42 +3193,18 @@ export class AudioController {
   // ───────────────────────────── разблокировка ─────────────────────────────
 
   /**
-   * Разблокировка AudioContext на первом жесте. Элементы с `[data-audio-gesture]`
-   * сами решают, запускать ли музыку (например, тап по кассете), — им разблокируем только контекст.
+   * Разблокировка AudioContext только для UI-SFX при явном действии пользователя.
+   * Никогда не запускает музыку автоматически — воспроизведение стартует строго по клику по плееру.
    */
-  public unlock(autoplay = true): void {
+  public unlock(_autoplay = false): void {
     this.ensureGraph();
     this.resumeContext();
-    if (autoplay && this.wantsPlay && !this.engaged && this.currentIndex >= 0) {
-      this.startPlayback('spinUp');
-      this.emit();
-    }
-  }
-
-  private installUnlockListeners(): void {
-    const events = ['pointerdown', 'pointerup', 'click', 'keydown', 'touchend', 'touchstart', 'wheel'] as const;
-    const handler = (e: Event): void => {
-      if (this.unlocked) return;
-      const target = e.target instanceof Element ? e.target : null;
-      const selfManaged = target?.closest('[data-audio-gesture]') !== null && target !== null;
-      this.unlock(!selfManaged);
-    };
-    events.forEach((ev) => window.addEventListener(ev, handler, { capture: true, passive: true }));
-    this.removeUnlockListeners = () => {
-      events.forEach((ev) => window.removeEventListener(ev, handler, { capture: true }));
-    };
   }
 
   private markUnlocked(): void {
     if (this.unlocked) return;
     this.unlocked = true;
-    this.removeUnlockListeners?.();
-    this.removeUnlockListeners = null;
-    if (this.mePendingChapterParams) {
-      const pending = this.mePendingChapterParams;
-      this.mePendingChapterParams = null;
-      void this.setMeChapterAudio(pending);
-    }
+    this.mePendingChapterParams = null;
     this.emit();
   }
 
@@ -1956,19 +3237,44 @@ export class AudioController {
   }
 
   /**
-   * Запуск воспроизведения:
+   * Честный запуск воспроизведения (без «немого воспроизведения»):
+   * - сначала гарантированно делает `await ctx.resume()`, затем проверяет/поднимает `muteGain` и `cassetteDuckGain`,
+   *   затем `await this.audio.play()`;
+   * - переводит UI в состояние playing (`wantsPlay && engaged`) ТОЛЬКО если `ctx.state === 'running'` и `!this.audio.paused`.
    * - `spinUp`: тяжёлый холодный разгон мотора (2.2с от 0.065 до 1.0, без скачка если перехватили торможение);
    * - `catch`: живой подхват ленты после смены кассеты (~650мс от 0.28 до 1.0);
    * - `instant`: мгновенный старт.
    */
-  private startPlayback(mode: StartMode, delayMs = 0): void {
-    if (this.currentIndex < 0) return;
+  private async startPlayback(mode: StartMode, delayMs = 0): Promise<boolean> {
+    if (this.currentIndex < 0) return false;
     this.clearStartHold();
     const token = ++this.tapeToken;
-    this.engaged = true;
+
+    this.ensureGraph();
+    const ctx = this.ctx;
+
+    // 1) Сначала гарантированно выводим AudioContext из suspended
+    if (ctx && ctx.state !== 'running') {
+      try {
+        await ctx.resume();
+      } catch {
+        if (token === this.tapeToken) {
+          this.engaged = false;
+          this.wantsPlay = false;
+          this.emit();
+        }
+        return false;
+      }
+      if (this.disposed || token !== this.tapeToken) return false;
+      if ((ctx.state as AudioContextState) !== 'running') {
+        this.engaged = false;
+        this.wantsPlay = false;
+        this.emit();
+        return false;
+      }
+    }
 
     const wasPaused = this.audio.paused;
-    const ctx = this.ctx;
 
     let startRate = 1;
     let rampMs = 0;
@@ -1990,18 +3296,27 @@ export class AudioController {
 
     const effectiveDelayMs = delayMs > 0 && wasPaused && mode !== 'instant' && ctx && this.tapeGain ? delayMs : 0;
 
-    if (ctx && this.tapeGain) {
+    // 2) Гарантируем рабочую громкость всех шин (чтобы не залипали в 0 после старых кроссфейдов)
+    if (ctx) {
       const t = ctx.currentTime;
-      if (effectiveDelayMs > 0) {
-        const delaySec = effectiveDelayMs / 1000;
-        rampParam(this.tapeGain.gain, 0, t, 0, false);
-        this.tapeGain.gain.setValueAtTime(0, t + delaySec);
-        this.tapeGain.gain.linearRampToValueAtTime(1, t + delaySec + gainFadeSec);
-      } else if (wasPaused && mode !== 'instant') {
-        rampParam(this.tapeGain.gain, 0, t, 0, false);
-        this.tapeGain.gain.linearRampToValueAtTime(1, t + gainFadeSec);
-      } else {
-        rampParam(this.tapeGain.gain, 1, t, gainFadeSec, false);
+      if (this.muteGain) {
+        rampParam(this.muteGain.gain, this.muted ? 0 : 1, t, 0.03, false);
+      }
+      if (this.cassetteDuckGain) {
+        scheduleEqualPowerFade(this.cassetteDuckGain.gain, this.cassetteDuckTrack, 1, t, 0.06, 'in', false);
+      }
+      if (this.tapeGain) {
+        if (effectiveDelayMs > 0) {
+          const delaySec = effectiveDelayMs / 1000;
+          rampParam(this.tapeGain.gain, 0, t, 0, false);
+          this.tapeGain.gain.setValueAtTime(0, t + delaySec);
+          this.tapeGain.gain.linearRampToValueAtTime(1, t + delaySec + gainFadeSec);
+        } else if (wasPaused && mode !== 'instant') {
+          rampParam(this.tapeGain.gain, 0, t, 0, false);
+          this.tapeGain.gain.linearRampToValueAtTime(1, t + gainFadeSec);
+        } else {
+          rampParam(this.tapeGain.gain, 1, t, gainFadeSec, false);
+        }
       }
     }
 
@@ -2014,42 +3329,55 @@ export class AudioController {
       this.setRate(1);
     }
 
-    let playPromise: Promise<void> | undefined;
+    // 3) Запускаем <audio> и переводим UI в playing ТОЛЬКО после подтверждённого старта
     try {
-      playPromise = this.audio.play();
+      await this.audio.play();
     } catch {
-      playPromise = Promise.reject(new Error('play failed'));
-    }
-
-    void Promise.resolve(playPromise).then(() => {
-      if (token !== this.tapeToken) return;
-      this.markUnlocked();
-      if (effectiveDelayMs > 0) {
-        const remaining = Math.max(0, this.startHoldUntil - performance.now());
-        if (remaining > 8) {
-          this.startHoldTimer = window.setTimeout(() => {
-            if (token !== this.tapeToken) return;
-            this.startHoldTimer = 0;
-            this.startHoldUntil = 0;
-            this.setRate(startRate);
-            if (rampMs > 0) this.animateRate(startRate, 1, rampMs, token, ease);
-          }, remaining);
-          return;
-        }
-        this.startHoldUntil = 0;
-        this.setRate(startRate);
-      }
-      if (rampMs > 0) {
-        this.animateRate(startRate, 1, rampMs, token, ease);
-      }
-    }).catch(() => {
-      if (token !== this.tapeToken) return;
+      if (token !== this.tapeToken) return false;
       this.clearStartHold();
       this.engaged = false;
+      this.wantsPlay = false;
       this.setRate(1);
       if (ctx && this.tapeGain) rampParam(this.tapeGain.gain, 1, ctx.currentTime, 0, false);
       this.emit();
-    });
+      return false;
+    }
+
+    if (this.disposed || token !== this.tapeToken) return false;
+    if (this.audio.paused || (ctx && (ctx.state as AudioContextState) !== 'running')) {
+      this.clearStartHold();
+      this.engaged = false;
+      this.wantsPlay = false;
+      this.emit();
+      return false;
+    }
+
+    this.playingIntent = true;
+    this.meUserPaused = false;
+    this.wantsPlay = true;
+    this.engaged = true;
+    this.markUnlocked();
+    this.emit();
+
+    if (effectiveDelayMs > 0) {
+      const remaining = Math.max(0, this.startHoldUntil - performance.now());
+      if (remaining > 8) {
+        this.startHoldTimer = window.setTimeout(() => {
+          if (token !== this.tapeToken) return;
+          this.startHoldTimer = 0;
+          this.startHoldUntil = 0;
+          this.setRate(startRate);
+          if (rampMs > 0) this.animateRate(startRate, 1, rampMs, token, ease);
+        }, remaining);
+        return true;
+      }
+      this.startHoldUntil = 0;
+      this.setRate(startRate);
+    }
+    if (rampMs > 0) {
+      this.animateRate(startRate, 1, rampMs, token, ease);
+    }
+    return true;
   }
 
   /** Возобновить медиапоток без разгона (после реверса в режиме удержания). */
@@ -2169,7 +3497,10 @@ export class AudioController {
     this.ctx = ctx;
 
     ctx.addEventListener('statechange', () => {
-      if (ctx.state === 'running') this.markUnlocked();
+      if (ctx.state === 'running') {
+        this.markUnlocked();
+      }
+      this.emit();
     });
 
     const media = ctx.createMediaElementSource(this.audio);
@@ -2207,8 +3538,17 @@ export class AudioController {
     this.analyser.smoothingTimeConstant = 0.68;
     this.freqData = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
     this.muteGain = ctx.createGain();
+
     this.sfxGain = ctx.createGain();
-    this.sfxGain.gain.value = 0.55;
+    // +25% к базовой громкости всех SFX (0.55 → 0.6875); музыка кассеты и глав Me идёт мимо sfxGain
+    this.sfxGain.gain.value = 0.6875;
+    // Мягкий лимитер на SFX-шине защищает от клиппинга при наложении кликов/скретчей (потолок <= 0.95)
+    this.sfxLimiter = ctx.createDynamicsCompressor();
+    this.sfxLimiter.threshold.value = -3.5;
+    this.sfxLimiter.knee.value = 6;
+    this.sfxLimiter.ratio.value = 6;
+    this.sfxLimiter.attack.value = 0.002;
+    this.sfxLimiter.release.value = 0.08;
 
     media.connect(this.tapeGain);
     this.tapeGain.connect(this.busIn);
@@ -2221,7 +3561,8 @@ export class AudioController {
 
     this.analyser.connect(this.muteGain);
     this.meOneShotAnalyser.connect(this.sfxGain);
-    this.sfxGain.connect(this.muteGain);
+    this.sfxGain.connect(this.sfxLimiter);
+    this.sfxLimiter.connect(this.muteGain);
     this.muteGain.connect(ctx.destination);
 
     // Шорох ленты: зацикленный шум через полосовой фильтр, по умолчанию тишина
@@ -2289,8 +3630,20 @@ export class AudioController {
         /* действие не поддерживается */
       }
     };
-    set('play', () => this.play());
-    set('pause', () => this.pause());
+    set('play', () => {
+      if (this.meChapterParams?.src && this.meChapterParams.mode !== 'oneshot' && !this.meCassetteOverride) {
+        void this.resumeMeChapterAudio();
+      } else {
+        this.play();
+      }
+    });
+    set('pause', () => {
+      if (this.meUsingChapterTrack) {
+        this.pauseMeChapterAudio();
+      } else {
+        this.pause();
+      }
+    });
     set('nexttrack', () => this.next());
     set('previoustrack', () => this.prev());
   }
@@ -2319,7 +3672,7 @@ export class AudioController {
   public dispose(): void {
     this.disposed = true;
     window.clearTimeout(this.reversePrepTimer);
-    window.clearTimeout(this.meDuckPauseTimer);
+    this.beginMeTransition();
     this.meChapterToken++;
     this.mePendingChapterParams = null;
     this.stopMeOneShot();
@@ -2338,7 +3691,6 @@ export class AudioController {
     this.progressScrubbing = false;
     this.tapeToken++;
     if (this.scrub) this.cancelScrub();
-    this.removeUnlockListeners?.();
     this.audio.pause();
     this.audio.removeAttribute('src');
     this.audio.load();

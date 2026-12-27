@@ -5404,7 +5404,6 @@ export class CassetteScene {
         break;
       }
       case 'void':
-        if (dist <= slop && dur < 700) this.audio.unlock(true);
         break;
     }
 
