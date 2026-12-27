@@ -122,13 +122,14 @@ export interface KineticZone {
 // ───────────────────────────── 1. Detroit: Become Human — чистый заголовок + общая физика скролла ─────────────────────────────
 
 export class DetroitZone implements KineticZone {
-  public readonly id = 'detroit';
+  public readonly id: string;
   public readonly rootEl: HTMLElement;
 
   private readonly headingEl: HTMLElement;
   private isDark: boolean;
 
-  constructor(rootEl: HTMLElement, headingEl: HTMLElement, isDark: boolean) {
+  constructor(rootEl: HTMLElement, headingEl: HTMLElement, isDark: boolean, zoneId = 'detroit') {
+    this.id = zoneId;
     this.rootEl = rootEl;
     this.headingEl = headingEl;
     this.isDark = isDark;
@@ -172,7 +173,7 @@ interface PortalLetterState {
 }
 
 export class PortalZone implements KineticZone {
-  public readonly id = 'portal2';
+  public readonly id: string;
   public readonly rootEl: HTMLElement;
 
   private readonly boxEl: HTMLElement;
@@ -192,8 +193,10 @@ export class PortalZone implements KineticZone {
     headingEl: HTMLElement,
     text: string,
     isDark: boolean,
-    wake: () => void
+    wake: () => void,
+    zoneId = 'portal2'
   ) {
+    this.id = zoneId;
     this.rootEl = rootEl;
     this.boxEl = boxEl;
     this.headingEl = headingEl;
@@ -346,7 +349,7 @@ interface UndertaleLetter {
 }
 
 export class UndertaleZone implements KineticZone {
-  public readonly id = 'undertale';
+  public readonly id: string;
   public readonly rootEl: HTMLElement;
 
   private readonly stageEl: HTMLElement;
@@ -385,8 +388,10 @@ export class UndertaleZone implements KineticZone {
     titleText: string,
     quoteText: string,
     isDark: boolean,
-    wake: () => void
+    wake: () => void,
+    zoneId = 'undertale'
   ) {
+    this.id = zoneId;
     this.rootEl = rootEl;
     this.stageEl = stageEl;
     this.headingEl = headingEl;
@@ -612,7 +617,7 @@ export interface LisSpiralElements {
 }
 
 export class LifeIsStrangeZone implements KineticZone {
-  public readonly id = 'lis';
+  public readonly id: string;
   public readonly rootEl: HTMLElement;
 
   private readonly stageEl: HTMLElement;
@@ -620,6 +625,8 @@ export class LifeIsStrangeZone implements KineticZone {
   private readonly hintEl: HTMLElement | null;
   private readonly spiral: LisSpiralElements | null;
   private readonly wake: () => void;
+  private readonly onRewindStart?: () => void;
+  private readonly onRewindStop?: () => void;
   private readonly letters: LisLetter[];
   private isDark: boolean;
 
@@ -643,8 +650,12 @@ export class LifeIsStrangeZone implements KineticZone {
     spiral: LisSpiralElements | null,
     text: string,
     isDark: boolean,
-    wake: () => void
+    wake: () => void,
+    zoneId = 'lis',
+    onRewindStart?: () => void,
+    onRewindStop?: () => void
   ) {
+    this.id = zoneId;
     this.rootEl = rootEl;
     this.stageEl = stageEl;
     this.headingEl = headingEl;
@@ -652,6 +663,8 @@ export class LifeIsStrangeZone implements KineticZone {
     this.spiral = spiral;
     this.isDark = isDark;
     this.wake = wake;
+    this.onRewindStart = onRewindStart;
+    this.onRewindStop = onRewindStop;
 
     const spans = buildCharSpans(headingEl, text);
     this.letters = spans.map((el, idx) => {
@@ -734,6 +747,7 @@ export class LifeIsStrangeZone implements KineticZone {
       if (this.hintEl && !this.completedOnce) {
         this.hintEl.classList.remove('is-hidden');
       }
+      this.onRewindStop?.();
       this.wake();
       return;
     }
@@ -742,6 +756,7 @@ export class LifeIsStrangeZone implements KineticZone {
     this.holdPointerId = e.pointerId;
     this.holdStartMs = performance.now();
     this.stageEl.classList.add('is-rewinding');
+    this.onRewindStart?.();
     try {
       this.stageEl.setPointerCapture(e.pointerId);
     } catch {
@@ -759,6 +774,9 @@ export class LifeIsStrangeZone implements KineticZone {
     if (this.stageEl.hasPointerCapture(e.pointerId)) {
       this.stageEl.releasePointerCapture(e.pointerId);
     }
+    if (!this.locked) {
+      this.onRewindStop?.();
+    }
     if (performance.now() - this.holdStartMs > 120 || !this.locked) {
       this.wake();
     }
@@ -769,6 +787,7 @@ export class LifeIsStrangeZone implements KineticZone {
     this.holding = false;
     this.holdPointerId = -1;
     this.stageEl.classList.remove('is-rewinding');
+    this.onRewindStop?.();
     this.wake();
   };
 
@@ -796,6 +815,7 @@ export class LifeIsStrangeZone implements KineticZone {
     this.holdPointerId = -1;
     this.lockPulse = 0;
     this.stageEl.classList.remove('is-rewinding');
+    this.onRewindStop?.();
     if (this.spiral) this.spiral.root.style.transform = '';
   }
 
@@ -873,6 +893,7 @@ export class LifeIsStrangeZone implements KineticZone {
   }
 
   public dispose(): void {
+    this.onRewindStop?.();
     this.stageEl.removeEventListener('pointerdown', this.onPointerDown);
     this.stageEl.removeEventListener('pointerup', this.onPointerUp);
     this.stageEl.removeEventListener('pointercancel', this.onPointerUp);
@@ -883,10 +904,12 @@ export class LifeIsStrangeZone implements KineticZone {
 // ───────────────────────────── 7. Eugene Sagaz — аудио-реактивный заголовок (без текста GROOVIE) ─────────────────────────────
 
 export class EugeneZone implements KineticZone {
-  public readonly id = 'eugene';
+  public readonly id: string;
   public readonly rootEl: HTMLElement;
 
   private readonly headingEl: HTMLElement;
+  private readonly logoEl: HTMLElement | null;
+  private readonly outroLogoEl: HTMLElement | null;
   private readonly audio: AudioController;
   private readonly sampleSrc: string | undefined;
   private readonly wake: () => void;
@@ -901,6 +924,7 @@ export class EugeneZone implements KineticZone {
   private pointerX = -1;
   private pointerInside = false;
   private playedOnceOnEnter = false;
+  private logoEnergy = 0;
 
   constructor(
     rootEl: HTMLElement,
@@ -909,10 +933,16 @@ export class EugeneZone implements KineticZone {
     audio: AudioController,
     sampleSrc: string | undefined,
     isDark: boolean,
-    wake: () => void
+    wake: () => void,
+    zoneId = 'eugene',
+    logoEl: HTMLElement | null = null,
+    outroLogoEl: HTMLElement | null = null
   ) {
+    this.id = zoneId;
     this.rootEl = rootEl;
     this.headingEl = headingEl;
+    this.logoEl = logoEl;
+    this.outroLogoEl = outroLogoEl;
     this.audio = audio;
     this.sampleSrc = sampleSrc;
     this.isDark = isDark;
@@ -993,6 +1023,9 @@ export class EugeneZone implements KineticZone {
 
   public onLeave(): void {
     this.pointerInside = false;
+    this.logoEnergy = 0;
+    if (this.logoEl) this.logoEl.style.transform = '';
+    if (this.outroLogoEl) this.outroLogoEl.style.transform = '';
     for (let i = 0; i < this.spans.length; i++) {
       this.smoothBars[i] = 0;
       const sp = this.spans[i]!;
@@ -1003,18 +1036,24 @@ export class EugeneZone implements KineticZone {
   }
 
   public update(dt: number, scrollVel: number, scrollStretch: number): boolean {
-    if (prefersReducedMotion()) return false;
+    if (prefersReducedMotion()) {
+      if (this.logoEl && this.logoEl.style.transform) this.logoEl.style.transform = '';
+      if (this.outroLogoEl && this.outroLogoEl.style.transform) this.outroLogoEl.style.transform = '';
+      return false;
+    }
 
     applyHeadingScrollStyle(this.headingEl, scrollStretch, scrollVel, this.isDark, 820);
 
-    const hasAudio = this.audio.fillMeOneShotBars(this.rawBars);
+    const hasAudio = this.audio.fillMeOneShotBars(this.rawBars, this.id);
     let maxEnergy = 0;
+    let audioSum = 0;
     const sigma = 68;
 
     for (let i = 0; i < this.spans.length; i++) {
       let target = 0;
       if (hasAudio) {
         target = this.rawBars[i] ?? 0;
+        audioSum += target;
       } else if (this.pointerInside && this.boxes[i]) {
         const dx = this.boxes[i]!.baseX - this.pointerX;
         target = Math.exp(-(dx * dx) / (2 * sigma * sigma)) * 0.92;
@@ -1045,7 +1084,28 @@ export class EugeneZone implements KineticZone {
       }
     }
 
-    return hasAudio || maxEnergy > 0.004 || this.pointerInside || scrollStretch > 0.005;
+    // Упругий аудио-кик масштабом на внешних обёртках логотипов Юджина (не перебивает CSS-качание внутренних <img>)
+    if (this.logoEl || this.outroLogoEl) {
+      const targetLogo = hasAudio && this.spans.length > 0 ? clamp(audioSum / this.spans.length, 0, 1) : 0;
+      const logoRate = targetLogo > this.logoEnergy ? 18 : 7.5;
+      this.logoEnergy += (targetLogo - this.logoEnergy) * (1 - Math.exp(-logoRate * dt));
+      if (this.logoEnergy < 0.002 && targetLogo === 0) {
+        this.logoEnergy = 0;
+        if (this.logoEl && this.logoEl.style.transform) this.logoEl.style.transform = '';
+        if (this.outroLogoEl && this.outroLogoEl.style.transform) this.outroLogoEl.style.transform = '';
+      } else if (this.logoEnergy >= 0.002) {
+        if (this.logoEl) {
+          const scaleSmall = 1 + this.logoEnergy * 0.045;
+          this.logoEl.style.transform = `scale(${scaleSmall.toFixed(4)})`;
+        }
+        if (this.outroLogoEl) {
+          const scaleBig = 1 + Math.min(0.095, this.logoEnergy * 0.11);
+          this.outroLogoEl.style.transform = `scale(${scaleBig.toFixed(4)})`;
+        }
+      }
+    }
+
+    return hasAudio || maxEnergy > 0.004 || this.logoEnergy > 0.002 || this.pointerInside || scrollStretch > 0.005;
   }
 
   public dispose(): void {

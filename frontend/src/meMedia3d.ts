@@ -24,6 +24,10 @@ export interface MeMediaCardSpec {
   readonly videoEl: HTMLVideoElement | null;
   readonly accentDark: string;
   readonly accentLight: string;
+  readonly fit?: 'cover' | 'contain';
+  readonly focalX?: number;
+  readonly focalY?: number;
+  readonly bend?: boolean;
 }
 
 interface MeCardUniforms {
@@ -33,6 +37,7 @@ interface MeCardUniforms {
   uHasMedia: THREE.IUniform<number>;
   uMediaBounds: THREE.IUniform<THREE.Vector4>;
   uMediaCrop: THREE.IUniform<THREE.Vector4>;
+  uMediaContain: THREE.IUniform<number>;
   uMediaRadius: THREE.IUniform<number>;
   uCardSize: THREE.IUniform<THREE.Vector2>;
   uCornerRadius: THREE.IUniform<number>;
@@ -143,6 +148,7 @@ const ME_CARD_FRAGMENT_SHADER = /* glsl */ `
   uniform float uHasMedia;
   uniform vec4 uMediaBounds;
   uniform vec4 uMediaCrop;
+  uniform float uMediaContain;
   uniform float uMediaRadius;
   uniform vec2 uCardSize;
   uniform float uCornerRadius;
@@ -180,12 +186,24 @@ const ME_CARD_FRAGMENT_SHADER = /* glsl */ `
       float winMask = 1.0 - smoothstep(-aaWin * 0.6, aaWin * 0.6, winSdf);
       if (winMask > 0.002) {
         vec2 winUv = clamp((vUv - winMinUv) / winSizeUv, 0.0, 1.0);
-        vec2 cropMin = uMediaCrop.xy;
-        vec2 cropSpan = uMediaCrop.zw;
-        vec2 texUv = clamp(cropMin + winUv * cropSpan, cropMin + vec2(0.001), cropMin + cropSpan - vec2(0.001));
-        vec3 mediaCol = texture2D(uMediaMap, texUv).rgb;
-        color = mix(color, mediaCol, winMask);
-        outAlpha = max(outAlpha, winMask);
+        if (uMediaContain > 0.5) {
+          vec2 padMin = uMediaCrop.xy;
+          vec2 padSpan = max(uMediaCrop.zw, vec2(1e-4));
+          vec2 localUv = (winUv - padMin) / padSpan;
+          if (localUv.x >= 0.0 && localUv.x <= 1.0 && localUv.y >= 0.0 && localUv.y <= 1.0) {
+            vec2 texUv = clamp(localUv, vec2(0.001), vec2(0.999));
+            vec3 mediaCol = texture2D(uMediaMap, texUv).rgb;
+            color = mix(color, mediaCol, winMask);
+            outAlpha = max(outAlpha, winMask);
+          }
+        } else {
+          vec2 cropMin = uMediaCrop.xy;
+          vec2 cropSpan = uMediaCrop.zw;
+          vec2 texUv = clamp(cropMin + winUv * cropSpan, cropMin + vec2(0.001), cropMin + cropSpan - vec2(0.001));
+          vec3 mediaCol = texture2D(uMediaMap, texUv).rgb;
+          color = mix(color, mediaCol, winMask);
+          outAlpha = max(outAlpha, winMask);
+        }
       }
     }
 
@@ -290,16 +308,50 @@ function truncateEllipsis(ctx: CanvasRenderingContext2D, text: string, maxWidth:
   return `${out.trimEnd()}…`;
 }
 
-function computeCoverCrop(srcW: number, srcH: number, dstW: number, dstH: number): [number, number, number, number] {
+function computeCoverCrop(
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+  focalX = 50,
+  focalY = 50,
+  flipYForGl = false
+): [number, number, number, number] {
+  const fx = paperClamp(focalX / 100, 0, 1);
+  const fy = paperClamp(focalY / 100, 0, 1);
+  const glFy = flipYForGl ? 1 - fy : fy;
   const srcRatio = Math.max(0.01, srcW / Math.max(1, srcH));
   const dstRatio = Math.max(0.01, dstW / Math.max(1, dstH));
   if (srcRatio > dstRatio + 0.005) {
     const cw = dstRatio / srcRatio;
-    return [(1 - cw) * 0.5, 0, cw, 1];
+    return [(1 - cw) * fx, 0, cw, 1];
   }
   if (srcRatio < dstRatio - 0.005) {
     const ch = srcRatio / dstRatio;
-    return [0, (1 - ch) * 0.5, 1, ch];
+    return [0, (1 - ch) * glFy, 1, ch];
+  }
+  return [0, 0, 1, 1];
+}
+
+function computeContainRect(
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+  focalX = 50,
+  focalY = 50
+): [number, number, number, number] {
+  const fx = paperClamp(focalX / 100, 0, 1);
+  const fy = 1 - paperClamp(focalY / 100, 0, 1); // WebGL UV Y goes bottom-up
+  const srcRatio = Math.max(0.01, srcW / Math.max(1, srcH));
+  const dstRatio = Math.max(0.01, dstW / Math.max(1, dstH));
+  if (srcRatio > dstRatio + 0.005) {
+    const spanY = dstRatio / srcRatio;
+    return [0, (1 - spanY) * fy, 1, spanY];
+  }
+  if (srcRatio < dstRatio - 0.005) {
+    const spanX = srcRatio / dstRatio;
+    return [(1 - spanX) * fx, 0, spanX, 1];
   }
   return [0, 0, 1, 1];
 }
@@ -335,6 +387,7 @@ export class MeMedia3DLayer {
   private intersectionObserver: IntersectionObserver | null = null;
 
   private active = false;
+  private suspended = false;
   private disposed = false;
   private rafId = 0;
   private lastMs = 0;
@@ -368,12 +421,41 @@ export class MeMedia3DLayer {
   }
 
   public isEnabled(): boolean {
-    return !this.webglFailed && !prefersReducedMotion();
+    return !this.webglFailed && !this.suspended && !prefersReducedMotion();
+  }
+
+  /** Временно приостанавливает WebGL-наложение и чисто восстанавливает его при возврате. */
+  public setSuspended(suspended: boolean): void {
+    if (this.disposed || this.suspended === suspended) return;
+    this.suspended = suspended;
+    if (suspended) {
+      this.stopLoop();
+      for (const entry of this.entries) {
+        entry.glMounted = false;
+        entry.mesh.visible = false;
+        entry.spec.el.classList.remove('is-gl-ready');
+      }
+      if (this.layerEl) this.layerEl.style.display = 'none';
+      if (this.renderer && this.scene && this.camera) {
+        this.renderer.clear();
+      }
+    } else {
+      if (this.layerEl) this.layerEl.style.display = '';
+      if (this.active && this.isEnabled()) {
+        if (!this.ensureRenderer()) return;
+        this.clearEntries();
+        this.buildEntriesFromSpecs();
+        this.layout();
+        this.measureAll(true);
+        this.requestRender();
+      }
+    }
   }
 
   public setCards(specs: MeMediaCardSpec[]): void {
     this.clearEntries();
-    this.pendingSpecs = specs;
+    // Анимированные GIF и карточки с bend=false рендерятся напрямую в DOM, чтобы GIF играл живо
+    this.pendingSpecs = specs.filter((s) => s.bend !== false && s.kind !== 'gif');
     if (!this.isEnabled()) return;
     if (this.renderer) {
       this.buildEntriesFromSpecs();
@@ -618,7 +700,9 @@ export class MeMedia3DLayer {
       entry.spec.el.removeEventListener('pointercancel', entry.onPointerUp);
       entry.spec.imgEl?.removeEventListener('load', entry.onImgLoad);
       entry.spec.videoEl?.removeEventListener('loadeddata', entry.onVideoReady);
+      entry.spec.videoEl?.removeEventListener('canplay', entry.onVideoReady);
       entry.spec.videoEl?.removeEventListener('play', entry.onVideoReady);
+      entry.spec.videoEl?.removeEventListener('playing', entry.onVideoReady);
 
       this.scene?.remove(entry.mesh);
       entry.tex.dispose();
@@ -653,6 +737,7 @@ export class MeMedia3DLayer {
         uHasMedia: { value: 0 },
         uMediaBounds: { value: new THREE.Vector4(0.05, 0.2, 0.95, 0.95) },
         uMediaCrop: { value: new THREE.Vector4(0, 0, 1, 1) },
+        uMediaContain: { value: spec.fit === 'contain' ? 1 : 0 },
         uMediaRadius: { value: 0.05 },
         uCardSize: { value: new THREE.Vector2(PAPER_BASE_LONG_EDGE, PAPER_BASE_LONG_EDGE * 0.65) },
         uCornerRadius: { value: 0.1 },
@@ -818,7 +903,9 @@ export class MeMedia3DLayer {
         }
       } else if (spec.videoEl) {
         spec.videoEl.addEventListener('loadeddata', entry.onVideoReady, { passive: true });
+        spec.videoEl.addEventListener('canplay', entry.onVideoReady, { passive: true });
         spec.videoEl.addEventListener('play', entry.onVideoReady, { passive: true });
+        spec.videoEl.addEventListener('playing', entry.onVideoReady, { passive: true });
         if (spec.videoEl.readyState >= 2) {
           this.attachMediaTexture(entry);
         }
@@ -918,13 +1005,32 @@ export class MeMedia3DLayer {
 
   private syncMediaCrop(entry: MeCardEntry, srcW: number, srcH: number): void {
     const winRect = entry.spec.windowEl.getBoundingClientRect();
-    const [cx, cy, cw, ch] = computeCoverCrop(
-      srcW,
-      srcH,
-      Math.max(1, winRect.width),
-      Math.max(1, winRect.height)
-    );
-    entry.uniforms.uMediaCrop.value.set(cx, cy, cw, ch);
+    const fx = entry.spec.focalX ?? 50;
+    const fy = entry.spec.focalY ?? 50;
+    if (entry.spec.fit === 'contain') {
+      entry.uniforms.uMediaContain.value = 1;
+      const [px, py, pw, ph] = computeContainRect(
+        srcW,
+        srcH,
+        Math.max(1, winRect.width),
+        Math.max(1, winRect.height),
+        fx,
+        fy
+      );
+      entry.uniforms.uMediaCrop.value.set(px, py, pw, ph);
+    } else {
+      entry.uniforms.uMediaContain.value = 0;
+      const [cx, cy, cw, ch] = computeCoverCrop(
+        srcW,
+        srcH,
+        Math.max(1, winRect.width),
+        Math.max(1, winRect.height),
+        fx,
+        fy,
+        true
+      );
+      entry.uniforms.uMediaCrop.value.set(cx, cy, cw, ch);
+    }
   }
 
   // ───────────────────────────── 1-в-1 отрисовка текстуры карточки ─────────────────────────────
@@ -1454,6 +1560,10 @@ export class MeMedia3DLayer {
         entry.spec.videoEl !== null &&
         !entry.spec.videoEl.paused &&
         entry.spec.videoEl.readyState >= 2;
+
+      if (videoPlaying && entry.mediaTex) {
+        entry.mediaTex.needsUpdate = true;
+      }
 
       if (
         videoPlaying ||

@@ -83,11 +83,12 @@ function applyHeadingScrollStyle(el, stretch, velSign, isDark, _baseWght = 820) 
 }
 // ───────────────────────────── 1. Detroit: Become Human — чистый заголовок + общая физика скролла ─────────────────────────────
 export class DetroitZone {
-    id = 'detroit';
+    id;
     rootEl;
     headingEl;
     isDark;
-    constructor(rootEl, headingEl, isDark) {
+    constructor(rootEl, headingEl, isDark, zoneId = 'detroit') {
+        this.id = zoneId;
         this.rootEl = rootEl;
         this.headingEl = headingEl;
         this.isDark = isDark;
@@ -115,7 +116,7 @@ export class DetroitZone {
     }
 }
 export class PortalZone {
-    id = 'portal2';
+    id;
     rootEl;
     boxEl;
     headingEl;
@@ -126,7 +127,8 @@ export class PortalZone {
     lastScrollKickMs = 0;
     blueFlash = 0;
     orangeFlash = 0;
-    constructor(rootEl, boxEl, headingEl, text, isDark, wake) {
+    constructor(rootEl, boxEl, headingEl, text, isDark, wake, zoneId = 'portal2') {
+        this.id = zoneId;
         this.rootEl = rootEl;
         this.boxEl = boxEl;
         this.headingEl = headingEl;
@@ -256,7 +258,7 @@ export class PortalZone {
     }
 }
 export class UndertaleZone {
-    id = 'undertale';
+    id;
     rootEl;
     stageEl;
     headingEl;
@@ -281,7 +283,8 @@ export class UndertaleZone {
     typedQuoteCount = 0;
     nextTypeMs = 0;
     typingDone = false;
-    constructor(rootEl, stageEl, headingEl, heartEl, quoteEl, titleText, quoteText, isDark, wake) {
+    constructor(rootEl, stageEl, headingEl, heartEl, quoteEl, titleText, quoteText, isDark, wake, zoneId = 'undertale') {
+        this.id = zoneId;
         this.rootEl = rootEl;
         this.stageEl = stageEl;
         this.headingEl = headingEl;
@@ -475,13 +478,15 @@ export class UndertaleZone {
     }
 }
 export class LifeIsStrangeZone {
-    id = 'lis';
+    id;
     rootEl;
     stageEl;
     headingEl;
     hintEl;
     spiral;
     wake;
+    onRewindStart;
+    onRewindStop;
     letters;
     isDark;
     holding = false;
@@ -495,7 +500,8 @@ export class LifeIsStrangeZone {
     lastSpiralT = -1;
     driftPhase = 0;
     inView = false;
-    constructor(rootEl, stageEl, headingEl, hintEl, spiral, text, isDark, wake) {
+    constructor(rootEl, stageEl, headingEl, hintEl, spiral, text, isDark, wake, zoneId = 'lis', onRewindStart, onRewindStop) {
+        this.id = zoneId;
         this.rootEl = rootEl;
         this.stageEl = stageEl;
         this.headingEl = headingEl;
@@ -503,6 +509,8 @@ export class LifeIsStrangeZone {
         this.spiral = spiral;
         this.isDark = isDark;
         this.wake = wake;
+        this.onRewindStart = onRewindStart;
+        this.onRewindStop = onRewindStop;
         const spans = buildCharSpans(headingEl, text);
         this.letters = spans.map((el, idx) => {
             const seed = Math.sin((idx + 1) * 12.9898) * 43758.5453;
@@ -585,6 +593,7 @@ export class LifeIsStrangeZone {
             if (this.hintEl && !this.completedOnce) {
                 this.hintEl.classList.remove('is-hidden');
             }
+            this.onRewindStop?.();
             this.wake();
             return;
         }
@@ -592,6 +601,7 @@ export class LifeIsStrangeZone {
         this.holdPointerId = e.pointerId;
         this.holdStartMs = performance.now();
         this.stageEl.classList.add('is-rewinding');
+        this.onRewindStart?.();
         try {
             this.stageEl.setPointerCapture(e.pointerId);
         }
@@ -610,6 +620,9 @@ export class LifeIsStrangeZone {
         if (this.stageEl.hasPointerCapture(e.pointerId)) {
             this.stageEl.releasePointerCapture(e.pointerId);
         }
+        if (!this.locked) {
+            this.onRewindStop?.();
+        }
         if (performance.now() - this.holdStartMs > 120 || !this.locked) {
             this.wake();
         }
@@ -620,6 +633,7 @@ export class LifeIsStrangeZone {
         this.holding = false;
         this.holdPointerId = -1;
         this.stageEl.classList.remove('is-rewinding');
+        this.onRewindStop?.();
         this.wake();
     };
     setTheme(isDark) {
@@ -643,6 +657,7 @@ export class LifeIsStrangeZone {
         this.holdPointerId = -1;
         this.lockPulse = 0;
         this.stageEl.classList.remove('is-rewinding');
+        this.onRewindStop?.();
         if (this.spiral)
             this.spiral.root.style.transform = '';
     }
@@ -714,6 +729,7 @@ export class LifeIsStrangeZone {
         return busy || (this.inView && this.holding);
     }
     dispose() {
+        this.onRewindStop?.();
         this.stageEl.removeEventListener('pointerdown', this.onPointerDown);
         this.stageEl.removeEventListener('pointerup', this.onPointerUp);
         this.stageEl.removeEventListener('pointercancel', this.onPointerUp);
@@ -722,9 +738,11 @@ export class LifeIsStrangeZone {
 }
 // ───────────────────────────── 7. Eugene Sagaz — аудио-реактивный заголовок (без текста GROOVIE) ─────────────────────────────
 export class EugeneZone {
-    id = 'eugene';
+    id;
     rootEl;
     headingEl;
+    logoEl;
+    outroLogoEl;
     audio;
     sampleSrc;
     wake;
@@ -737,9 +755,13 @@ export class EugeneZone {
     pointerX = -1;
     pointerInside = false;
     playedOnceOnEnter = false;
-    constructor(rootEl, headingEl, text, audio, sampleSrc, isDark, wake) {
+    logoEnergy = 0;
+    constructor(rootEl, headingEl, text, audio, sampleSrc, isDark, wake, zoneId = 'eugene', logoEl = null, outroLogoEl = null) {
+        this.id = zoneId;
         this.rootEl = rootEl;
         this.headingEl = headingEl;
+        this.logoEl = logoEl;
+        this.outroLogoEl = outroLogoEl;
         this.audio = audio;
         this.sampleSrc = sampleSrc;
         this.isDark = isDark;
@@ -811,6 +833,11 @@ export class EugeneZone {
     }
     onLeave() {
         this.pointerInside = false;
+        this.logoEnergy = 0;
+        if (this.logoEl)
+            this.logoEl.style.transform = '';
+        if (this.outroLogoEl)
+            this.outroLogoEl.style.transform = '';
         for (let i = 0; i < this.spans.length; i++) {
             this.smoothBars[i] = 0;
             const sp = this.spans[i];
@@ -820,16 +847,23 @@ export class EugeneZone {
         }
     }
     update(dt, scrollVel, scrollStretch) {
-        if (prefersReducedMotion())
+        if (prefersReducedMotion()) {
+            if (this.logoEl && this.logoEl.style.transform)
+                this.logoEl.style.transform = '';
+            if (this.outroLogoEl && this.outroLogoEl.style.transform)
+                this.outroLogoEl.style.transform = '';
             return false;
+        }
         applyHeadingScrollStyle(this.headingEl, scrollStretch, scrollVel, this.isDark, 820);
-        const hasAudio = this.audio.fillMeOneShotBars(this.rawBars);
+        const hasAudio = this.audio.fillMeOneShotBars(this.rawBars, this.id);
         let maxEnergy = 0;
+        let audioSum = 0;
         const sigma = 68;
         for (let i = 0; i < this.spans.length; i++) {
             let target = 0;
             if (hasAudio) {
                 target = this.rawBars[i] ?? 0;
+                audioSum += target;
             }
             else if (this.pointerInside && this.boxes[i]) {
                 const dx = this.boxes[i].baseX - this.pointerX;
@@ -860,7 +894,30 @@ export class EugeneZone {
                         : '';
             }
         }
-        return hasAudio || maxEnergy > 0.004 || this.pointerInside || scrollStretch > 0.005;
+        // Упругий аудио-кик масштабом на внешних обёртках логотипов Юджина (не перебивает CSS-качание внутренних <img>)
+        if (this.logoEl || this.outroLogoEl) {
+            const targetLogo = hasAudio && this.spans.length > 0 ? clamp(audioSum / this.spans.length, 0, 1) : 0;
+            const logoRate = targetLogo > this.logoEnergy ? 18 : 7.5;
+            this.logoEnergy += (targetLogo - this.logoEnergy) * (1 - Math.exp(-logoRate * dt));
+            if (this.logoEnergy < 0.002 && targetLogo === 0) {
+                this.logoEnergy = 0;
+                if (this.logoEl && this.logoEl.style.transform)
+                    this.logoEl.style.transform = '';
+                if (this.outroLogoEl && this.outroLogoEl.style.transform)
+                    this.outroLogoEl.style.transform = '';
+            }
+            else if (this.logoEnergy >= 0.002) {
+                if (this.logoEl) {
+                    const scaleSmall = 1 + this.logoEnergy * 0.045;
+                    this.logoEl.style.transform = `scale(${scaleSmall.toFixed(4)})`;
+                }
+                if (this.outroLogoEl) {
+                    const scaleBig = 1 + Math.min(0.095, this.logoEnergy * 0.11);
+                    this.outroLogoEl.style.transform = `scale(${scaleBig.toFixed(4)})`;
+                }
+            }
+        }
+        return hasAudio || maxEnergy > 0.004 || this.logoEnergy > 0.002 || this.pointerInside || scrollStretch > 0.005;
     }
     dispose() {
         this.headingEl.removeEventListener('pointerenter', this.onPointerEnter);

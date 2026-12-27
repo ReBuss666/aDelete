@@ -46,6 +46,7 @@ export class TextScramble {
     startTime = 0;
     resolve;
     // Состояние волнового режима слева направо (0 layout shift, 2–3 активных символа)
+    activeTarget = '';
     waveTarget = '';
     waveDurationMs = 620;
     waveFrontier = 3;
@@ -54,31 +55,67 @@ export class TextScramble {
     waveCache = [];
     constructor(el) {
         this.el = el;
+        // Фиксируем чистый исходный текст в dataset.original, если он ещё не задан
+        if (!this.el.dataset.original) {
+            const init = this.el.dataset.value ?? this.el.textContent ?? '';
+            if (init)
+                this.el.dataset.original = init;
+        }
         this.update = this.update.bind(this);
         this.updateWave = this.updateWave.bind(this);
     }
     get isRunning() {
         return this.rafId !== 0;
     }
+    getKineticCharSpans() {
+        const spans = this.el.querySelectorAll('.me-k-char');
+        return spans.length > 0 ? Array.from(spans) : null;
+    }
+    writeCleanText(text) {
+        const kSpans = this.getKineticCharSpans();
+        if (kSpans) {
+            const chars = Array.from(text);
+            let charIdx = 0;
+            for (const sp of kSpans) {
+                while (charIdx < chars.length && chars[charIdx] === ' ')
+                    charIdx++;
+                sp.textContent = chars[charIdx] ?? '';
+                sp.classList.remove('d-glitch');
+                charIdx++;
+            }
+            return;
+        }
+        this.el.textContent = text;
+    }
     cancel(restoreTarget = false) {
         const wasRunning = this.rafId !== 0;
         cancelAnimationFrame(this.rafId);
         this.rafId = 0;
-        if (restoreTarget && wasRunning && this.waveTarget) {
-            this.el.textContent = this.waveTarget;
+        const clean = this.el.dataset.original || this.activeTarget || this.waveTarget;
+        if (restoreTarget && (wasRunning || clean)) {
+            if (clean)
+                this.writeCleanText(clean);
         }
         this.resolve?.();
         this.resolve = undefined;
     }
     setText(newText) {
+        this.el.dataset.original = newText;
+        this.activeTarget = newText;
+        this.waveTarget = newText;
         if (prefersReducedMotion()) {
-            this.cancel();
-            this.el.textContent = newText;
+            this.cancel(false);
+            this.writeCleanText(newText);
             return Promise.resolve();
         }
-        const oldText = this.el.textContent ?? '';
+        // Никогда не берём мусор из текущей середины скрамбла — для старта читаем чистый текст
+        const oldText = this.rafId !== 0 ? newText : (this.el.textContent ?? newText);
         const length = Math.max(oldText.length, newText.length);
-        this.cancel();
+        this.cancel(false);
+        const kSpans = this.getKineticCharSpans();
+        if (kSpans) {
+            return this.runWave(newText, { durationMs: 560, frontierSize: 3 });
+        }
         const promise = new Promise((res) => {
             this.resolve = res;
         });
@@ -98,16 +135,19 @@ export class TextScramble {
      * Тактильная читаемая волна слева направо (~550–720 мс):
      * одновременно перебираются 2–3 крайних символа с подбором глифов по регистру,
      * пробелы и пунктуация остаются стабильными, при prefers-reduced-motion текст ставится мгновенно.
+     * Всегда хранит и восстанавливает чистую целевую строку из dataset.original (без чтения textContent).
      */
     runWave(targetText, options) {
-        const nextText = targetText ?? this.el.dataset.value ?? this.el.textContent ?? '';
+        const nextText = targetText ?? this.el.dataset.value ?? this.el.dataset.original ?? '';
+        this.el.dataset.original = nextText;
+        this.activeTarget = nextText;
         if (options?.skipIfRunning && this.rafId !== 0 && nextText === this.waveTarget) {
             return Promise.resolve();
         }
-        this.cancel();
+        this.cancel(false);
         if (prefersReducedMotion() || nextText.length === 0) {
             this.waveTarget = nextText;
-            this.el.textContent = nextText;
+            this.writeCleanText(nextText);
             return Promise.resolve();
         }
         this.waveTarget = nextText;
@@ -160,7 +200,7 @@ export class TextScramble {
         const t = Math.min(1, (now - this.startTime) / this.waveDurationMs);
         const len = this.waveTarget.length;
         if (t >= 1) {
-            this.el.textContent = this.waveTarget;
+            this.writeCleanText(this.waveTarget);
             this.rafId = 0;
             this.resolve?.();
             this.resolve = undefined;
@@ -175,6 +215,31 @@ export class TextScramble {
         const head = Math.floor(t * (len + this.waveFrontier));
         const settled = Math.max(0, head - this.waveFrontier);
         const frontierEnd = Math.min(len, head);
+        // Если буквы уже обёрнуты в кинетические <span class="me-k-char">, меняем их содержимое, не ломая DOM
+        const kSpans = this.getKineticCharSpans();
+        if (kSpans) {
+            let spanIdx = 0;
+            for (let i = 0; i < len && spanIdx < kSpans.length; i++) {
+                const ch = this.waveTarget.charAt(i);
+                if (ch === ' ')
+                    continue;
+                const sp = kSpans[spanIdx++];
+                if (i >= settled && i < frontierEnd && !isStaticChar(ch)) {
+                    if (shouldRefreshGlyphs || !this.waveCache[i] || this.waveCache[i] === ch) {
+                        const pool = pickGlyphPool(ch, this.waveCustomGlyphs);
+                        this.waveCache[i] = this.randomChar(pool);
+                    }
+                    sp.textContent = this.waveCache[i] ?? ch;
+                    sp.classList.add('d-glitch');
+                }
+                else {
+                    sp.textContent = ch;
+                    sp.classList.remove('d-glitch');
+                }
+            }
+            this.rafId = requestAnimationFrame(this.updateWave);
+            return;
+        }
         const fragment = document.createDocumentFragment();
         if (settled > 0) {
             fragment.appendChild(document.createTextNode(this.waveTarget.slice(0, settled)));
