@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc",
+    "build": "node ../scripts/sync-me-chapters.mjs && tsc",
     "dev": "tsc --watch",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "node ../scripts/sync-me-chapters.mjs && tsc --noEmit"
   },
   "devDependencies": {
     "@types/three": "^0.187.0",

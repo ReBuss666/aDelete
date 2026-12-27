@@ -1,4 +1,4 @@
-export const LANG_ORDER = ['en', 'ru', 'tr'];
+export const LANG_ORDER = ['en', 'ru'];
 const TRANSLATIONS = {
     en: {
         'nav.home': 'Home',
@@ -20,7 +20,7 @@ const TRANSLATIONS = {
         'hero.role': 'Software Engineer',
         'hero.tagline': 'graphics, engines & low-level web',
         'hero.footLeft': 'Manas University · Bishkek',
-        'music.label': '01 // music',
+        'music.label': 'Music',
         'music.title': 'On Rotation',
         'music.shelfAll': 'All',
         'music.gridAria': 'Open track grid',
@@ -28,15 +28,15 @@ const TRANSLATIONS = {
         'music.hint': 'tap — pause · drag ←/→ — tape · swipe ↓ — archive',
         'music.emptyTitle': 'No tracks in playlist',
         'music.emptyDesc': 'Add .mp3 filenames to assets/music/tracks.json — ID3 tags & covers load automatically.',
-        'me.label': '02 // me',
+        'me.label': 'Me',
         'me.title': 'Me',
-        'dev.label': '03 // dev',
+        'dev.label': 'Dev',
         'dev.title': 'Dev',
-        'photos.label': '04 // photos',
+        'photos.label': 'Photos',
         'photos.title': 'Photos',
         'photos.heroTitle': 'Photos I want to share',
         'photos.closeAria': 'Close photo',
-        'contact.label': '05 // end',
+        'contact.label': 'Contact',
         'contact.title': 'Contact',
         'contact.github': 'GitHub',
         'contact.discord': 'Discord',
@@ -84,7 +84,7 @@ const TRANSLATIONS = {
         'hero.role': 'Инженер-программист',
         'hero.tagline': 'графика, движки и низкоуровневый веб',
         'hero.footLeft': 'Университет Манас · Бишкек',
-        'music.label': '01 // музыка',
+        'music.label': 'Музыка',
         'music.title': 'В ротации',
         'music.shelfAll': 'Все',
         'music.gridAria': 'Открыть сетку треков',
@@ -92,15 +92,15 @@ const TRANSLATIONS = {
         'music.hint': 'тап — пауза · тяни ←/→ — лента · свайп ↓ — архив',
         'music.emptyTitle': 'Плейлист пока пуст',
         'music.emptyDesc': 'Укажи имена .mp3 файлов в assets/music/tracks.json — ID3-теги и обложки подтянутся сами.',
-        'me.label': '02 // обо мне',
+        'me.label': 'Обо мне',
         'me.title': 'Обо мне',
-        'dev.label': '03 // проекты',
+        'dev.label': 'Проекты',
         'dev.title': 'Проекты',
-        'photos.label': '04 // фото',
+        'photos.label': 'Фото',
         'photos.title': 'Фото',
         'photos.heroTitle': 'Фотки, которыми хочу поделиться',
         'photos.closeAria': 'Закрыть фото',
-        'contact.label': '05 // финал',
+        'contact.label': 'Контакты',
         'contact.title': 'Контакты',
         'contact.github': 'GitHub',
         'contact.discord': 'Discord',
@@ -129,73 +129,9 @@ const TRANSLATIONS = {
         'pager.actionOpenAria': 'Открыть ссылку (Enter)',
         'pager.screenCopyAria': 'Клик по LCD или C — скопировать',
     },
-    tr: {
-        'nav.home': 'Ana Sayfa',
-        'nav.music': 'Müzik',
-        'nav.me': 'Hakkımda',
-        'nav.dev': 'Projeler',
-        'nav.photos': 'Fotoğraflar',
-        'nav.contact': 'İletişim',
-        'theme.light': 'Açık',
-        'theme.dark': 'Koyu',
-        'audio.mute': 'MUTE',
-        'audio.unmute': 'UNMUTE',
-        'audio.muteAria': 'Sesi kapat (M)',
-        'audio.unmuteAria': 'Sesi aç (M)',
-        'audio.playAria': 'Çal (Boşluk)',
-        'audio.pauseAria': 'Duraklat (Boşluk)',
-        'audio.prevAria': 'Önceki parça',
-        'audio.nextAria': 'Sonraki parça',
-        'hero.role': 'Yazılım Mühendisi',
-        'hero.tagline': 'grafik, motorlar ve düşük seviye web',
-        'hero.footLeft': 'Manas Üniversitesi · Bişkek',
-        'music.label': '01 // müzik',
-        'music.title': 'Dinlediklerim',
-        'music.shelfAll': 'Tümü',
-        'music.gridAria': 'Parça ızgarasını aç',
-        'music.shuffleAria': 'Parçaları karıştır',
-        'music.hint': 'dokun — duraklat · sürükle ←/→ — bant · aşağı kaydır — arşiv',
-        'music.emptyTitle': 'Çalma listesi boş',
-        'music.emptyDesc': 'assets/music/tracks.json içine .mp3 dosya adlarını ekle — ID3 etiketleri ve kapaklar otomatik okunur.',
-        'me.label': '02 // hakkımda',
-        'me.title': 'Hakkımda',
-        'dev.label': '03 // projeler',
-        'dev.title': 'Projeler',
-        'photos.label': '04 // fotoğraflar',
-        'photos.title': 'Fotoğraflar',
-        'photos.heroTitle': 'Paylaşmak istediğim fotoğraflar',
-        'photos.closeAria': 'Fotoğrafı kapat',
-        'contact.label': '05 // son',
-        'contact.title': 'İletişim',
-        'contact.github': 'GitHub',
-        'contact.discord': 'Discord',
-        'contact.email': 'E-posta',
-        'contact.telegram': 'Telegram',
-        'contact.linkedin': 'LinkedIn',
-        'contact.youtube': 'YouTube',
-        'contact.spotify': 'Spotify',
-        'contact.reddit': 'Reddit',
-        'contact.pinterest': 'Pinterest',
-        'contact.2gis': '2GIS',
-        'contact.phone': 'Telefon',
-        'contact.backHome': '← Ana Sayfaya Dön',
-        'contact.copied': 'Kopyalandı!',
-        'pager.welcome': 'YENİ MSJ · {count} KİŞİ',
-        'pager.welcomeOne': 'YENİ MSJ · {count} KİŞİ',
-        'pager.welcomeSub': 'HAZIR · ◄ ► BAS',
-        'pager.msgPrefix': 'MSG',
-        'pager.opening': 'AÇILIYOR...',
-        'pager.copied': 'KOPYALANDI!',
-        'pager.copyFailed': 'HATA',
-        'pager.prevAria': 'Önceki kişi',
-        'pager.nextAria': 'Sonraki kişi',
-        'pager.lightAria': 'LCD ışığı için basılı tut (L)',
-        'pager.actionOpenAria': 'Bağlantıyı aç (Enter)',
-        'pager.screenCopyAria': 'Kopyalamak için LCD’ye tıkla veya C',
-    },
 };
 function isLang(value) {
-    return value === 'en' || value === 'ru' || value === 'tr';
+    return value === 'en' || value === 'ru';
 }
 export function getInitialLang() {
     const saved = localStorage.getItem('lang');
@@ -220,9 +156,14 @@ export function applyTranslations(lang) {
         if (el.hasAttribute('data-value')) {
             el.dataset.value = text;
         }
+        if (el.hasAttribute('data-original')) {
+            el.dataset.original = text;
+        }
     });
     const langBtn = document.getElementById('lang-btn');
-    if (langBtn)
-        langBtn.textContent = lang.toUpperCase();
+    if (langBtn) {
+        const label = langBtn.querySelector('.btn-label') ?? langBtn;
+        label.textContent = lang.toUpperCase();
+    }
 }
 //# sourceMappingURL=i18n.js.map

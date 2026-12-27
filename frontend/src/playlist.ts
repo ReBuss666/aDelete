@@ -25,7 +25,8 @@ interface ManifestEntry {
   src: string;
   title?: string;
   artist?: string;
-  cover?: string;
+  /** Явный путь к обложке или `null`, если у трека заведомо нет файла обложки (без сетевых запросов). */
+  cover?: string | null;
   tag?: string;
 }
 
@@ -35,7 +36,6 @@ interface TrackInternal extends Track {
 }
 
 export const DEFAULT_MANIFEST_URL = '../assets/music/tracks.json';
-const COVER_EXTS = ['webp', 'jpg', 'png'] as const;
 
 function extractBaseName(src: string): string {
   const clean = src.split(/[?#]/)[0] ?? '';
@@ -50,23 +50,12 @@ function extractBaseName(src: string): string {
   return decoded.replace(/\.[^.]+$/, '').trim();
 }
 
-async function probeLocalCover(src: string, signal: AbortSignal): Promise<string> {
+/** Прямой путь к `.webp`-обложке рядом с локальным аудиофайлом без предварительных HEAD-проб. */
+function deriveLocalWebpCover(src: string): string {
   if (/^(https?:|blob:|data:)/.test(src)) return '';
   const base = extractBaseName(src);
   if (!base) return '';
-
-  for (const ext of COVER_EXTS) {
-    if (signal.aborted) return '';
-    const candidate = resolveAssetPath(`covers/${base}.${ext}`);
-    try {
-      const res = await fetch(candidate, { method: 'HEAD', signal });
-      const ct = res.headers.get('content-type') ?? '';
-      if (res.ok && (!ct || ct.startsWith('image/'))) return candidate;
-    } catch {
-      // пробуем следующее расширение
-    }
-  }
-  return '';
+  return resolveAssetPath(`covers/${base}.webp`);
 }
 
 function encodePathSegments(path: string): string {
@@ -110,11 +99,13 @@ function normalizeManifest(raw: unknown): ManifestEntry[] {
     if (!isRecord(item)) continue;
     const src = optString(item.src);
     if (!src) continue;
+    const cover: string | null | undefined =
+      item.cover === null ? null : optString(item.cover);
     out.push({
       src,
       title: optString(item.title),
       artist: optString(item.artist),
-      cover: optString(item.cover),
+      cover,
       tag: optString(item.tag),
     });
   }
@@ -393,33 +384,43 @@ export class Playlist {
     const fromName = parseFileName(entry.src);
     const title = entry.title ?? fromName.title;
     const artist = entry.artist ?? fromName.artist;
-    const cover = entry.cover ? resolveAssetPath(entry.cover) : '';
+    const src = resolveAssetPath(entry.src);
+    const isMp3 = /\.mp3(?:$|[?#])/i.test(src);
+
+    let cover = '';
+    let coverSource: CoverSource = 'generated';
+    if (entry.cover === null) {
+      cover = '';
+      coverSource = 'generated';
+    } else if (entry.cover) {
+      cover = resolveAssetPath(entry.cover);
+      coverSource = cover ? 'manifest' : 'generated';
+    } else {
+      cover = deriveLocalWebpCover(src);
+      coverSource = cover ? 'manifest' : 'generated';
+    }
+
+    const lockedTitle = entry.title !== undefined;
+    const lockedArtist = entry.artist !== undefined;
+    const metaReady = !isMp3 || (lockedTitle && lockedArtist && (entry.cover === null || cover.length > 0));
+
     return {
       index,
-      src: resolveAssetPath(entry.src),
+      src,
       title,
       artist,
       album: '',
       ...(entry.tag !== undefined ? { tag: entry.tag } : {}),
       cover,
-      coverSource: cover ? 'manifest' : 'pending',
+      coverSource,
       hue: hashString(`${artist}\u2014${title}`) % 360,
-      metaReady: false,
-      lockedTitle: entry.title !== undefined,
-      lockedArtist: entry.artist !== undefined,
+      metaReady,
+      lockedTitle,
+      lockedArtist,
     };
   }
 
   private async resolveTrack(track: TrackInternal, signal: AbortSignal): Promise<void> {
-    if (!track.cover) {
-      const foundCover = await probeLocalCover(track.src, signal);
-      if (signal.aborted) return;
-      if (foundCover) {
-        track.cover = foundCover;
-        track.coverSource = 'manifest';
-      }
-    }
-
     const isMp3 = /\.mp3(?:$|[?#])/i.test(track.src);
     const hasAllMeta = track.lockedTitle && track.lockedArtist && track.cover.length > 0;
 
