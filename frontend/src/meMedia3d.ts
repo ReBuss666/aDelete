@@ -63,6 +63,7 @@ interface MeCardEntry {
   mediaTex: THREE.Texture | null;
   isVideoTex: boolean;
   hasMediaReady: boolean;
+  cropStale: boolean;
 
   // Закешированная геометрия карточки в координатах скролл-документа #panel-me
   docLeft: number;
@@ -566,6 +567,12 @@ export class MeMedia3DLayer {
       if (!entry.hasMediaReady && spImg && spImg.complete && spImg.naturalWidth > 0) {
         this.attachMediaTexture(entry);
       }
+      // Кроп всегда пересчитываем по актуальной раскладке окна (а не только при перерисовке канваса)
+      if (entry.hasMediaReady) {
+        const mw = entry.spec.videoEl?.videoWidth || spImg?.naturalWidth || 0;
+        const mh = entry.spec.videoEl?.videoHeight || spImg?.naturalHeight || 0;
+        if (mw > 0 && mh > 0) this.syncMediaCrop(entry, mw, mh);
+      }
 
       const sizeChanged = Math.abs(entry.width - prevW) > 0.75 || Math.abs(entry.height - prevH) > 0.75;
       if (repaintTextures || sizeChanged || entry.texDirty) {
@@ -785,6 +792,7 @@ export class MeMedia3DLayer {
         mediaTex: null,
         isVideoTex: false,
         hasMediaReady: false,
+        cropStale: false,
         docLeft: 0,
         docTop: 0,
         width: 300,
@@ -887,6 +895,7 @@ export class MeMedia3DLayer {
         },
         onImgLoad: () => {
           this.attachMediaTexture(entry);
+          if (this.active) this.measureAll(false);
           this.requestRender();
         },
         onVideoReady: () => {
@@ -1010,7 +1019,18 @@ export class MeMedia3DLayer {
   }
 
   private syncMediaCrop(entry: MeCardEntry, srcW: number, srcH: number): void {
-    const winRect = entry.spec.windowEl.getBoundingClientRect();
+    // Берём нетрансформированный layout-размер окна: getBoundingClientRect во время reveal-анимации/до раскладки
+    // мог давать нулевую высоту, и кроп схлопывался в тонкую полоску (карточка выглядела чёрной до первого ховера).
+    const winEl = entry.spec.windowEl;
+    const winW = winEl.offsetWidth;
+    const winH = winEl.offsetHeight;
+    if (winW < 8 || winH < 8) {
+      // Окно ещё не разложено — оставляем прошлый кроп, измерение повторится в measureAll()
+      entry.cropStale = true;
+      return;
+    }
+    entry.cropStale = false;
+    const winRect = { width: winW, height: winH };
     const fx = entry.spec.focalX ?? 50;
     const fy = entry.spec.focalY ?? 50;
     if (entry.spec.fit === 'contain') {
@@ -1501,7 +1521,11 @@ export class MeMedia3DLayer {
       if (entry.texDirty) {
         this.paintEntryTexture(entry);
       }
-
+      if (entry.cropStale && entry.hasMediaReady) {
+        const sw = entry.spec.videoEl?.videoWidth || entry.spec.imgEl?.naturalWidth || 0;
+        const sh = entry.spec.videoEl?.videoHeight || entry.spec.imgEl?.naturalHeight || 0;
+        if (sw > 0 && sh > 0) this.syncMediaCrop(entry, sw, sh);
+      }
       // Пружинное сглаживание ховера, нажатия и волны (точные константы `Photos`)
       const hRate = entry.hoverTarget > entry.hoverStrength ? 14 : 7.5;
       const pRate = entry.pressTarget > entry.pressStrength ? 20 : 11;
