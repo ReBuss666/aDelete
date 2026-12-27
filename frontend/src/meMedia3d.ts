@@ -1002,7 +1002,19 @@ export class MeMedia3DLayer {
       this.syncMediaCrop(entry, videoEl.videoWidth, videoEl.videoHeight);
     } else if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
       entry.mediaTex?.dispose();
-      const iTex = new THREE.Texture(imgEl);
+      // Не отдаём <img> в three напрямую: у HTMLImageElement `.width/.height` — это размер в раскладке, а не натуральный.
+      // Пока картинка ещё не разложена (быстрая загрузка маленького файла), texStorage2D получал нулевые/кривые размеры,
+      // загрузка падала с GL_INVALID_OPERATION и карточка рисовалась чёрной. Копируем пиксели в канвас натурального размера.
+      const natW = imgEl.naturalWidth;
+      const natH = imgEl.naturalHeight;
+      const maxEdge = 2048;
+      const k = Math.min(1, maxEdge / Math.max(natW, natH));
+      const texCanvas = document.createElement('canvas');
+      texCanvas.width = Math.max(1, Math.round(natW * k));
+      texCanvas.height = Math.max(1, Math.round(natH * k));
+      const tctx = texCanvas.getContext('2d');
+      tctx?.drawImage(imgEl, 0, 0, texCanvas.width, texCanvas.height);
+      const iTex = new THREE.CanvasTexture(texCanvas);
       iTex.colorSpace = THREE.SRGBColorSpace;
       iTex.generateMipmaps = true;
       iTex.minFilter = THREE.LinearMipmapLinearFilter;
