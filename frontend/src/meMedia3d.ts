@@ -561,6 +561,12 @@ export class MeMedia3DLayer {
       const screenTop = entry.docTop - scrollTop;
       entry.inView = screenTop < this.viewH + 220 && screenTop + entry.height > -220;
 
+      // Самолечение: если событие load пропущено (пересборка карточек, lazy-декод), подхватываем уже готовую картинку
+      const spImg = entry.spec.imgEl;
+      if (!entry.hasMediaReady && spImg && spImg.complete && spImg.naturalWidth > 0) {
+        this.attachMediaTexture(entry);
+      }
+
       const sizeChanged = Math.abs(entry.width - prevW) > 0.75 || Math.abs(entry.height - prevH) > 0.75;
       if (repaintTextures || sizeChanged || entry.texDirty) {
         entry.texDirty = true;

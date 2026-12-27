@@ -2415,7 +2415,8 @@ export class AboutMeView {
             const img = el('img', 'me-media-el');
             img.src = item.src;
             img.alt = item.captionLeft[loc];
-            img.loading = 'lazy';
+            // Фото-карточки лёгкие и рисуются через WebGL: грузим сразу, без lazy (иначе текстура могла так и не подхватиться)
+            img.loading = 'eager';
             img.decoding = 'async';
             img.style.objectFit = objFit;
             img.style.objectPosition = objPos;
@@ -3196,6 +3197,10 @@ export class AboutMeView {
         return this.eugeneOutroProgress < 0.35;
     }
     notifyManualDownScroll() {
+        // Инерция/колесо, которыми пользователь только ДОЕХАЛ до Eugene, не должны отменять автоперелистывание:
+        // отмена возможна лишь когда он уже стоит на текстовом шаге (или ниже) и сам крутит дальше вниз.
+        if (this.eugeneTextStepEl && this.panel.scrollTop < this.eugeneTextStepTop - 16)
+            return;
         if (this.eugeneAutoAdvanceTimer !== 0) {
             window.clearTimeout(this.eugeneAutoAdvanceTimer);
             this.eugeneAutoAdvanceTimer = 0;
@@ -3270,11 +3275,20 @@ export class AboutMeView {
             !this.eugeneOutroStepEl) {
             return;
         }
-        const cur = this.chapters[this.activeChapterIdx];
-        if (!cur || cur.id !== this.eugeneOutroChapterId)
+        // Опираемся на реальную позицию скролла, а не на activeChapterIdx (он может запаздывать на сдвоенной главе)
+        if (this.panel.scrollTop < this.eugeneTextStepTop - 40)
             return;
         if (this.eugeneOutroProgress >= 0.25)
             return;
+        // Идёт доводка/касание пальцем — не теряем автопереход, а мягко повторяем чуть позже
+        if (this.smoothGlideRafId !== 0 || this.panelTouchActive) {
+            window.clearTimeout(this.eugeneAutoAdvanceTimer);
+            this.eugeneAutoAdvanceTimer = window.setTimeout(() => {
+                this.eugeneAutoAdvanceTimer = 0;
+                this.triggerEugeneAutoAdvanceToOutro();
+            }, 400);
+            return;
+        }
         this.eugeneDownLockActive = false;
         window.clearTimeout(this.eugeneLockReleaseTimer);
         this.eugeneLockReleaseTimer = 0;
