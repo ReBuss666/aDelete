@@ -191,8 +191,6 @@ export function normalizePhotoManifest(raw) {
 const BASE_CARD_LONG_EDGE = PAPER_BASE_LONG_EDGE;
 const GRID_MICRO_TILT = PAPER_GRID_MICRO_TILT;
 const VIEWER_TILT_MAX = THREE.MathUtils.degToRad(3.6);
-const X_AXIS = new THREE.Vector3(1, 0, 0);
-const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const CARD_VERTEX_SHADER = /* glsl */ `
   uniform vec2 uCardSize;
   uniform float uArchBend;
@@ -661,9 +659,11 @@ export class PhotosScene {
     touchDragLastX = 0;
     touchDragLastMs = 0;
     resizeObserver;
-    // Временные векторы и кватернионы без аллокаций в кадре
+    // Временные векторы, матрицы и кватернионы без аллокаций в кадре
     raycaster = new THREE.Raycaster();
     ndc = new THREE.Vector2();
+    posHero = new THREE.Vector3();
+    quatHero = new THREE.Quaternion();
     posTorus = new THREE.Vector3();
     quatTorus = new THREE.Quaternion();
     posGrid = new THREE.Vector3();
@@ -673,8 +673,11 @@ export class PhotosScene {
     posViewer = new THREE.Vector3();
     quatViewer = new THREE.Quaternion();
     torusAxisQuat = new THREE.Quaternion();
-    cardTorusYawQuat = new THREE.Quaternion();
-    quatPoloidal = new THREE.Quaternion();
+    cardTorusLocalQuat = new THREE.Quaternion();
+    torusBasisMat = new THREE.Matrix4();
+    tmpBasisX = new THREE.Vector3();
+    tmpBasisY = new THREE.Vector3();
+    tmpBasisZ = new THREE.Vector3();
     quatFaceCam = new THREE.Quaternion();
     tmpEuler = new THREE.Euler();
     tmpVec = new THREE.Vector3();
@@ -684,6 +687,7 @@ export class PhotosScene {
         scale: 1,
         archBend: 0,
         gridWeight: 0,
+        torusWeight: 0,
         opacity: 1,
     };
     rayHits = [];
@@ -981,14 +985,25 @@ export class PhotosScene {
             const mesh = new THREE.Mesh(this.sharedGeo, mat);
             mesh.frustumCulled = false;
             this.scene.add(mesh);
-            // Шахматное распределение всех фото по единому параметрическому тору (u, v) без слипаний
+            // Распределение для Фазы 0 (орбитальный дрейф вокруг заголовка с чистым центральным коридором)
+            const rnd = mulberry32((index + 1) * 4099);
+            const seed = {
+                ringAngle: (index / Math.max(1, total)) * Math.PI * 2 + (rnd() - 0.5) * 0.24,
+                radialT: rnd(),
+                depthLayer: total > 1 ? ((index * 7) % total) / (total - 1) : 0.5,
+                bobFreq: 0.36 + rnd() * 0.3,
+                bobPhase: rnd() * Math.PI * 2,
+                rx: (rnd() - 0.5) * 0.36,
+                ry: (rnd() - 0.5) * 0.42,
+                rz: (rnd() - 0.5) * 0.34,
+            };
+            // Равномерное шахматное распределение всех фото по единому параметрическому тору (u, v) без шума
             const lane = index % this.torusRows;
             const posInLane = Math.floor(index / this.torusRows);
             const countInLane = Math.max(1, Math.ceil((total - lane) / this.torusRows));
             const torusU = (posInLane / countInLane) * Math.PI * 2 +
                 (lane / this.torusRows) * ((Math.PI * 2) / countInLane) * 0.5;
-            const torusVBase = (lane / this.torusRows) * Math.PI * 2 +
-                (posInLane % 2) * (Math.PI / this.torusRows) * 0.36;
+            const torusVBase = (lane / this.torusRows) * Math.PI * 2;
             const card = {
                 index,
                 item,
@@ -1005,6 +1020,7 @@ export class PhotosScene {
                 aspect,
                 baseW: dims.w,
                 baseH: dims.h,
+                seed,
                 torusU,
                 torusVBase,
                 cardOpacity: 1,
@@ -1470,9 +1486,9 @@ export class PhotosScene {
             slots.push(new THREE.Vector2(sx, sy));
         }
         this.grid = { cols, rows, cardScale, cellW, cellH, overflowWorld, slots };
-        // Адаптируем высоту скролл-спейсера под плавный морф тор → сетка + прокрутку рядов сетки
+        // Адаптируем высоту скролл-спейсера под 3 фазы: Hero (разлёт) → Torus (пончик) → Grid (сетка)
         const extraVh = Math.round((overflowWorld / Math.max(1, availHW)) * 105);
-        const trackVh = clamp(255 + extraVh, 240, 440);
+        const trackVh = clamp(395 + extraVh, 385, 550);
         this.track.style.setProperty('--photos-track-h', `${trackVh}dvh`);
     }
     snapInitialized = false;
@@ -1518,20 +1534,33 @@ export class PhotosScene {
         if (this.touchActive || this.mouseClientX >= 0)
             this.hoverDirty = true;
     };
-    /** Прогресс морфа тор (0) → ортогональная сетка (1). */
+    /** Вес фазы 1 (собранный тор): 0 в Hero, 1 в Torus, 0 в Grid. */
+    getTorusPhaseWeight(t) {
+        const hasOverflow = this.grid.overflowWorld > 0.05;
+        const wTorus = smootherstep(0.14, 0.34, t);
+        const wGrid = smootherstep(hasOverflow ? 0.56 : 0.6, hasOverflow ? (this.isMobile ? 0.72 : 0.78) : 0.88, t);
+        return wTorus * (1 - wGrid);
+    }
+    /** Прогресс морфа в ортогональную сетку (Фаза 2). */
     getGridMorphProgress(t) {
         const hasOverflow = this.grid.overflowWorld > 0.05;
         if (hasOverflow) {
-            return smootherstep(0.06, this.isMobile ? 0.5 : 0.56, t);
+            return smootherstep(0.56, this.isMobile ? 0.72 : 0.78, t);
         }
-        return smootherstep(0.08, 0.78, t);
+        return smootherstep(0.6, 0.88, t);
     }
     syncHeroTitleDOM() {
+        const gridW = this.getGridMorphProgress(this.smoothT);
+        const torusW = this.getTorusPhaseWeight(this.smoothT);
+        const nextMode = gridW >= 0.62 ? 'grid' : torusW >= 0.35 ? 'torus' : 'hero';
+        if (this.stage.dataset.mode !== nextMode) {
+            this.stage.dataset.mode = nextMode;
+        }
         const el = this.heroTitle;
         if (!el)
             return;
         const nearPhotosTab = Math.abs(this.pageDelta) < 1.05;
-        const heroFade = 1 - smootherstep(0.03, 0.22, this.smoothT);
+        const heroFade = 1 - smootherstep(0.06, 0.25, this.smoothT);
         const tabFade = clamp(1 - Math.max(0, Math.abs(this.pageDelta) - 0.55) * 2.1, 0, 1);
         const viewerFade = this.selectedIndex >= 0 ? 0 : 1;
         const opacity = nearPhotosTab ? heroFade * tabFade * viewerFade : 0;
@@ -1540,77 +1569,106 @@ export class PhotosScene {
             el.style.visibility = 'hidden';
             return;
         }
-        const liftPx = smootherstep(0.0, 0.24, this.smoothT) * -46;
+        const liftPx = smootherstep(0.0, 0.26, this.smoothT) * -46;
         const shiftVw = this.pageDelta * 100;
         el.style.visibility = 'visible';
         el.style.opacity = opacity.toFixed(3);
         el.style.transform = `translate3d(${shiftVw.toFixed(3)}vw, ${liftPx.toFixed(1)}px, 0)`;
     }
     /**
-     * Единый параметрический тор (пончик) с полоидальным потоком по Y → плавный морф в ортогональную сетку.
+     * 3-фазный морф по скроллу:
+     *   Фаза 0 (Hero)  — лёгкий разлёт/орбитальный дрейф с чистым коридором по центру под заголовком;
+     *   Фаза 1 (Torus) — плотный параметрический тор (пончик) с полоидальным потоком по Y (без авто-вращения оси u);
+     *   Фаза 2 (Grid)  — ровная ортогональная сетка (поток по Y остановлен).
      * Ноль аллокаций в rAF.
      */
-    evaluateCardMorph(card, t, time) {
+    evaluateCardMorph(card, t, _time) {
         const n = Math.max(1, this.cards.length);
         const i = card.index;
         const amp = this.reducedMotion ? 0 : 1;
         const hasOverflow = this.grid.overflowWorld > 0.05;
-        // Небольшой стаггер по карточкам при раскладывании тора в сетку (отключён при reduced-motion)
-        const stagger = this.reducedMotion ? 0 : (i / n) * 0.08;
-        const gridStart = (hasOverflow ? 0.05 : 0.07) + stagger;
-        const gridFull = (hasOverflow ? (this.isMobile ? 0.48 : 0.54) : 0.76) + stagger;
-        const wGrid = smootherstep(gridStart, Math.min(0.96, gridFull), t);
-        const torusWeight = 1 - wGrid;
+        const at = amp > 0 ? this.audioTime : 0;
+        // Небольшой стаггер по карточкам для живого перелёта (отключён при reduced-motion)
+        const stagger = this.reducedMotion ? 0 : (i / n) * 0.055;
+        const wTorus = smootherstep(0.14 + stagger * 0.5, 0.34 + stagger * 0.5, t);
+        const gridStart = (hasOverflow ? 0.56 : 0.6) + stagger * 0.55;
+        const gridFull = (hasOverflow ? (this.isMobile ? 0.72 : 0.78) : 0.88) + stagger * 0.55;
+        const wGrid = smootherstep(gridStart, Math.min(0.97, gridFull), t);
+        const torusPhaseW = wTorus * (1 - wGrid);
+        const heroPhaseW = 1 - wTorus;
         const halfVisW = this.viewW * this.worldPerPx * 0.5;
         const halfVisH = this.viewH * this.worldPerPx * 0.5;
         const centerShiftY = -((this.topReservePx - this.bottomReservePx) * 0.5) * this.worldPerPx;
-        // ── Фаза 1: Единый параметрический тор (пончик) ──
-        // Ось/контур стоят на месте при остановке скролла (без авто-вращения по u), карточки текут по v (полоидальный поток по Y)
-        const majorR = clamp(Math.min(halfVisW * 0.54, halfVisH * 0.65), 3.0, 6.4) +
-            (this.smoothBass * 0.14 + this.bassKick * 0.09) * amp;
-        const minorR = majorR * 0.48;
+        const safeHalfH = Math.max(2.2, (this.viewH - this.topReservePx - this.bottomReservePx) * this.worldPerPx * 0.5);
+        // ── Фаза 0: Лёгкий разлёт/орбитальный дрейф вокруг заголовка с чистым коридором по центру ──
+        const s = card.seed;
+        const heroAngle = s.ringAngle + at * (0.045 + s.bobFreq * 0.03) * amp;
+        const cosH = Math.cos(heroAngle);
+        const sinH = Math.sin(heroAngle);
+        // Овальный периметр вокруг центрального заголовка — строго вне зоны текста
+        const ringBand = 0.72 + s.radialT * 0.27;
+        const bobX = Math.sin(at * s.bobFreq + s.bobPhase) * 0.24 * amp;
+        const bobY = Math.cos(at * s.bobFreq * 0.85 + s.bobPhase) * 0.22 * amp;
+        const hx = cosH * halfVisW * ringBand + bobX;
+        const hy = centerShiftY + sinH * safeHalfH * (0.66 + s.radialT * 0.26) + bobY;
+        const hz = THREE.MathUtils.lerp(-0.32, 0.06, s.depthLayer) * this.camDist;
+        this.posHero.set(hx, hy, hz);
+        this.tmpEuler.set(s.rx + Math.sin(at * 0.48 + s.bobPhase) * 0.12 * amp - this.smoothNY * 0.05 * amp, s.ry + Math.cos(at * 0.42 + i) * 0.15 * amp + this.smoothNX * 0.05 * amp, s.rz + Math.sin(at * 0.36 + i * 0.7) * 0.09 * amp, 'XYZ');
+        this.quatHero.setFromEuler(this.tmpEuler);
+        const scaleHero = clamp(Math.min(halfVisW, halfVisH) * 0.11, 0.36, 0.64) * (1 + card.hoverGlow * 0.1 * heroPhaseW);
+        // Если карточка случайно приближается к центру заголовка на узких экранах — мягко приглушаем её альфу
+        const titleDist = Math.hypot(hx / Math.max(1, halfVisW * 0.62), (hy - centerShiftY) / Math.max(1, safeHalfH * 0.44));
+        const heroAlpha = clamp(smootherstep(0.68, 1.18, titleDist), 0.22, 0.94);
+        // ── Фаза 1: Плотный параметрический тор (пончик) со строгой формулой без шума ──
+        const R = clamp(Math.min(halfVisW * 0.46, halfVisH * 0.56), 2.8, 5.4) +
+            (this.smoothBass * 0.12 + this.bassKick * 0.08) * amp;
+        const r = R * 0.44; // явное отверстие в центре (R - r = 0.56·R)
         const u = card.torusU + this.torusYawOffset;
         const v = card.torusVBase + this.poloidalPhase;
+        const cosU = Math.cos(u);
+        const sinU = Math.sin(u);
         const cosV = Math.cos(v);
         const sinV = Math.sin(v);
-        const rho = majorR + minorR * cosV;
-        // Параметрические координаты точки на поверхности тора (v: 0 внешняя дуга → π/2 верх → π горло/отверстие → 3π/2 низ)
-        const localX = Math.sin(u) * rho;
-        const localY = minorR * sinV;
-        const localZ = Math.cos(u) * rho;
-        const baseTiltX = THREE.MathUtils.degToRad(20) + this.torusPitchOffset - this.smoothNY * 0.06 * amp;
+        // Строгая формула параметрического тора: radial = R + r*cos(v), x = radial*cos(u), z = radial*sin(u), y = r*sin(v)
+        const radial = R + r * cosV;
+        const localX = radial * cosU;
+        const localZ = radial * sinU;
+        const localY = r * sinV;
+        const baseTiltX = THREE.MathUtils.degToRad(28) + this.torusPitchOffset - this.smoothNY * 0.06 * amp;
         const baseTiltZ = THREE.MathUtils.degToRad(-5.5) - this.smoothNX * 0.045 * amp;
         this.tmpEuler.set(baseTiltX, 0, baseTiltZ, 'XYZ');
         this.torusAxisQuat.setFromEuler(this.tmpEuler);
         this.posTorus.set(localX, localY, localZ);
         this.posTorus.applyQuaternion(this.torusAxisQuat);
         this.posTorus.y += centerShiftY;
-        this.posTorus.z -= majorR * 0.32;
+        this.posTorus.z -= R * 0.28;
         if (card.hoverGlow > 0.001) {
-            this.posTorus.z += card.hoverGlow * 0.36;
+            this.posTorus.z += card.hoverGlow * 0.36 * torusPhaseW;
         }
-        // Ориентация строго по нормали и касательной поверхности тора (внешняя + внутренняя стороны читаются)
-        this.cardTorusYawQuat.setFromAxisAngle(Y_AXIS, u);
-        this.quatPoloidal.setFromAxisAngle(X_AXIS, -v);
-        this.quatTorus
-            .multiplyQuaternions(this.torusAxisQuat, this.cardTorusYawQuat)
-            .multiply(this.quatPoloidal);
-        if (card.hoverGlow > 0.001) {
+        // Ортонормированный базис поверхности тора (правая тройка: X = касательная u, Y = поток v, Z = внешняя нормаль)
+        this.tmpBasisX.set(sinU, 0, -cosU);
+        this.tmpBasisY.set(-sinV * cosU, cosV, -sinV * sinU);
+        this.tmpBasisZ.set(cosV * cosU, sinV, cosV * sinU);
+        this.torusBasisMat.makeBasis(this.tmpBasisX, this.tmpBasisY, this.tmpBasisZ);
+        this.cardTorusLocalQuat.setFromRotationMatrix(this.torusBasisMat);
+        this.quatTorus.multiplyQuaternions(this.torusAxisQuat, this.cardTorusLocalQuat);
+        if (card.hoverGlow > 0.001 && torusPhaseW > 0.05) {
             this.quatFaceCam.identity();
-            this.quatTorus.slerp(this.quatFaceCam, card.hoverGlow * 0.35);
+            this.quatTorus.slerp(this.quatFaceCam, card.hoverGlow * 0.32 * torusPhaseW);
         }
-        // Мягкая интерполяция scale и opacity при проходе через внутреннее «горло» тора (без резких скачков)
+        // Плотное покрытие силуэта тора + мягкая интерполяция scale и opacity при проходе через внутреннее горло
         const outer01 = (cosV + 1) * 0.5; // 0 в горле (v = π), 1 на внешней дуге (v = 0)
-        const slotArc = (Math.PI * 2 * majorR) / Math.max(this.torusCols, 4);
-        const baseTorusScale = clamp((slotArc * 0.74) / BASE_CARD_LONG_EDGE, 0.34, 0.62);
+        const outerSlotArc = (Math.PI * 2 * (R + r)) / Math.max(this.torusCols, 4);
+        const tubeSlotArc = (Math.PI * 2 * r) / Math.max(this.torusRows, 2);
+        const baseTorusScale = clamp((Math.min(outerSlotArc, tubeSlotArc) * 0.78) / BASE_CARD_LONG_EDGE, 0.38, 0.68);
         const throatScale = THREE.MathUtils.lerp(0.62, 1.0, outer01);
-        const scaleTorus = baseTorusScale * throatScale * (1 + card.hoverGlow * 0.12);
-        const torusBend = THREE.MathUtils.lerp(0.32, 0.56, outer01) + clamp(this.scrollSpeed * 0.32, 0, 0.36);
-        const baseTorusAlpha = THREE.MathUtils.lerp(0.62, 1.0, Math.pow(outer01, 0.72));
+        const scaleTorus = baseTorusScale * throatScale * (1 + card.hoverGlow * 0.1 * torusPhaseW);
+        const torusBend = THREE.MathUtils.lerp(0.32, 0.52, outer01) + clamp(this.scrollSpeed * 0.28, 0, 0.32);
+        const baseTorusAlpha = THREE.MathUtils.lerp(0.64, 1.0, Math.pow(outer01, 0.68));
         const targetTorusAlpha = THREE.MathUtils.lerp(baseTorusAlpha, 1.0, card.hoverGlow);
-        // ── Фаза 2: Ровная ортогональная сетка (вертикальный поток остановлен) ──
+        // ── Фаза 2: Ровная ортогональная сетка (вертикальный поток по Y остановлен) ──
         const slot = this.grid.slots[i];
-        const gridPanT = hasOverflow ? smootherstep(this.isMobile ? 0.52 : 0.58, 0.995, t) : 0;
+        const gridPanT = hasOverflow ? smootherstep(this.isMobile ? 0.74 : 0.8, 0.995, t) : 0;
         const gridScrollY = gridPanT * this.grid.overflowWorld;
         const gridAudio = (this.smoothBass * 0.45 + this.bassKick * 0.25) * amp;
         const hoverLiftZ = card.hoverStrength * 0.55 * this.grid.cardScale +
@@ -1621,15 +1679,22 @@ export class PhotosScene {
         this.tmpEuler.set(-this.smoothNY * GRID_MICRO_TILT * amp + hoverTiltX, this.smoothNX * GRID_MICRO_TILT * amp + hoverTiltY, 0, 'XYZ');
         this.quatGrid.setFromEuler(this.tmpEuler);
         const scaleGrid = this.grid.cardScale * (1 + card.hoverStrength * 0.03);
-        // ── Плавная интерполяция тор → сетка (Quaternion.slerp) ──
-        this.posTarget.lerpVectors(this.posTorus, this.posGrid, wGrid);
-        this.quatTarget.slerpQuaternions(this.quatTorus, this.quatGrid, wGrid);
-        const scale = THREE.MathUtils.lerp(scaleTorus, scaleGrid, wGrid);
-        const archBend = THREE.MathUtils.lerp(torusBend, 0, wGrid);
+        // ── Плавная композиция 3 фаз: Hero → Torus → Grid через Quaternion.slerp ──
+        this.posTarget.lerpVectors(this.posHero, this.posTorus, wTorus);
+        this.quatTarget.slerpQuaternions(this.quatHero, this.quatTorus, wTorus);
+        let scale = THREE.MathUtils.lerp(scaleHero, scaleTorus, wTorus);
+        let archBend = THREE.MathUtils.lerp(0.1, torusBend, wTorus);
+        let opacity = THREE.MathUtils.lerp(heroAlpha, targetTorusAlpha, wTorus);
+        this.posTarget.lerp(this.posGrid, wGrid);
+        this.quatTarget.slerp(this.quatGrid, wGrid);
+        scale = THREE.MathUtils.lerp(scale, scaleGrid, wGrid);
+        archBend = THREE.MathUtils.lerp(archBend, 0, wGrid);
+        opacity = THREE.MathUtils.lerp(opacity, 1, wGrid);
         this.morphOut.scale = scale;
         this.morphOut.archBend = archBend;
         this.morphOut.gridWeight = wGrid;
-        this.morphOut.opacity = THREE.MathUtils.lerp(1, targetTorusAlpha, torusWeight);
+        this.morphOut.torusWeight = torusPhaseW;
+        this.morphOut.opacity = opacity;
         return this.morphOut;
     }
     frame = (nowMs) => {
@@ -1654,16 +1719,17 @@ export class PhotosScene {
         const instantSpeed = Math.abs(this.smoothT - prevT) / dt;
         this.scrollSpeed = this.reducedMotion ? 0 : damp(this.scrollSpeed, instantSpeed, 10, dt);
         const gridMorphNow = this.getGridMorphProgress(this.smoothT);
+        const torusPhaseNow = this.getTorusPhaseWeight(this.smoothT);
         const viewerOpen = this.selectedIndex >= 0;
-        // Полоидальный поток по Y вдоль замкнутого тора: идёт на фазе тора и останавливается в grid / при reduced-motion / при открытом лайтбоксе
-        const poloidalTarget = !this.reducedMotion && !viewerOpen ? clamp(1 - gridMorphNow * 1.45, 0, 1) : 0;
+        // Полоидальный поток по Y вдоль замкнутого тора: активен в фазе тора, плавно останавливается в grid / при reduced-motion / при лайтбоксе
+        const poloidalTarget = !this.reducedMotion && !viewerOpen ? torusPhaseNow : 0;
         this.poloidalSpeed = this.reducedMotion
             ? 0
-            : damp(this.poloidalSpeed, poloidalTarget, poloidalTarget > 0 ? 5.5 : 7.5, dt);
-        if (this.poloidalSpeed < 0.0006 && poloidalTarget === 0)
+            : damp(this.poloidalSpeed, poloidalTarget, poloidalTarget > 0.05 ? 5.5 : 7.5, dt);
+        if (this.poloidalSpeed < 0.0006 && poloidalTarget < 0.001)
             this.poloidalSpeed = 0;
         if (this.poloidalSpeed > 0) {
-            this.poloidalPhase += dt * (0.46 + this.smoothBass * 0.16) * this.poloidalSpeed;
+            this.poloidalPhase += dt * (0.48 + this.smoothBass * 0.16) * this.poloidalSpeed;
         }
         // Инерция ручного драга тора мышкой/тачем (без авто-вращения по u)
         if (!this.isDraggingTorus) {
@@ -1702,7 +1768,7 @@ export class PhotosScene {
                 this.updateHoverRaycast();
             }
         }
-        const torusInteractive = !viewerOpen && gridMorphNow < 0.72;
+        const torusInteractive = !viewerOpen && torusPhaseNow >= 0.25 && gridMorphNow < 0.72;
         let activeViewerCard = null;
         for (const card of this.cards) {
             const morph = this.evaluateCardMorph(card, this.smoothT, this.time);
@@ -1862,7 +1928,7 @@ export class PhotosScene {
         }
     }
     updateCursor() {
-        const inTorus = this.getGridMorphProgress(this.smoothT) < 0.72;
+        const inTorus = this.getTorusPhaseWeight(this.smoothT) >= 0.35;
         let next = '';
         if (this.selectedIndex >= 0) {
             next = this.hoveredIndex === this.selectedIndex ? 'default' : 'zoom-out';
@@ -2016,7 +2082,7 @@ export class PhotosScene {
         // Ручной драг 3D-тора мышкой (горизонтальный + мягкий наклон) с инерцией камеры
         if (this.downPointerId === e.pointerId &&
             this.selectedIndex < 0 &&
-            this.getGridMorphProgress(this.smoothT) < 0.72) {
+            this.getTorusPhaseWeight(this.smoothT) >= 0.25) {
             const totalMoved = Math.hypot(e.clientX - this.downClientX, e.clientY - this.downClientY);
             if (this.isDraggingTorus || totalMoved > 6) {
                 this.isDraggingTorus = true;
@@ -2085,7 +2151,7 @@ export class PhotosScene {
     onCanvasKeyDown = (e) => {
         if (this.selectedIndex >= 0)
             return;
-        if (this.getGridMorphProgress(this.smoothT) >= 0.72)
+        if (this.getTorusPhaseWeight(this.smoothT) < 0.25)
             return;
         if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
             const dir = e.key === 'ArrowRight' ? 1 : -1;
@@ -2140,7 +2206,7 @@ export class PhotosScene {
             this.pointerSpeedNorm = clamp(this.pointerSpeedNorm + distPx * 0.032, 0, 1.3);
         }
         // Горизонтальный тач-драг в фазе тора передаёт мягкую инерцию вращения
-        if (this.selectedIndex < 0 && this.getGridMorphProgress(this.smoothT) < 0.72) {
+        if (this.selectedIndex < 0 && this.getTorusPhaseWeight(this.smoothT) >= 0.25) {
             const totalDx = Math.abs(touch.clientX - this.touchStartClientX);
             const totalDy = Math.abs(touch.clientY - this.touchStartClientY);
             if (totalDx > 10 && totalDx > totalDy * 1.15) {
