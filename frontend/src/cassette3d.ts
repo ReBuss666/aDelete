@@ -162,6 +162,8 @@ interface Entity {
   packR: THREE.Mesh;
   segL: THREE.Mesh;
   segR: THREE.Mesh;
+  wrapL: THREE.Mesh;
+  wrapR: THREE.Mesh;
   usingOpaqueCassette: boolean;
   usingSharedCase: boolean;
   usingActiveTape: boolean;
@@ -255,6 +257,8 @@ interface SharedGeometries {
   pack: THREE.BufferGeometry;
   tape: THREE.BufferGeometry;
   segment: THREE.BufferGeometry;
+  wrapL: THREE.BufferGeometry;
+  wrapR: THREE.BufferGeometry;
   caseTray: THREE.BufferGeometry;
   caseTrayEdges: THREE.BufferGeometry;
   caseLid: THREE.BufferGeometry;
@@ -277,7 +281,11 @@ const ROLLER_Y = -2.45;
 const ROLLER_R = 0.2;
 const TAPE_V = 4.76;
 const TAPE_STRIP_W = 7.1;
-const TAPE_REPEAT = 9;
+const TAPE_REPEAT = 4;
+const TAPE_THICK = 0.072;
+const TAPE_DEPTH = 0.38;
+const TAPE_WRAP_PAD = 0.07; // ~4° ниже горизонтали: статический огиб не выступает выше точки касания
+const TAPE_WRAP_CAP_ARC = 0.42; // ~24° динамический добор дуги до точной касательной ролика
 
 // Широкая наклейка A-Side с прозрачным геометрическим окном над катушками (никакого перекрытия катушек!)
 const LABEL_W = 8.36;
@@ -544,6 +552,115 @@ function mergePlain(geos: ReadonlyArray<THREE.BufferGeometry>): THREE.BufferGeom
   return out;
 }
 
+interface RibbonPoint {
+  x: number;
+  y: number;
+  nx: number;
+  ny: number;
+  u: number;
+}
+
+/**
+ * Строит 3D-ленту постоянной толщины вдоль 2D-кривой (x, y) с внешней нормалью (nx, ny).
+ * Координата UV.u строго растёт вдоль хода ленты (arc length / TAPE_STRIP_W), UV.v — поперёк.
+ */
+function buildTapeRibbon(pts: readonly RibbonPoint[], thickness: number, depth: number): THREE.BufferGeometry {
+  const segs = Math.max(0, pts.length - 1);
+  const hz = depth / 2;
+  // 4 грани (front +Z, back -Z, outer +n, inner -n) × 2 треугольника × 3 вершины = 24 вершины на сегмент
+  const pos = new Float32Array(segs * 24 * 3);
+  const nor = new Float32Array(segs * 24 * 3);
+  const uv = new Float32Array(segs * 24 * 2);
+  let pi = 0;
+  let ui = 0;
+
+  const pushVert = (x: number, y: number, z: number, nx: number, ny: number, nz: number, u: number, v: number): void => {
+    pos[pi] = x;
+    pos[pi + 1] = y;
+    pos[pi + 2] = z;
+    nor[pi] = nx;
+    nor[pi + 1] = ny;
+    nor[pi + 2] = nz;
+    pi += 3;
+    uv[ui] = u;
+    uv[ui + 1] = v;
+    ui += 2;
+  };
+
+  const pushQuad = (
+    a: readonly [number, number, number, number, number],
+    b: readonly [number, number, number, number, number],
+    c: readonly [number, number, number, number, number],
+    d: readonly [number, number, number, number, number],
+    nx: number,
+    ny: number,
+    nz: number
+  ): void => {
+    pushVert(a[0], a[1], a[2], nx, ny, nz, a[3], a[4]);
+    pushVert(b[0], b[1], b[2], nx, ny, nz, b[3], b[4]);
+    pushVert(c[0], c[1], c[2], nx, ny, nz, c[3], c[4]);
+    pushVert(a[0], a[1], a[2], nx, ny, nz, a[3], a[4]);
+    pushVert(c[0], c[1], c[2], nx, ny, nz, c[3], c[4]);
+    pushVert(d[0], d[1], d[2], nx, ny, nz, d[3], d[4]);
+  };
+
+  for (let i = 0; i < segs; i++) {
+    const p0 = pts[i]!;
+    const p1 = pts[i + 1]!;
+    const i0x = p0.x;
+    const i0y = p0.y;
+    const o0x = p0.x + p0.nx * thickness;
+    const o0y = p0.y + p0.ny * thickness;
+    const i1x = p1.x;
+    const i1y = p1.y;
+    const o1x = p1.x + p1.nx * thickness;
+    const o1y = p1.y + p1.ny * thickness;
+    const u0 = p0.u;
+    const u1 = p1.u;
+
+    // Передняя грань (+Z): CCW для нормали (0, 0, +1) при tangent × outNormal = -Z
+    pushQuad([i0x, i0y, hz, u0, 0], [o0x, o0y, hz, u0, 1], [o1x, o1y, hz, u1, 1], [i1x, i1y, hz, u1, 0], 0, 0, 1);
+    // Задняя грань (-Z)
+    pushQuad([i0x, i0y, -hz, u0, 0], [i1x, i1y, -hz, u1, 0], [o1x, o1y, -hz, u1, 1], [o0x, o0y, -hz, u0, 1], 0, 0, -1);
+    // Внешняя плоская поверхность ленты (нормаль +n)
+    const mnx = (p0.nx + p1.nx) * 0.5;
+    const mny = (p0.ny + p1.ny) * 0.5;
+    const mLen = Math.hypot(mnx, mny) || 1;
+    const enx = mnx / mLen;
+    const eny = mny / mLen;
+    pushQuad([o0x, o0y, hz, u0, 0], [o0x, o0y, -hz, u0, 1], [o1x, o1y, -hz, u1, 1], [o1x, o1y, hz, u1, 0], enx, eny, 0);
+    // Внутренняя поверхность ленты (нормаль -n)
+    pushQuad([i0x, i0y, -hz, u0, 0], [i0x, i0y, hz, u0, 1], [i1x, i1y, hz, u1, 1], [i1x, i1y, -hz, u1, 0], -enx, -eny, 0);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  return geo;
+}
+
+function buildTapeArcGeo(startAngle: number, endAngle: number, steps: number): THREE.BufferGeometry {
+  const rIn = ROLLER_R + 0.0012;
+  const rMid = rIn + TAPE_THICK * 0.5;
+  const pts: RibbonPoint[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const a = startAngle + (endAngle - startAngle) * t;
+    const nx = Math.cos(a);
+    const ny = Math.sin(a);
+    const arcLen = Math.abs(a - startAngle) * rMid;
+    pts.push({
+      x: rIn * nx,
+      y: rIn * ny,
+      nx,
+      ny,
+      u: arcLen / TAPE_STRIP_W,
+    });
+  }
+  return buildTapeRibbon(pts, TAPE_THICK, TAPE_DEPTH - 0.004);
+}
+
 function buildGeometries(isMobile: boolean): SharedGeometries {
   // Корпус кассеты: скруглённый прямоугольник с фасками
   const bevel = 0.085;
@@ -654,10 +771,72 @@ function buildGeometries(isMobile: boolean): SharedGeometries {
   const pack = new THREE.CylinderGeometry(1, 1, 0.5, isMobile ? 24 : 52, 1, false);
   pack.rotateX(Math.PI / 2);
 
-  const tape = new THREE.PlaneGeometry(TAPE_STRIP_W, 0.14);
-  tape.translate(0, ROLLER_Y - ROLLER_R - 0.02, 0.02);
+  // Непрерывная нижняя магнитная лента + плавные огибы обоих направляющих роликов с дуговой UV-развёрткой вдоль хода
+  const arcSteps = isMobile ? 6 : 12;
+  const rIn = ROLLER_R;
+  const rMid = rIn + TAPE_THICK * 0.5;
+  const tapePts: RibbonPoint[] = [];
+  let accArc = 0;
 
-  const segment = new THREE.BoxGeometry(1, 0.03, 0.38);
+  // 1) Левый ролик: огиб по внешней нижней дуге (184° → 270°, движение вниз и вправо)
+  const leftStart = Math.PI + TAPE_WRAP_PAD;
+  const leftEnd = Math.PI * 1.5;
+  for (let i = 0; i <= arcSteps; i++) {
+    const a = leftStart + ((leftEnd - leftStart) * i) / arcSteps;
+    const nx = Math.cos(a);
+    const ny = Math.sin(a);
+    if (i > 0) accArc += ((leftEnd - leftStart) / arcSteps) * rMid;
+    tapePts.push({
+      x: -ROLLER_X + rIn * nx,
+      y: ROLLER_Y + rIn * ny,
+      nx,
+      ny,
+      u: accArc / TAPE_STRIP_W,
+    });
+  }
+
+  // 2) Нижний горизонтальный участок строго по касательной между роликами (слева направо)
+  accArc += TAPE_STRIP_W;
+  tapePts.push({
+    x: ROLLER_X,
+    y: ROLLER_Y - rIn,
+    nx: 0,
+    ny: -1,
+    u: accArc / TAPE_STRIP_W,
+  });
+
+  // 3) Правый ролик: огиб по внешней нижней дуге (-90° → -4°, движение вправо и вверх)
+  const rightStart = -Math.PI * 0.5;
+  const rightEnd = -TAPE_WRAP_PAD;
+  for (let i = 1; i <= arcSteps; i++) {
+    const a = rightStart + ((rightEnd - rightStart) * i) / arcSteps;
+    const nx = Math.cos(a);
+    const ny = Math.sin(a);
+    accArc += ((rightEnd - rightStart) / arcSteps) * rMid;
+    tapePts.push({
+      x: ROLLER_X + rIn * nx,
+      y: ROLLER_Y + rIn * ny,
+      nx,
+      ny,
+      u: accArc / TAPE_STRIP_W,
+    });
+  }
+
+  const tape = buildTapeRibbon(tapePts, TAPE_THICK, TAPE_DEPTH);
+  const capSteps = isMobile ? 4 : 7;
+  const wrapL = buildTapeArcGeo(0, TAPE_WRAP_CAP_ARC, capSteps);
+  const wrapR = buildTapeArcGeo(-TAPE_WRAP_CAP_ARC, 0, capSteps);
+
+  // Боковые наклонные сегменты: UV.u вдоль локальной оси X (направление хода ленты), масштаб под TAPE_STRIP_W
+  const segment = new THREE.BoxGeometry(1, TAPE_THICK, TAPE_DEPTH - 0.002);
+  const segUv = segment.getAttribute('uv');
+  if (segUv) {
+    const segUvScale = 3.25 / TAPE_STRIP_W;
+    for (let i = 0; i < segUv.count; i++) {
+      segUv.setX(i, segUv.getX(i) * segUvScale);
+    }
+    segUv.needsUpdate = true;
+  }
 
   // ── 3D Jewel Case из 2 честных половинок: глубокий лоток baseTray (InstancedMesh) + тонкая передняя створка frontLid на верхней петле ──
   const trayBackWall = new THREE.BoxGeometry(CASE_W - 0.12, CASE_H - 0.12, 0.08);
@@ -745,6 +924,8 @@ function buildGeometries(isMobile: boolean): SharedGeometries {
     pack,
     tape,
     segment,
+    wrapL,
+    wrapR,
     caseTray,
     caseTrayEdges,
     caseLid,
@@ -806,22 +987,60 @@ function buildEnvironment(renderer: THREE.WebGLRenderer): THREE.WebGLRenderTarge
 }
 
 function makeTapeTexture(): THREE.CanvasTexture {
+  const W = 256;
+  const H = 32;
   const c = document.createElement('canvas');
-  c.width = 128;
-  c.height = 8;
+  c.width = W;
+  c.height = H;
   const ctx = c.getContext('2d');
   if (ctx) {
-    ctx.fillStyle = '#2b1b13';
-    ctx.fillRect(0, 0, 128, 8);
-    for (let i = 0; i < 128; i += 4) {
-      ctx.fillStyle = i % 16 === 0 ? 'rgba(255, 210, 170, 0.32)' : 'rgba(255, 200, 160, 0.1)';
-      ctx.fillRect(i, 0, 1, 8);
+    // Базовый магнитный оксид (тёплый тёмно-коричневый CrO2)
+    ctx.fillStyle = '#2a1a12';
+    ctx.fillRect(0, 0, W, H);
+
+    // Продольный (горизонтальный вдоль U) градиент объёма и металлического блеска магнитной ленты
+    const band = ctx.createLinearGradient(0, 0, 0, H);
+    band.addColorStop(0, 'rgba(12, 6, 3, 0.56)');
+    band.addColorStop(0.18, 'rgba(255, 204, 164, 0.06)');
+    band.addColorStop(0.46, 'rgba(255, 214, 178, 0.16)');
+    band.addColorStop(0.78, 'rgba(255, 200, 158, 0.05)');
+    band.addColorStop(1, 'rgba(10, 5, 2, 0.6)');
+    ctx.fillStyle = band;
+    ctx.fillRect(0, 0, W, H);
+
+    // Тонкие непрерывные продольные микродорожки строго вдоль ленты (никаких вертикальных полос)
+    ctx.fillStyle = 'rgba(255, 216, 182, 0.11)';
+    ctx.fillRect(0, 8, W, 1);
+    ctx.fillRect(0, 16, W, 1.2);
+    ctx.fillRect(0, 23, W, 1);
+
+    // Вытянутые горизонтальные блики оксида с бесшовным переносом по X — дают плавный ход вдоль ленты при проигрывании и перемотке
+    const rnd = mulberry32(41);
+    const rows = [6, 11, 15, 20, 25];
+    for (let i = 0; i < 14; i++) {
+      const len = 24 + rnd() * 34;
+      const sx = rnd() * W;
+      const sy = rows[i % rows.length]! + (rnd() - 0.5) * 1.4;
+      const sh = 1.6 + rnd() * 1.4;
+      const alpha = 0.16 + rnd() * 0.2;
+      const drawStreak = (x0: number): void => {
+        const g = ctx.createLinearGradient(x0, 0, x0 + len, 0);
+        g.addColorStop(0, 'rgba(255, 214, 178, 0)');
+        g.addColorStop(0.35, `rgba(255, 214, 178, ${alpha.toFixed(3)})`);
+        g.addColorStop(0.65, `rgba(255, 218, 184, ${(alpha * 0.92).toFixed(3)})`);
+        g.addColorStop(1, 'rgba(255, 214, 178, 0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(x0, sy, len, sh);
+      };
+      drawStreak(sx);
+      if (sx + len > W) drawStreak(sx - W);
     }
   }
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.repeat.set(TAPE_REPEAT, 1);
+  tex.anisotropy = 4;
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
@@ -990,19 +1209,39 @@ function makeCanvasTexture(
   return tex;
 }
 
-function tangentPoint(cx: number, cy: number, r: number, px: number, py: number, pickLeft: boolean): [number, number] {
-  const dx = px - cx;
-  const dy = py - cy;
+/**
+ * Точная внешняя общая касательная между окружностью катушки (c1, r1) и направляющего ролика (c2, r2).
+ * Возвращает точки касания на обеих окружностях и угол внешней нормали nAngle.
+ */
+function externalCommonTangent(
+  c1x: number,
+  c1y: number,
+  r1: number,
+  c2x: number,
+  c2y: number,
+  r2: number,
+  pickLeft: boolean
+): { t1x: number; t1y: number; t2x: number; t2y: number; nAngle: number } {
+  const dx = c2x - c1x;
+  const dy = c2y - c1y;
   const d = Math.hypot(dx, dy);
-  if (d <= r + 1e-4) return [px, py];
   const base = Math.atan2(dy, dx);
-  const a = Math.acos(r / d);
-  const x1 = cx + r * Math.cos(base + a);
-  const y1 = cy + r * Math.sin(base + a);
-  const x2 = cx + r * Math.cos(base - a);
-  const y2 = cy + r * Math.sin(base - a);
-  if (pickLeft) return x1 < x2 ? [x1, y1] : [x2, y2];
-  return x1 > x2 ? [x1, y1] : [x2, y2];
+  const cosA = d > 1e-4 ? clamp((r1 - r2) / d, -1, 1) : 0;
+  const alpha = Math.acos(cosA);
+  const a1 = base + alpha;
+  const a2 = base - alpha;
+  const n1x = Math.cos(a1);
+  const n2x = Math.cos(a2);
+  const nAngle = pickLeft ? (n1x < n2x ? a1 : a2) : n1x > n2x ? a1 : a2;
+  const nx = Math.cos(nAngle);
+  const ny = Math.sin(nAngle);
+  return {
+    t1x: c1x + r1 * nx,
+    t1y: c1y + r1 * ny,
+    t2x: c2x + r2 * nx,
+    t2y: c2y + r2 * ny,
+    nAngle,
+  };
 }
 
 function packRadius(fill: number): number {
@@ -2433,6 +2672,8 @@ export class CassetteScene {
     const tapeMesh = addCassettePart(this.geo.tape, sm.idleTapeOpaque, 1, true);
     const segL = addCassettePart(this.geo.segment, sm.idleTapeOpaque, 1, false);
     const segR = addCassettePart(this.geo.segment, sm.idleTapeOpaque, 1, false);
+    const wrapL = addCassettePart(this.geo.wrapL, sm.idleTapeOpaque, 1, false);
+    const wrapR = addCassettePart(this.geo.wrapR, sm.idleTapeOpaque, 1, false);
     const shellMesh = addCassettePart(this.geo.shell, sm.shellFull, 3, true);
     const plateMesh = addCassettePart(this.geo.plate, sm.plateFull, 4, true);
     addCassettePart(this.geo.label, mats.label, 5, true);
@@ -2444,12 +2685,16 @@ export class CassetteScene {
     hubR.position.set(HUB_X, HUB_Y, 0);
     hubL.scale.set(1, 1, 1.06);
     hubR.scale.set(1, 1, 1.06);
+    wrapL.position.set(-ROLLER_X, ROLLER_Y, 0);
+    wrapR.position.set(ROLLER_X, ROLLER_Y, 0);
     packL.updateMatrix();
     packR.updateMatrix();
     hubL.updateMatrix();
     hubR.updateMatrix();
     segL.updateMatrix();
     segR.updateMatrix();
+    wrapL.updateMatrix();
+    wrapR.updateMatrix();
 
     const caseRoot = new THREE.Group();
     const addToGroup = (
@@ -2525,6 +2770,8 @@ export class CassetteScene {
       packR,
       segL,
       segR,
+      wrapL,
+      wrapR,
       usingOpaqueCassette: true,
       usingSharedCase: true,
       usingActiveTape: false,
@@ -3376,32 +3623,45 @@ export class CassetteScene {
     drawPack(-HUB_X, HUB_Y, rL, 7);
     drawPack(HUB_X, HUB_Y, rR, 13);
 
-    // 2) Внутренние отрезки ленты, нижняя магнитная лента, направляющие ролики и прижимная подушечка
-    const drawTapeSeg = (cx: number, cy: number, r: number, px: number, py: number, left: boolean): void => {
-      const [tx, ty] = tangentPoint(cx, cy, r, px, py, left);
+    // 2) Внутренние отрезки ленты (по внешней общей касательной), огиб роликов и горизонтальная нижняя лента
+    const tapeHalf = TAPE_THICK * 0.5;
+    const drawTapeSeg = (cx: number, cy: number, r: number, rx: number, ry: number, left: boolean): number => {
+      const tan = externalCommonTangent(cx, cy, r + tapeHalf, rx, ry, ROLLER_R + tapeHalf, left);
       ctx.save();
-      ctx.strokeStyle = '#2b1b13';
-      ctx.lineWidth = Math.max(2, toS(0.055));
+      ctx.strokeStyle = '#2a1a12';
+      ctx.lineWidth = Math.max(2, toS(TAPE_THICK));
       ctx.beginPath();
-      ctx.moveTo(toX(tx), toY(ty));
-      ctx.lineTo(toX(px), toY(py));
+      ctx.moveTo(toX(tan.t1x), toY(tan.t1y));
+      ctx.lineTo(toX(tan.t2x), toY(tan.t2y));
       ctx.stroke();
       ctx.restore();
+      return tan.nAngle;
     };
-    drawTapeSeg(-HUB_X, HUB_Y, rL, -ROLLER_X - ROLLER_R * 0.6, ROLLER_Y, true);
-    drawTapeSeg(HUB_X, HUB_Y, rR, ROLLER_X + ROLLER_R * 0.6, ROLLER_Y, false);
+    const nAngleL = drawTapeSeg(-HUB_X, HUB_Y, rL, -ROLLER_X, ROLLER_Y, true);
+    const nAngleR = drawTapeSeg(HUB_X, HUB_Y, rR, ROLLER_X, ROLLER_Y, false);
 
-    // Горизонтальная лента снизу
+    // Плавные огибы вокруг роликов (в 2D-канвасе ось Y направлена вниз, поэтому инвертируем угол)
+    ctx.save();
+    ctx.strokeStyle = '#2a1a12';
+    ctx.lineWidth = Math.max(2, toS(TAPE_THICK));
+    const wrapR2d = toS(ROLLER_R + tapeHalf);
+    ctx.beginPath();
+    ctx.arc(toX(-ROLLER_X), toY(ROLLER_Y), wrapR2d, -nAngleL, Math.PI * 0.5, true);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(toX(ROLLER_X), toY(ROLLER_Y), wrapR2d, Math.PI * 0.5, -nAngleR, true);
+    ctx.stroke();
+    ctx.restore();
+
+    // Горизонтальная лента снизу строго по касательной к роликам с продольным бликом
     const stripX = toX(-TAPE_STRIP_W / 2);
-    const stripY = toY(ROLLER_Y - ROLLER_R - 0.02 + 0.07);
+    const stripY = toY(ROLLER_Y - ROLLER_R);
     const stripW = toS(TAPE_STRIP_W);
-    const stripH = toS(0.14);
-    ctx.fillStyle = '#2b1b13';
+    const stripH = Math.max(2, toS(TAPE_THICK));
+    ctx.fillStyle = '#2a1a12';
     ctx.fillRect(stripX, stripY, stripW, stripH);
-    for (let x = stripX; x < stripX + stripW; x += 20) {
-      ctx.fillStyle = 'rgba(255, 210, 170, 0.16)';
-      ctx.fillRect(x, stripY, 2, stripH);
-    }
+    ctx.fillStyle = 'rgba(255, 214, 178, 0.16)';
+    ctx.fillRect(stripX, stripY + stripH * 0.38, stripW, Math.max(1, stripH * 0.24));
 
     // Прижимная подушечка и пружинка снизу по центру
     ctx.fillStyle = dark ? '#9a9fa8' : '#b8bcc4';
@@ -4912,25 +5172,45 @@ export class CassetteScene {
     e.packL.updateMatrix();
     e.packR.updateMatrix();
     if (isActive) {
-      this.activeTapeTex.offset.x -= ((e.reelSpeed * TAPE_V * dt) / TAPE_STRIP_W) * TAPE_REPEAT;
+      const nextOffset = this.activeTapeTex.offset.x - ((e.reelSpeed * TAPE_V * dt) / TAPE_STRIP_W) * TAPE_REPEAT;
+      this.activeTapeTex.offset.x = ((nextOffset % 1) + 1) % 1;
     }
 
     if (Math.abs(e.progress - e.segProgress) > 0.0004) {
       e.segProgress = e.progress;
-      this.placeSegment(e.segL, -HUB_X, HUB_Y, rL, -ROLLER_X - ROLLER_R * 0.6, ROLLER_Y, true);
-      this.placeSegment(e.segR, HUB_X, HUB_Y, rR, ROLLER_X + ROLLER_R * 0.6, ROLLER_Y, false);
+      this.placeSegment(e.segL, e.wrapL, -HUB_X, HUB_Y, rL, -ROLLER_X, ROLLER_Y, true);
+      this.placeSegment(e.segR, e.wrapR, HUB_X, HUB_Y, rR, ROLLER_X, ROLLER_Y, false);
     }
   }
 
-  private placeSegment(mesh: THREE.Mesh, cx: number, cy: number, r: number, px: number, py: number, left: boolean): void {
-    const [tx, ty] = tangentPoint(cx, cy, r, px, py, left);
-    const dx = px - tx;
-    const dy = py - ty;
+  private placeSegment(
+    mesh: THREE.Mesh,
+    wrapMesh: THREE.Mesh,
+    cx: number,
+    cy: number,
+    r: number,
+    rx: number,
+    ry: number,
+    left: boolean
+  ): void {
+    const half = TAPE_THICK * 0.5;
+    const tan = externalCommonTangent(cx, cy, r + half, rx, ry, ROLLER_R + half, left);
+    // Ориентируем локальную ось +X строго вдоль направления движения ленты при проигрывании:
+    // слева — от катушки вниз к ролику (t1 → t2), справа — от ролика вверх к катушке (t2 → t1)
+    const sx = left ? tan.t1x : tan.t2x;
+    const sy = left ? tan.t1y : tan.t2y;
+    const ex = left ? tan.t2x : tan.t1x;
+    const ey = left ? tan.t2y : tan.t1y;
+    const dx = ex - sx;
+    const dy = ey - sy;
     const len = Math.max(0.01, Math.hypot(dx, dy));
-    mesh.position.set((tx + px) / 2, (ty + py) / 2, 0);
+    mesh.position.set((sx + ex) / 2, (sy + ey) / 2, 0);
     mesh.rotation.set(0, 0, Math.atan2(dy, dx));
     mesh.scale.set(len, 1, 1);
     mesh.updateMatrix();
+
+    wrapMesh.rotation.set(0, 0, tan.nAngle);
+    wrapMesh.updateMatrix();
   }
 
   private syncCardTransparency(
@@ -4996,6 +5276,8 @@ export class CassetteScene {
           e.tapeMesh.material = tapeMat;
           e.segL.material = tapeMat;
           e.segR.material = tapeMat;
+          e.wrapL.material = tapeMat;
+          e.wrapR.material = tapeMat;
           this.syncCardTransparency(m.label, true, 1);
         } else {
           if (e.usingOpaqueCassette) {
@@ -5009,6 +5291,8 @@ export class CassetteScene {
             e.tapeMesh.material = m.tape;
             e.segL.material = m.tape;
             e.segR.material = m.tape;
+            e.wrapL.material = m.tape;
+            e.wrapR.material = m.tape;
             e.shellMesh.material = m.shell;
             e.plateMesh.material = m.plate;
           }
