@@ -1631,64 +1631,6 @@ html.is-photo-viewer-open .edge-scrubber {
   outline: none;
 }
 
-/* Компактная стеклянная подсказка при наведении/фокусе на кадр из внутреннего тороидального вихря */
-.photos-vortex-hint {
-  position: absolute;
-  left: 0;
-  top: 0;
-  z-index: 16;
-  max-width: min(84vw, 320px);
-  padding: 5px 12px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  pointer-events: none;
-  user-select: none;
-  -webkit-user-select: none;
-
-  background: var(--glass-bg);
-  backdrop-filter: blur(18px) saturate(165%);
-  -webkit-backdrop-filter: blur(18px) saturate(165%);
-  border: 1px solid var(--glass-border);
-  box-shadow:
-    inset 0 1px 0 var(--glass-rim-top),
-    0 8px 22px var(--glass-shadow);
-
-  font-family: var(--font-mono);
-  font-size: 11px;
-  letter-spacing: 0.02em;
-  color: var(--ink);
-
-  opacity: 0;
-  visibility: hidden;
-  transform: translate3d(-999px, -999px, 0) translate(-50%, -100%);
-  transition: opacity 160ms ease, visibility 0s linear 160ms;
-}
-
-.photos-vortex-hint.is-visible {
-  opacity: 1;
-  visibility: visible;
-  transition: opacity 160ms ease, visibility 0s linear 0s;
-}
-
-.photos-vortex-hint-sep {
-  opacity: 0.42;
-}
-
-.photos-vortex-hint-action {
-  color: var(--ink-soft);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .photos-vortex-hint {
-    transition-duration: 0ms;
-  }
-}
-
 /* Вынесенный из #deck заголовок с mix-blend-mode: difference для реальной инверсии по фону и 3D-карточкам */
 .photos-hero-title {
   position: fixed;

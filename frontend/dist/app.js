@@ -1042,7 +1042,14 @@ function bootstrap() {
             }
             return;
         }
-        if (!deck || photosScene?.isViewerOpen())
+        if (photosScene?.isViewerOpen()) {
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                e.preventDefault();
+                photosScene.stepViewer(e.key === 'ArrowRight' ? 1 : -1);
+            }
+            return;
+        }
+        if (!deck)
             return;
         if (e.key === 'PageDown' ||
             e.key === 'PageUp' ||
