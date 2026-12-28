@@ -728,6 +728,11 @@ class FswapButtonMatrix {
                     continue;
                 const dy = py - my;
                 const cellProx = ptrInfluence * Math.exp(-(dx * dx + dy * dy) * invTwoSigmaR2);
+                // Деликатно смягчаем глифы прямо под строкой текста, чтобы буквы читались чисто без text-shadow
+                const cxNorm = (x / Math.max(1, w) - 0.54) / 0.34;
+                const cyNorm = (py / Math.max(1, h) - 0.5) / 0.24;
+                const textZone = Math.exp(-(cxNorm * cxNorm + cyNorm * cyNorm));
+                const textCalm = 1 - textZone * 0.42;
                 const slot = ((r % col.chars.length) + col.chars.length) % col.chars.length;
                 if (t > 0 && Math.random() < 0.035 + cellProx * 0.14) {
                     col.chars[slot] = this.randomGlyph();
@@ -737,7 +742,7 @@ class FswapButtonMatrix {
                     // Яркая голова потока + мягкий размытый glow-шлейф
                     const headBoost = cellProx * (0.14 + this.pointerEnergy * 0.1);
                     if (isDark) {
-                        const headAlpha = Math.min(0.98, (0.86 + headBoost) * s);
+                        const headAlpha = Math.min(0.96, (0.86 + headBoost) * textCalm * s);
                         ctx.shadowColor = `rgba(88, 255, 212, ${(0.72 + cellProx * 0.25).toFixed(3)})`;
                         ctx.shadowBlur = 5.5 + cellProx * 4.5;
                         ctx.fillStyle = cellProx > 0.35
@@ -745,7 +750,7 @@ class FswapButtonMatrix {
                             : `rgba(164, 255, 228, ${headAlpha.toFixed(3)})`;
                     }
                     else {
-                        const headAlpha = Math.min(0.96, (0.84 + headBoost) * s);
+                        const headAlpha = Math.min(0.94, (0.84 + headBoost) * textCalm * s);
                         ctx.shadowColor = `rgba(12, 132, 86, ${(0.56 + cellProx * 0.28).toFixed(3)})`;
                         ctx.shadowBlur = 4.5 + cellProx * 4;
                         ctx.fillStyle = cellProx > 0.35
@@ -757,7 +762,7 @@ class FswapButtonMatrix {
                     // Читаемый хвост (alpha ~ 0.42–0.75) с мягким размытым glow-слоем поверх градиента
                     const fade = Math.max(0, 1 - t / (col.trail + 0.65));
                     const baseTail = 0.42 + 0.33 * fade;
-                    const tailAlpha = Math.min(0.9, baseTail * Math.pow(fade, 0.55) * (1 + cellProx * 0.38) * s);
+                    const tailAlpha = Math.min(0.88, baseTail * Math.pow(fade, 0.55) * (1 + cellProx * 0.38) * textCalm * s);
                     if (tailAlpha < 0.04)
                         continue;
                     if (isDark) {
