@@ -281,8 +281,6 @@ interface CardUniforms {
   uTime: THREE.IUniform<number>;
 }
 
-type RingRole = 'outer' | 'vortex';
-
 interface PhotoCard {
   readonly index: number;
   readonly item: PhotoItem;
@@ -299,12 +297,12 @@ interface PhotoCard {
   aspect: number;
   baseW: number;
   baseH: number;
-  seed: HeroSeed;
 
-  ringRole: RingRole;
-  orbitSlot: number;
-  vortexAlpha: number;
-  vortexGlow: number;
+  // Параметрические координаты на едином торе (u — азимут, vBase — начальная полоидальная фаза)
+  torusU: number;
+  torusVBase: number;
+  cardOpacity: number;
+  hoverGlow: number;
 
   pos: THREE.Vector3;
   prevPos: THREE.Vector3;
@@ -335,7 +333,7 @@ interface GridMetrics {
 const BASE_CARD_LONG_EDGE = PAPER_BASE_LONG_EDGE;
 const GRID_MICRO_TILT = PAPER_GRID_MICRO_TILT;
 const VIEWER_TILT_MAX = THREE.MathUtils.degToRad(3.6);
-const OUTER_RING_CAP = 12;
+const X_AXIS = new THREE.Vector3(1, 0, 0);
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 
 const CARD_VERTEX_SHADER = /* glsl */ `
@@ -477,7 +475,9 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
   }
 
   void main() {
-    vec2 localPos = (vUv - 0.5) * uCardSize;
+    // Двусторонний рендер фото и паспарту: на обратной стороне отражаем U по X, чтобы внутренняя сторона тора читалась без чёрной изнанки
+    vec2 faceUv = gl_FrontFacing ? vUv : vec2(1.0 - vUv.x, vUv.y);
+    vec2 localPos = (faceUv - 0.5) * uCardSize;
     float sdf = roundedBoxSDF(localPos, uCardSize * 0.5, uCornerRadius);
     float aa = max(fwidth(sdf), 0.0015);
     float mask = 1.0 - smoothstep(-aa, aa, sdf);
@@ -488,92 +488,82 @@ const CARD_FRAGMENT_SHADER = /* glsl */ `
     vec3 v = normalize(vViewPos);
 
     vec3 color;
-    if (gl_FrontFacing) {
-      float defocus = uViewerDim * 0.012;
-      if (uFramed > 0.5) {
-        vec2 winMinUv = uPhotoBounds.xy;
-        vec2 winMaxUv = uPhotoBounds.zw;
-        vec2 winSizeUv = max(winMaxUv - winMinUv, vec2(1e-4));
-        vec2 winCenter = ((winMinUv + winMaxUv) * 0.5 - 0.5) * uCardSize;
-        vec2 winHalf = winSizeUv * uCardSize * 0.5;
-        vec2 qWin = abs(localPos - winCenter) - winHalf;
-        float winSdf = length(max(qWin, 0.0)) + min(max(qWin.x, qWin.y), 0.0);
-        float aaWin = max(fwidth(winSdf), 0.0015);
-        float photoMask = 1.0 - smoothstep(-aaWin * 0.5, aaWin * 0.5, winSdf);
+    float defocus = uViewerDim * 0.012;
+    if (uFramed > 0.5) {
+      vec2 winMinUv = uPhotoBounds.xy;
+      vec2 winMaxUv = uPhotoBounds.zw;
+      vec2 winSizeUv = max(winMaxUv - winMinUv, vec2(1e-4));
+      vec2 winCenter = ((winMinUv + winMaxUv) * 0.5 - 0.5) * uCardSize;
+      vec2 winHalf = winSizeUv * uCardSize * 0.5;
+      vec2 qWin = abs(localPos - winCenter) - winHalf;
+      float winSdf = length(max(qWin, 0.0)) + min(max(qWin.x, qWin.y), 0.0);
+      float aaWin = max(fwidth(winSdf), 0.0015);
+      float photoMask = 1.0 - smoothstep(-aaWin * 0.5, aaWin * 0.5, winSdf);
 
-        vec3 photoCol = uFrameColor;
-        if (photoMask > 0.001) {
-          vec2 winUv = clamp((vUv - winMinUv) / winSizeUv, 0.0, 1.0);
-          vec2 cropMin = uPhotoCrop.xy;
-          vec2 cropSpan = uPhotoCrop.zw;
-          vec2 padUv = min(vec2(0.002), cropSpan * 0.01);
-          vec2 uvMin = cropMin + padUv;
-          vec2 uvMax = cropMin + cropSpan - padUv;
-          vec2 texUv = clamp(cropMin + winUv * cropSpan, uvMin, uvMax);
-          vec2 texMotion = (uMotionVec / winSizeUv) * cropSpan;
-          photoCol = samplePhoto(texUv, texMotion, defocus, uvMin, uvMax);
-          photoCol = applyPreviewLift(photoCol, uFocus);
-        }
-
-        color = mix(uFrameColor, photoCol, photoMask);
-
-        // Тонкие внутренний (вокруг снимка) и внешний (вдоль кромки паспарту) канты
-        float ruleHalfW = max(0.0032, aaWin * 0.55);
-        float innerRule = 1.0 - smoothstep(ruleHalfW - aaWin * 0.55, ruleHalfW + aaWin * 0.55, abs(winSdf));
-        float outerRuleHalfW = max(0.0032, aa * 0.55);
-        float outerRule = 1.0 - smoothstep(outerRuleHalfW - aa * 0.55, outerRuleHalfW + aa * 0.55, abs(sdf + 0.036));
-        color = mix(color, uFrameRule, max(innerRule, outerRule));
-
-        // Подпись на нижней полосе паспарту из общего атласа (цвет uFrameInk плавно интерполируется без перерисовки)
-        if (vUv.y < winMinUv.y && vUv.x > winMinUv.x && vUv.x < winMaxUv.x) {
-          float bandW = winSizeUv.x * uCardSize.x;
-          float stripH = winMinUv.y * uCardSize.y;
-          float bandH = min(bandW / max(uCaptionAspect, 1.0), stripH * 0.68);
-          float stripBottomY = -uCardSize.y * 0.5 + 0.036;
-          float stripTopY = (winMinUv.y - 0.5) * uCardSize.y;
-          float bandCenterY = mix(stripBottomY, stripTopY, 0.48);
-          float capVLocal = (localPos.y - (bandCenterY - bandH * 0.5)) / max(bandH, 1e-4);
-          if (capVLocal > 0.0 && capVLocal < 1.0) {
-            float capU = clamp((vUv.x - winMinUv.x) / winSizeUv.x, 0.0, 1.0);
-            float atlasV = clamp(
-              mix(uCaptionSlot.x, uCaptionSlot.y, capVLocal),
-              uCaptionSlot.x + uCaptionHalfTexel,
-              uCaptionSlot.y - uCaptionHalfTexel
-            );
-            float capAlpha = texture2D(uCaptionAtlas, vec2(capU, atlasV)).a;
-            color = mix(color, uFrameInk, capAlpha);
-          }
-        }
-      } else {
-        color = samplePhoto(vUv, uMotionVec, defocus, vec2(0.002), vec2(0.998));
-        color = applyPreviewLift(color, uFocus);
+      vec3 photoCol = uFrameColor;
+      if (photoMask > 0.001) {
+        vec2 winUv = clamp((faceUv - winMinUv) / winSizeUv, 0.0, 1.0);
+        vec2 cropMin = uPhotoCrop.xy;
+        vec2 cropSpan = uPhotoCrop.zw;
+        vec2 padUv = min(vec2(0.002), cropSpan * 0.01);
+        vec2 uvMin = cropMin + padUv;
+        vec2 uvMax = cropMin + cropSpan - padUv;
+        vec2 texUv = clamp(cropMin + winUv * cropSpan, uvMin, uvMax);
+        vec2 texMotion = (uMotionVec / winSizeUv) * cropSpan;
+        photoCol = samplePhoto(texUv, texMotion, defocus, uvMin, uvMax);
+        photoCol = applyPreviewLift(photoCol, uFocus);
       }
 
-      // Сатиновый блик баритовой фотобумаги (живо движется от мыши / гироскопа)
-      vec3 lightDir = normalize(vec3(0.32 + uSheen.x * 0.85, 0.44 + uSheen.y * 0.85, 1.0));
-      vec3 halfVec = normalize(lightDir + v);
-      float spec = pow(max(dot(n, halfVec), 0.0), 26.0);
-      float sheenAmount = 0.045 + uHoverStrength * 0.055 + uFocus * 0.075;
-      color += vec3(1.0, 0.99, 0.97) * spec * sheenAmount;
+      color = mix(uFrameColor, photoCol, photoMask);
 
-      // Тонкий бумажный кант по периметру среза + деликатная подсветка при наведении на карточку из вихря
-      float rimMask = 1.0 - smoothstep(-aa * 2.5, -aa * 0.5, sdf + 0.022);
-      color = mix(color, color + vec3(0.06), (1.0 - rimMask) * 0.35);
-      if (uVortexGlow > 0.001) {
-        float glowEdge = 1.0 - smoothstep(-aa * 3.0, -aa * 0.2, sdf + 0.055);
-        color *= 1.0 + uVortexGlow * 0.14;
-        color = mix(color, color + vec3(0.32, 0.36, 0.44), (1.0 - glowEdge) * uVortexGlow * 0.85);
+      // Тонкие внутренний (вокруг снимка) и внешний (вдоль кромки паспарту) канты
+      float ruleHalfW = max(0.0032, aaWin * 0.55);
+      float innerRule = 1.0 - smoothstep(ruleHalfW - aaWin * 0.55, ruleHalfW + aaWin * 0.55, abs(winSdf));
+      float outerRuleHalfW = max(0.0032, aa * 0.55);
+      float outerRule = 1.0 - smoothstep(outerRuleHalfW - aa * 0.55, outerRuleHalfW + aa * 0.55, abs(sdf + 0.036));
+      color = mix(color, uFrameRule, max(innerRule, outerRule));
+
+      // Подпись на нижней полосе паспарту из общего атласа
+      if (faceUv.y < winMinUv.y && faceUv.x > winMinUv.x && faceUv.x < winMaxUv.x) {
+        float bandW = winSizeUv.x * uCardSize.x;
+        float stripH = winMinUv.y * uCardSize.y;
+        float bandH = min(bandW / max(uCaptionAspect, 1.0), stripH * 0.68);
+        float stripBottomY = -uCardSize.y * 0.5 + 0.036;
+        float stripTopY = (winMinUv.y - 0.5) * uCardSize.y;
+        float bandCenterY = mix(stripBottomY, stripTopY, 0.48);
+        float capVLocal = (localPos.y - (bandCenterY - bandH * 0.5)) / max(bandH, 1e-4);
+        if (capVLocal > 0.0 && capVLocal < 1.0) {
+          float capU = clamp((faceUv.x - winMinUv.x) / winSizeUv.x, 0.0, 1.0);
+          float atlasV = clamp(
+            mix(uCaptionSlot.x, uCaptionSlot.y, capVLocal),
+            uCaptionSlot.x + uCaptionHalfTexel,
+            uCaptionSlot.y - uCaptionHalfTexel
+          );
+          float capAlpha = texture2D(uCaptionAtlas, vec2(capU, atlasV)).a;
+          color = mix(color, uFrameInk, capAlpha);
+        }
       }
-} else {
-      // Обратная сторона фотокарточки: плотная архивная подложка с микрозерном и штамп-рамкой
-      float grain = (hash12(gl_FragCoord.xy * 0.85) - 0.5) * 0.08;
-      vec2 innerQ = abs(localPos) - (uCardSize * 0.5 - vec2(0.28));
-      float frameLine = 1.0 - smoothstep(0.0, 0.022, abs(max(innerQ.x, innerQ.y)));
-      float diag = 1.0 - smoothstep(0.0, 0.016, abs((vUv.x - 0.5) * 0.25 + (vUv.y - 0.5)) - 0.001);
-      vec3 lightDir = normalize(vec3(0.25, 0.45, 1.0));
-      float shade = 0.9 + 0.1 * max(dot(n, lightDir), 0.0);
-      color = uBackColor * (1.0 + grain) * shade;
-      color = mix(color, uBackInk, (frameLine * 0.16 + diag * 0.05));
+    } else {
+      color = samplePhoto(faceUv, uMotionVec, defocus, vec2(0.002), vec2(0.998));
+      color = applyPreviewLift(color, uFocus);
+    }
+
+    // Мягкий объём и сатиновый блик фотобумаги по корректной нормали (для обеих сторон карточки)
+    vec3 lightDir = normalize(vec3(0.32 + uSheen.x * 0.85, 0.44 + uSheen.y * 0.85, 1.0));
+    float lambert = 0.86 + 0.14 * max(dot(n, lightDir), 0.0);
+    color *= gl_FrontFacing ? lambert : lambert * 0.92;
+    vec3 halfVec = normalize(lightDir + v);
+    float spec = pow(max(dot(n, halfVec), 0.0), 26.0);
+    float sheenAmount = 0.045 + uHoverStrength * 0.055 + uFocus * 0.075;
+    color += vec3(1.0, 0.99, 0.97) * spec * sheenAmount;
+
+    // Тонкий бумажный кант по периметру среза + деликатная подсветка при наведении на карточку тора
+    float rimMask = 1.0 - smoothstep(-aa * 2.5, -aa * 0.5, sdf + 0.022);
+    color = mix(color, color + vec3(0.06), (1.0 - rimMask) * 0.35);
+    if (uVortexGlow > 0.001) {
+      float glowEdge = 1.0 - smoothstep(-aa * 3.0, -aa * 0.2, sdf + 0.055);
+      color *= 1.0 + uVortexGlow * 0.12;
+      color = mix(color, color + vec3(0.28, 0.32, 0.4), (1.0 - glowEdge) * uVortexGlow * 0.78);
     }
 
     // Мягкое затемнение и десатурация остальных карточек при открытом просмотре (без прозрачности)
@@ -774,8 +764,8 @@ export class PhotosScene {
   private readonly cards: PhotoCard[] = [];
   private readonly cardMeshes: THREE.Mesh[] = [];
   private readonly meshToCard = new Map<THREE.Object3D, PhotoCard>();
-  private outerCount = 0;
-  private vortexCount = 0;
+  private torusCols = 10;
+  private torusRows = 3;
   private grid: GridMetrics = {
     cols: 4,
     rows: 3,
@@ -836,20 +826,21 @@ export class PhotosScene {
   private lastHoverRaycastMs = -1e9;
   private cursor = '';
 
-  // Просмотр открытой фотографии + интерактивное вращение кольца и тороидального вихря
+  // Просмотр открытой фотографии + ручной драг тора с инерцией и полоидальный поток по Y
   private selectedIndex = -1;
   private downClientX = 0;
   private downClientY = 0;
   private downPointerId = -1;
-  private isDraggingRing = false;
+  private isDraggingTorus = false;
   private dragLastClientX = 0;
+  private dragLastClientY = 0;
   private dragLastMs = 0;
-  private ringDragOffset = 0;
-  private ringDragVel = 0;
-  private vortexSwirlPhase = 0;
-  private vortexFlowPhase = 0;
-  private vortexSpeed = 1;
-  private vortexActive = true;
+  private torusYawOffset = 0;
+  private torusYawVel = 0;
+  private torusPitchOffset = 0;
+  private torusPitchVel = 0;
+  private poloidalPhase = 0;
+  private poloidalSpeed = 1;
   private touchStartClientX = 0;
   private touchStartClientY = 0;
   private touchDragLastX = 0;
@@ -860,20 +851,18 @@ export class PhotosScene {
   // Временные векторы и кватернионы без аллокаций в кадре
   private readonly raycaster = new THREE.Raycaster();
   private readonly ndc = new THREE.Vector2();
-  private readonly posHero = new THREE.Vector3();
-  private readonly quatHero = new THREE.Quaternion();
-  private readonly posRing = new THREE.Vector3();
-  private readonly quatRing = new THREE.Quaternion();
+  private readonly posTorus = new THREE.Vector3();
+  private readonly quatTorus = new THREE.Quaternion();
   private readonly posGrid = new THREE.Vector3();
   private readonly quatGrid = new THREE.Quaternion();
   private readonly posTarget = new THREE.Vector3();
   private readonly quatTarget = new THREE.Quaternion();
   private readonly posViewer = new THREE.Vector3();
   private readonly quatViewer = new THREE.Quaternion();
-  private readonly ringAxisQuat = new THREE.Quaternion();
-  private readonly cardRingLocalQuat = new THREE.Quaternion();
-  private readonly quatVortexBank = new THREE.Quaternion();
-  private readonly quatVortexFace = new THREE.Quaternion();
+  private readonly torusAxisQuat = new THREE.Quaternion();
+  private readonly cardTorusYawQuat = new THREE.Quaternion();
+  private readonly quatPoloidal = new THREE.Quaternion();
+  private readonly quatFaceCam = new THREE.Quaternion();
   private readonly tmpEuler = new THREE.Euler();
   private readonly tmpVec = new THREE.Vector3();
   private readonly tmpVec2 = new THREE.Vector3();
@@ -882,9 +871,7 @@ export class PhotosScene {
     scale: 1,
     archBend: 0,
     gridWeight: 0,
-    ringWeight: 0,
     opacity: 1,
-    isVortex: false,
   };
   private readonly rayHits: THREE.Intersection[] = [];
   private readonly pickOut: { index: number; uv: THREE.Vector2 | null } = { index: -1, uv: null };
@@ -932,7 +919,7 @@ export class PhotosScene {
     this.onViewerChange = options.onViewerChange;
     this.reducedMotionMql = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? null;
     this.reducedMotion = this.reducedMotionMql?.matches ?? false;
-    this.vortexSpeed = this.reducedMotion ? 0 : 1;
+    this.poloidalSpeed = this.reducedMotion ? 0 : 1;
     this.reducedMotionMql?.addEventListener('change', this.onReducedMotionChange);
     this.isMobile = detectMobileProfile();
 
@@ -1147,27 +1134,17 @@ export class PhotosScene {
   private initCards(items: readonly PhotoItem[] = PHOTOS_DATA): void {
     const gen = this.loadGeneration;
     const total = items.length;
-    this.outerCount = Math.min(total, OUTER_RING_CAP);
-    this.vortexCount = Math.max(0, total - this.outerCount);
+    this.torusRows = total <= 5 ? 1 : clamp(Math.round(Math.sqrt(total / 3.0)), 2, 4);
+    this.torusCols = Math.max(1, Math.ceil(total / this.torusRows));
+    this.stage.dataset.mode = 'torus';
     this.stage.dataset.totalPhotos = String(total);
-    this.stage.dataset.outerCount = String(this.outerCount);
-    this.stage.dataset.vortexCount = String(this.vortexCount);
+    this.stage.dataset.torusCols = String(this.torusCols);
+    this.stage.dataset.torusRows = String(this.torusRows);
     const slotH = 64;
     const slotPadY = 10;
     const atlasH = slotH * Math.max(1, total);
     const halfTexel = 0.5 / atlasH;
     this.buildCaptionAtlas(items, slotH, slotPadY);
-
-    const heroCols = Math.max(1, Math.ceil(Math.sqrt(total * 1.33)));
-    const heroRows = Math.max(1, Math.ceil(total / heroCols));
-    const zOrder = Array.from({ length: total }, (_, idx) => idx);
-    const shuffleRnd = mulberry32(1337);
-    for (let k = total - 1; k > 0; k--) {
-      const j = Math.floor(shuffleRnd() * (k + 1));
-      const tmp = zOrder[k]!;
-      zOrder[k] = zOrder[j]!;
-      zOrder[j] = tmp;
-    }
 
     items.forEach((item, index) => {
       const aspect = clamp(item.aspect ?? 0.8, 0.55, 1.85);
@@ -1229,25 +1206,17 @@ export class PhotosScene {
       mesh.frustumCulled = false;
       this.scene.add(mesh);
 
-      const rnd = mulberry32((index + 1) * 4099);
-      const col = index % heroCols;
-      const row = Math.floor(index / heroCols);
-      const zRank = zOrder[index] ?? index;
+      // Шахматное распределение всех фото по единому параметрическому тору (u, v) без слипаний
+      const lane = index % this.torusRows;
+      const posInLane = Math.floor(index / this.torusRows);
+      const countInLane = Math.max(1, Math.ceil((total - lane) / this.torusRows));
+      const torusU =
+        (posInLane / countInLane) * Math.PI * 2 +
+        (lane / this.torusRows) * ((Math.PI * 2) / countInLane) * 0.5;
+      const torusVBase =
+        (lane / this.torusRows) * Math.PI * 2 +
+        (posInLane % 2) * (Math.PI / this.torusRows) * 0.36;
 
-      const seed: HeroSeed = {
-        anchorX: ((col + 0.5) / heroCols) * 2 - 1 + (rnd() - 0.5) * 0.22,
-        anchorY: ((row + 0.5) / heroRows) * 2 - 1 + (rnd() - 0.5) * 0.22,
-        depthLayer: total > 1 ? zRank / (total - 1) : 0.5,
-        bobFreq: 0.42 + rnd() * 0.35,
-        bobPhase: rnd() * Math.PI * 2,
-        rx: (rnd() - 0.5) * 0.42,
-        ry: (rnd() - 0.5) * 0.48,
-        rz: (rnd() - 0.5) * 0.46,
-        rotSpeedX: (rnd() - 0.5) * 0.18,
-        rotSpeedY: (rnd() - 0.5) * 0.2,
-      };
-
-      const isOuter = index < this.outerCount;
       const card: PhotoCard = {
         index,
         item,
@@ -1264,11 +1233,10 @@ export class PhotosScene {
         aspect,
         baseW: dims.w,
         baseH: dims.h,
-        seed,
-        ringRole: isOuter ? 'outer' : 'vortex',
-        orbitSlot: isOuter ? index : index - this.outerCount,
-        vortexAlpha: 1,
-        vortexGlow: 0,
+        torusU,
+        torusVBase,
+        cardOpacity: 1,
+        hoverGlow: 0,
         pos: new THREE.Vector3(),
         prevPos: new THREE.Vector3(),
         quat: new THREE.Quaternion(),
@@ -1773,9 +1741,9 @@ export class PhotosScene {
 
     this.grid = { cols, rows, cardScale, cellW, cellH, overflowWorld, slots };
 
-    // Адаптируем высоту скролл-спейсера под число рядов, чтобы ход всех 3 фаз был плавным
+    // Адаптируем высоту скролл-спейсера под плавный морф тор → сетка + прокрутку рядов сетки
     const extraVh = Math.round((overflowWorld / Math.max(1, availHW)) * 105);
-    const trackVh = clamp(410 + extraVh, 400, 560);
+    const trackVh = clamp(255 + extraVh, 240, 440);
     this.track.style.setProperty('--photos-track-h', `${trackVh}dvh`);
   }
 
@@ -1786,10 +1754,12 @@ export class PhotosScene {
     this.readScrollProgress();
     this.smoothT = this.rawScrollT;
     for (const card of this.cards) {
-      this.evaluateCardMorph(card, this.smoothT, 0);
+      const m = this.evaluateCardMorph(card, this.smoothT, 0);
       card.pos.copy(this.posTarget);
       card.prevPos.copy(this.posTarget);
       card.quat.copy(this.quatTarget);
+      card.scale = m.scale;
+      card.cardOpacity = m.opacity;
     }
   }
 
@@ -1820,20 +1790,13 @@ export class PhotosScene {
     if (this.touchActive || this.mouseClientX >= 0) this.hoverDirty = true;
   };
 
-  private getGridReadyProgress(t: number): number {
+  /** Прогресс морфа тор (0) → ортогональная сетка (1). */
+  private getGridMorphProgress(t: number): number {
     const hasOverflow = this.grid.overflowWorld > 0.05;
-    if (hasOverflow && this.isMobile) {
-      return smootherstep(0.55, 0.74, t);
+    if (hasOverflow) {
+      return smootherstep(0.06, this.isMobile ? 0.5 : 0.56, t);
     }
-    return smootherstep(hasOverflow ? 0.62 : 0.68, hasOverflow ? 0.84 : 0.93, t);
-  }
-
-  private getRingPhaseWeight(t: number): number {
-    const hasOverflow = this.grid.overflowWorld > 0.05;
-    const mobileOverflow = hasOverflow && this.isMobile;
-    const wRing = smootherstep(mobileOverflow ? 0.2 : 0.22, mobileOverflow ? 0.4 : 0.42, t);
-    const wGrid = smootherstep(mobileOverflow ? 0.52 : hasOverflow ? 0.58 : 0.65, mobileOverflow ? 0.71 : hasOverflow ? 0.82 : 0.92, t);
-    return wRing * (1 - wGrid);
+    return smootherstep(0.08, 0.78, t);
   }
 
   private syncHeroTitleDOM(): void {
@@ -1841,7 +1804,7 @@ export class PhotosScene {
     if (!el) return;
 
     const nearPhotosTab = Math.abs(this.pageDelta) < 1.05;
-    const heroFade = 1 - smootherstep(0.06, 0.27, this.smoothT);
+    const heroFade = 1 - smootherstep(0.03, 0.22, this.smoothT);
     const tabFade = clamp(1 - Math.max(0, Math.abs(this.pageDelta) - 0.55) * 2.1, 0, 1);
     const viewerFade = this.selectedIndex >= 0 ? 0 : 1;
     const opacity = nearPhotosTab ? heroFade * tabFade * viewerFade : 0;
@@ -1852,7 +1815,7 @@ export class PhotosScene {
       return;
     }
 
-    const liftPx = smootherstep(0.0, 0.28, this.smoothT) * -46;
+    const liftPx = smootherstep(0.0, 0.24, this.smoothT) * -46;
     const shiftVw = this.pageDelta * 100;
     el.style.visibility = 'visible';
     el.style.opacity = opacity.toFixed(3);
@@ -1860,200 +1823,115 @@ export class PhotosScene {
   }
 
   /**
-   * Вычисляет целевую позу карточки на непрерывной кривой Hero -> 3D Ring (+ внутренний тороидальный вихрь) -> Orthogonal Grid
-   * со сферической интерполяцией кватернионов (Quaternion.slerp). Ноль аллокаций на кадр.
+   * Единый параметрический тор (пончик) с полоидальным потоком по Y → плавный морф в ортогональную сетку.
+   * Ноль аллокаций в rAF.
    */
   private evaluateCardMorph(
     card: PhotoCard,
     t: number,
     time: number
-  ): { scale: number; archBend: number; gridWeight: number; ringWeight: number; opacity: number; isVortex: boolean } {
+  ): { scale: number; archBend: number; gridWeight: number; opacity: number } {
     const n = Math.max(1, this.cards.length);
     const i = card.index;
-    const amp = this.reducedMotion ? 0.25 : 1;
+    const amp = this.reducedMotion ? 0 : 1;
     const hasOverflow = this.grid.overflowWorld > 0.05;
-    const at = time > 0 ? this.audioTime : 0;
 
-    // Индивидуальный лёгкий стаггер карточки для живой хореографии перелёта
-    const stagger = (i / n) * 0.065;
-    const mobileOverflow = hasOverflow && this.isMobile;
-    const ringStart = (mobileOverflow ? 0.20 : 0.22) + stagger * (mobileOverflow ? 0.5 : 0.55);
-    const ringFull = (mobileOverflow ? 0.40 : 0.42) + stagger * (mobileOverflow ? 0.5 : 0.55);
-    const gridStart = (mobileOverflow ? 0.52 : hasOverflow ? 0.58 : 0.65) + stagger * (mobileOverflow ? 0.5 : 0.6);
-    const gridFull = (mobileOverflow ? 0.71 : hasOverflow ? 0.82 : 0.92) + stagger * (mobileOverflow ? 0.5 : 0.6);
+    // Небольшой стаггер по карточкам при раскладывании тора в сетку (отключён при reduced-motion)
+    const stagger = this.reducedMotion ? 0 : (i / n) * 0.08;
+    const gridStart = (hasOverflow ? 0.05 : 0.07) + stagger;
+    const gridFull = (hasOverflow ? (this.isMobile ? 0.48 : 0.54) : 0.76) + stagger;
+    const wGrid = smootherstep(gridStart, Math.min(0.96, gridFull), t);
+    const torusWeight = 1 - wGrid;
 
-    const wRing = smootherstep(ringStart, ringFull, t);
-    const wGrid = smootherstep(gridStart, Math.min(0.985, gridFull), t);
-    const ringPhaseW = wRing * (1 - wGrid);
-
-    // ── Фаза 1: Hero 
-    const s = card.seed;
     const halfVisW = this.viewW * this.worldPerPx * 0.5;
     const halfVisH = this.viewH * this.worldPerPx * 0.5;
+    const centerShiftY = -((this.topReservePx - this.bottomReservePx) * 0.5) * this.worldPerPx;
 
-    // Сдвигаем центр облака вниз от шапки и считаем безопасную высоту
-    const heroCenterY = -((this.topReservePx - this.bottomReservePx) * 0.5) * this.worldPerPx;
-    const safeHalfH = Math.max(
-      2,
-      (this.viewH - this.topReservePx - this.bottomReservePx) * this.worldPerPx * 0.5
-    );
+    // ── Фаза 1: Единый параметрический тор (пончик) ──
+    // Ось/контур стоят на месте при остановке скролла (без авто-вращения по u), карточки текут по v (полоидальный поток по Y)
+    const majorR =
+      clamp(Math.min(halfVisW * 0.54, halfVisH * 0.65), 3.0, 6.4) +
+      (this.smoothBass * 0.14 + this.bassKick * 0.09) * amp;
+    const minorR = majorR * 0.48;
 
-    const beatBoost = 1 + this.smoothBass * 0.38 + this.bassKick * 0.3;
-    const driftX = Math.sin(at * s.bobFreq + s.bobPhase) * 0.13 * beatBoost * amp;
-    const driftY = Math.cos(at * s.bobFreq * 0.83 + s.bobPhase) * 0.13 * beatBoost * amp;
-    const radialPulse = 1 + (this.smoothBass * 0.042 + this.bassKick * 0.028) * amp;
+    const u = card.torusU + this.torusYawOffset;
+    const v = card.torusVBase + this.poloidalPhase;
+    const cosV = Math.cos(v);
+    const sinV = Math.sin(v);
+    const rho = majorR + minorR * cosV;
 
-    const zBase = THREE.MathUtils.lerp(-0.36, 0.18, s.depthLayer) * this.camDist;
-    const zKick = (this.bassKick * 0.38 + this.smoothBass * 0.2) * (0.65 + s.depthLayer * 0.55) * amp;
+    // Параметрические координаты точки на поверхности тора (v: 0 внешняя дуга → π/2 верх → π горло/отверстие → 3π/2 низ)
+    const localX = Math.sin(u) * rho;
+    const localY = minorR * sinV;
+    const localZ = Math.cos(u) * rho;
 
-    this.posHero.set(
-      (s.anchorX * radialPulse + driftX) * halfVisW * 0.86,
-      heroCenterY + (s.anchorY * radialPulse + driftY) * safeHalfH * 0.72,
-      zBase + zKick + Math.cos(at * s.bobFreq * 0.8 + i) * 0.08 * amp
-    );
+    const baseTiltX = THREE.MathUtils.degToRad(20) + this.torusPitchOffset - this.smoothNY * 0.06 * amp;
+    const baseTiltZ = THREE.MathUtils.degToRad(-5.5) - this.smoothNX * 0.045 * amp;
+    this.tmpEuler.set(baseTiltX, 0, baseTiltZ, 'XYZ');
+    this.torusAxisQuat.setFromEuler(this.tmpEuler);
 
-    const dir = i % 2 === 0 ? 1 : -1;
-    const kickTiltX = this.bassKick * 0.085 * dir * amp;
-    const kickTiltY = (this.smoothMid * 0.075 + this.bassKick * 0.055) * (i % 3 === 0 ? 1 : -1) * amp;
-    const kickTiltZ = (this.smoothBass * 0.06 + this.smoothHigh * 0.04) * dir * amp;
-
-    this.tmpEuler.set(
-      s.rx + Math.sin(at * 0.55 + s.bobPhase) * 0.16 * amp + Math.sin(at * s.rotSpeedX) * 0.08 * amp + kickTiltX,
-      s.ry + Math.cos(at * 0.48 + i) * 0.2 * amp + Math.sin(at * s.rotSpeedY) * 0.08 * amp + kickTiltY,
-      s.rz + Math.sin(at * 0.42 + i * 0.7) * 0.14 * amp + kickTiltZ,
-      'XYZ'
-    );
-    this.quatHero.setFromEuler(this.tmpEuler);
-    const scaleHero =
-      clamp(Math.min(halfVisW, halfVisH) * 0.155, 0.52, 0.96) *
-      (1 + this.bassKick * 0.022 * amp);
-
-    // ── Фаза 2: 3D-Кольцо (cap = 12 с честным зазором) + внутренний тороидальный вихрь (index >= 12) ──
-    const outerN = Math.max(1, this.outerCount);
-    const baseOuterScale = clamp(Math.min(halfVisW, halfVisH) * 0.125, 0.42, 0.72);
-    const minRadiusForGap = (Math.max(outerN, 3) * BASE_CARD_LONG_EDGE * baseOuterScale * 1.18) / (Math.PI * 2);
-    const fitRadius = clamp(Math.min(halfVisW * 0.78, halfVisH * 0.92), 4.2, 9.6);
-    const ringRadius =
-      Math.max(fitRadius, Math.min(minRadiusForGap, fitRadius * 1.16)) +
-      (this.smoothBass * 0.22 + this.bassKick * 0.14) * amp;
-
-    const ringSpin = (t - 0.24) * Math.PI * 2.65 + this.ringDragOffset + Math.sin(at * 0.42) * 0.035 * amp;
-
-    const ringTiltX = THREE.MathUtils.degToRad(11) + Math.sin(t * Math.PI * 2) * 0.06 + -this.smoothNY * 0.05;
-    const ringTiltZ = THREE.MathUtils.degToRad(-6.5) + Math.cos(t * Math.PI * 1.5) * 0.04 + -this.smoothNX * 0.04;
-    this.tmpEuler.set(ringTiltX, 0, ringTiltZ, 'XYZ');
-    this.ringAxisQuat.setFromEuler(this.tmpEuler);
-
-    const circumferenceSlot = (Math.PI * 2 * ringRadius) / Math.max(outerN, 3);
-    const scaleOuter = clamp((circumferenceSlot * 0.76) / BASE_CARD_LONG_EDGE, 0.38, 0.78);
-
-    const isVortex = card.ringRole === 'vortex' && this.vortexCount > 0;
-    let scaleRing: number;
-    let ringBend: number;
-    let targetRingOpacity = 1;
-
-    if (!isVortex) {
-      const theta = (card.orbitSlot / outerN) * Math.PI * 2 + ringSpin;
-      const localWaveY = Math.sin(theta * 2 + at * 0.7) * (0.2 + this.smoothBass * 0.16) * amp;
-      this.posRing.set(Math.sin(theta) * ringRadius, localWaveY, Math.cos(theta) * ringRadius);
-      this.posRing.applyQuaternion(this.ringAxisQuat);
-      this.posRing.z -= ringRadius * 0.38;
-
-      this.cardRingLocalQuat.setFromAxisAngle(Y_AXIS, theta);
-      this.quatRing.multiplyQuaternions(this.ringAxisQuat, this.cardRingLocalQuat);
-
-      scaleRing = scaleOuter * (1 + card.hoverStrength * 0.045 * ringPhaseW);
-      ringBend = 0.62 + clamp(this.scrollSpeed * 0.45 + this.bassKick * 0.14 * amp, 0, 0.55);
-    } else {
-      // Параметрический магнитный тор с перетяжкой в центре (песочные часы / воронка):
-      // u — вращение вокруг оси, v — циркуляция сверху (π/2) → внутрь/в горло (π) → вниз (3π/2) → наружу (2π)
-      const vN = Math.max(1, this.vortexCount);
-      const frac = card.orbitSlot / vN;
-      const majorR = ringRadius * 0.43;
-      const minorR = ringRadius * 0.35; // горло rho = 0.08*R, внешняя дуга rho = 0.78*R
-
-      // Равномерное заполнение поверхности тора без слипания (золотой шаг по фазе v)
-      const poloidalStride = vN >= 7 ? Math.max(3, Math.round(vN * 0.382)) : 2;
-      const u = frac * Math.PI * 2 + this.vortexSwirlPhase + this.ringDragOffset * 0.48;
-      const v = ((card.orbitSlot * poloidalStride) / vN) * Math.PI * 2 + this.vortexFlowPhase;
-
-      const cosV = Math.cos(v);
-      const sinV = Math.sin(v);
-      const rho = majorR + minorR * cosV;
-
-      const localX = Math.sin(u) * rho;
-      const localY = minorR * 1.24 * sinV + card.vortexGlow * 0.12;
-      const localZ = Math.cos(u) * rho - ringRadius * 0.06 + card.vortexGlow * 0.42;
-
-      this.posRing.set(localX, localY, localZ);
-      this.posRing.applyQuaternion(this.ringAxisQuat);
-      this.posRing.z -= ringRadius * 0.38;
-
-      // Ориентация вдоль силовых линий магнитного тора: наклон в горло и раскрытие на внешней дуге
-      this.cardRingLocalQuat.setFromAxisAngle(Y_AXIS, u);
-      this.tmpEuler.set(cosV * 0.42, 0, sinV * 0.16, 'XYZ');
-      this.quatVortexBank.setFromEuler(this.tmpEuler);
-      this.quatRing.multiplyQuaternions(this.ringAxisQuat, this.cardRingLocalQuat).multiply(this.quatVortexBank);
-      if (card.vortexGlow > 0.001) {
-        this.quatVortexFace.identity();
-        this.quatRing.slerp(this.quatVortexFace, card.vortexGlow * 0.65);
-      }
-
-      // Сжатие у горла/центра (~0.35) и раскрытие к внешней дуге (~0.58)
-      const outerFactor = (cosV + 1) * 0.5;
-      const frontFactor = clamp(Math.cos(u) * 0.5 + 0.5, 0, 1);
-      scaleRing = scaleOuter * THREE.MathUtils.lerp(0.35, 0.58, outerFactor) * (1 + card.vortexGlow * 0.16);
-      ringBend = THREE.MathUtils.lerp(0.42, 0.22, outerFactor) + clamp(this.scrollSpeed * 0.2, 0, 0.22);
-
-      const baseVortexAlpha = THREE.MathUtils.lerp(0.36, 0.72, outerFactor * 0.65 + frontFactor * 0.35);
-      targetRingOpacity = THREE.MathUtils.lerp(baseVortexAlpha, 0.96, card.vortexGlow);
+    this.posTorus.set(localX, localY, localZ);
+    this.posTorus.applyQuaternion(this.torusAxisQuat);
+    this.posTorus.y += centerShiftY;
+    this.posTorus.z -= majorR * 0.32;
+    if (card.hoverGlow > 0.001) {
+      this.posTorus.z += card.hoverGlow * 0.36;
     }
 
-    // ── Фаза 3: Ровная ортогональная сетка (едва заметное покачивание под музыку) ──
+    // Ориентация строго по нормали и касательной поверхности тора (внешняя + внутренняя стороны читаются)
+    this.cardTorusYawQuat.setFromAxisAngle(Y_AXIS, u);
+    this.quatPoloidal.setFromAxisAngle(X_AXIS, -v);
+    this.quatTorus
+      .multiplyQuaternions(this.torusAxisQuat, this.cardTorusYawQuat)
+      .multiply(this.quatPoloidal);
+    if (card.hoverGlow > 0.001) {
+      this.quatFaceCam.identity();
+      this.quatTorus.slerp(this.quatFaceCam, card.hoverGlow * 0.35);
+    }
+
+    // Мягкая интерполяция scale и opacity при проходе через внутреннее «горло» тора (без резких скачков)
+    const outer01 = (cosV + 1) * 0.5; // 0 в горле (v = π), 1 на внешней дуге (v = 0)
+    const slotArc = (Math.PI * 2 * majorR) / Math.max(this.torusCols, 4);
+    const baseTorusScale = clamp((slotArc * 0.74) / BASE_CARD_LONG_EDGE, 0.34, 0.62);
+    const throatScale = THREE.MathUtils.lerp(0.62, 1.0, outer01);
+    const scaleTorus = baseTorusScale * throatScale * (1 + card.hoverGlow * 0.12);
+    const torusBend = THREE.MathUtils.lerp(0.32, 0.56, outer01) + clamp(this.scrollSpeed * 0.32, 0, 0.36);
+
+    const baseTorusAlpha = THREE.MathUtils.lerp(0.62, 1.0, Math.pow(outer01, 0.72));
+    const targetTorusAlpha = THREE.MathUtils.lerp(baseTorusAlpha, 1.0, card.hoverGlow);
+
+    // ── Фаза 2: Ровная ортогональная сетка (вертикальный поток остановлен) ──
     const slot = this.grid.slots[i];
-    const gridPanT = hasOverflow ? smootherstep(this.isMobile ? 0.75 : 0.83, 0.995, t) : 0;
+    const gridPanT = hasOverflow ? smootherstep(this.isMobile ? 0.52 : 0.58, 0.995, t) : 0;
     const gridScrollY = gridPanT * this.grid.overflowWorld;
 
-    const gridAudio = (this.smoothBass * 0.65 + this.bassKick * 0.35) * amp;
-    const idleFloatY = Math.sin(time * 0.85 + i * 0.9) * (0.035 + gridAudio * 0.055) * amp;
+    const gridAudio = (this.smoothBass * 0.45 + this.bassKick * 0.25) * amp;
     const hoverLiftZ =
       card.hoverStrength * 0.55 * this.grid.cardScale +
-      gridAudio * 0.08 * this.grid.cardScale;
-    this.posGrid.set(slot?.x ?? 0, (slot?.y ?? 0) + gridScrollY + idleFloatY, hoverLiftZ);
+      gridAudio * 0.06 * this.grid.cardScale;
+    this.posGrid.set(slot?.x ?? 0, (slot?.y ?? 0) + gridScrollY, hoverLiftZ);
 
-    // Деликатный микро-наклон плоскости сетки ±1.15° + очень мягкое покачивание в такт
     const hoverTiltX = -(card.hoverUV.y - 0.5) * 0.14 * card.hoverStrength;
     const hoverTiltY = (card.hoverUV.x - 0.5) * 0.14 * card.hoverStrength;
-    const gridRockX = Math.cos(time * 0.9 + i * 1.1) * gridAudio * 0.022;
-    const gridRockY = Math.sin(time * 0.75 + i * 1.7) * gridAudio * 0.022;
-    const gridRockZ = Math.sin(time * 0.65 + i * 1.3) * (0.005 + gridAudio * 0.016) * amp;
-
     this.tmpEuler.set(
-      -this.smoothNY * GRID_MICRO_TILT + hoverTiltX + gridRockX,
-      this.smoothNX * GRID_MICRO_TILT + hoverTiltY + gridRockY,
-      gridRockZ,
+      -this.smoothNY * GRID_MICRO_TILT * amp + hoverTiltX,
+      this.smoothNX * GRID_MICRO_TILT * amp + hoverTiltY,
+      0,
       'XYZ'
     );
     this.quatGrid.setFromEuler(this.tmpEuler);
     const scaleGrid = this.grid.cardScale * (1 + card.hoverStrength * 0.03);
 
-    // ── Плавная композиция фаз через Quaternion.slerp ──
-    this.posTarget.lerpVectors(this.posHero, this.posRing, wRing);
-    this.quatTarget.slerpQuaternions(this.quatHero, this.quatRing, wRing);
-    let scale = THREE.MathUtils.lerp(scaleHero, scaleRing, wRing);
-    let archBend = THREE.MathUtils.lerp(0.08, ringBend, wRing);
-
-    this.posTarget.lerp(this.posGrid, wGrid);
-    this.quatTarget.slerp(this.quatGrid, wGrid);
-    scale = THREE.MathUtils.lerp(scale, scaleGrid, wGrid);
-    archBend = THREE.MathUtils.lerp(archBend, 0, wGrid);
+    // ── Плавная интерполяция тор → сетка (Quaternion.slerp) ──
+    this.posTarget.lerpVectors(this.posTorus, this.posGrid, wGrid);
+    this.quatTarget.slerpQuaternions(this.quatTorus, this.quatGrid, wGrid);
+    const scale = THREE.MathUtils.lerp(scaleTorus, scaleGrid, wGrid);
+    const archBend = THREE.MathUtils.lerp(torusBend, 0, wGrid);
 
     this.morphOut.scale = scale;
     this.morphOut.archBend = archBend;
     this.morphOut.gridWeight = wGrid;
-    this.morphOut.ringWeight = ringPhaseW;
-    this.morphOut.opacity = THREE.MathUtils.lerp(1, targetRingOpacity, ringPhaseW);
-    this.morphOut.isVortex = isVortex;
+    this.morphOut.opacity = THREE.MathUtils.lerp(1, targetTorusAlpha, torusWeight);
     return this.morphOut;
   }
 
@@ -2076,27 +1954,39 @@ export class PhotosScene {
     // Мягкое «дыхание» темпа под музыку без дёрганья фазы
     this.audioTime += dt * (1 + this.smoothBass * 0.75 + this.smoothMid * 0.35);
 
-    // Вращение и циркуляция магнитного тора: плавно затухают до 0 на pointerleave / prefers-reduced-motion без рывков
-    const vortexTargetSpeed = !this.reducedMotion && this.vortexActive && this.vortexCount > 0 ? 1 : 0;
-    this.vortexSpeed = damp(this.vortexSpeed, vortexTargetSpeed, vortexTargetSpeed > 0 ? 5.5 : 4.5, dt);
-    if (this.vortexSpeed < 0.0008 && vortexTargetSpeed === 0) this.vortexSpeed = 0;
-    if (this.vortexSpeed > 0) {
-      this.vortexSwirlPhase += dt * (0.22 + this.smoothBass * 0.12) * this.vortexSpeed;
-      this.vortexFlowPhase += dt * (0.48 + this.smoothBass * 0.22) * this.vortexSpeed;
-    }
-
-    // Инерция ручного вращения кольца после драга мышкой/тачем
-    if (!this.isDraggingRing && Math.abs(this.ringDragVel) > 1e-4) {
-      this.ringDragOffset += this.ringDragVel * dt;
-      this.ringDragVel *= Math.exp(-4.2 * dt);
-      if (Math.abs(this.ringDragVel) < 1e-4) this.ringDragVel = 0;
-    }
-
-    // Демпфированный прогресс скролла (одинаково плавный вперёд и назад)
+    // Демпфированный прогресс скролла (при prefers-reduced-motion — мгновенный переход)
     const prevT = this.smoothT;
-    this.smoothT = damp(this.smoothT, this.rawScrollT, 8.5, dt);
+    this.smoothT = this.reducedMotion ? this.rawScrollT : damp(this.smoothT, this.rawScrollT, 8.5, dt);
     const instantSpeed = Math.abs(this.smoothT - prevT) / dt;
-    this.scrollSpeed = damp(this.scrollSpeed, instantSpeed, 10, dt);
+    this.scrollSpeed = this.reducedMotion ? 0 : damp(this.scrollSpeed, instantSpeed, 10, dt);
+
+    const gridMorphNow = this.getGridMorphProgress(this.smoothT);
+    const viewerOpen = this.selectedIndex >= 0;
+
+    // Полоидальный поток по Y вдоль замкнутого тора: идёт на фазе тора и останавливается в grid / при reduced-motion / при открытом лайтбоксе
+    const poloidalTarget =
+      !this.reducedMotion && !viewerOpen ? clamp(1 - gridMorphNow * 1.45, 0, 1) : 0;
+    this.poloidalSpeed = this.reducedMotion
+      ? 0
+      : damp(this.poloidalSpeed, poloidalTarget, poloidalTarget > 0 ? 5.5 : 7.5, dt);
+    if (this.poloidalSpeed < 0.0006 && poloidalTarget === 0) this.poloidalSpeed = 0;
+    if (this.poloidalSpeed > 0) {
+      this.poloidalPhase += dt * (0.46 + this.smoothBass * 0.16) * this.poloidalSpeed;
+    }
+
+    // Инерция ручного драга тора мышкой/тачем (без авто-вращения по u)
+    if (!this.isDraggingTorus) {
+      if (Math.abs(this.torusYawVel) > 1e-4) {
+        this.torusYawOffset += this.torusYawVel * dt;
+        this.torusYawVel *= Math.exp(-4.2 * dt);
+        if (Math.abs(this.torusYawVel) < 1e-4) this.torusYawVel = 0;
+      }
+      if (Math.abs(this.torusPitchVel) > 1e-4) {
+        this.torusPitchOffset = clamp(this.torusPitchOffset + this.torusPitchVel * dt, -0.5, 0.5);
+        this.torusPitchVel *= Math.exp(-5.0 * dt);
+        if (Math.abs(this.torusPitchVel) < 1e-4) this.torusPitchVel = 0;
+      }
+    }
 
     this.syncHeroTitleDOM();
 
@@ -2124,24 +2014,27 @@ export class PhotosScene {
       }
     }
 
-    const viewerOpen = this.selectedIndex >= 0;
-    const ringPhaseNow = this.getRingPhaseWeight(this.smoothT);
-    const ringInteractive = !viewerOpen && ringPhaseNow >= 0.35 && this.getGridReadyProgress(this.smoothT) < 0.78;
+    const torusInteractive = !viewerOpen && gridMorphNow < 0.72;
     let activeViewerCard: PhotoCard | null = null;
 
     for (const card of this.cards) {
       const morph = this.evaluateCardMorph(card, this.smoothT, this.time);
       const isSelected = card.index === this.selectedIndex;
 
-      // Пружина подлёта выбранного листа к камере (и возврата в свой пустой слот сетки)
+      // Пружина подлёта выбранного листа к камере (при prefers-reduced-motion — мгновенно)
       const focusTarget = isSelected ? 1 : 0;
-      const kSpring = isSelected ? 86 : 74;
-      const cSpring = 2 * Math.sqrt(kSpring) * 0.86;
-      card.focusVel += ((focusTarget - card.focusProgress) * kSpring - card.focusVel * cSpring) * dt;
-      card.focusProgress = clamp(card.focusProgress + card.focusVel * dt, 0, 1.06);
-      if (Math.abs(focusTarget - card.focusProgress) < 0.0006 && Math.abs(card.focusVel) < 0.002) {
+      if (this.reducedMotion) {
         card.focusProgress = focusTarget;
         card.focusVel = 0;
+      } else {
+        const kSpring = isSelected ? 86 : 74;
+        const cSpring = 2 * Math.sqrt(kSpring) * 0.86;
+        card.focusVel += ((focusTarget - card.focusProgress) * kSpring - card.focusVel * cSpring) * dt;
+        card.focusProgress = clamp(card.focusProgress + card.focusVel * dt, 0, 1.06);
+        if (Math.abs(focusTarget - card.focusProgress) < 0.0006 && Math.abs(card.focusVel) < 0.002) {
+          card.focusProgress = focusTarget;
+          card.focusVel = 0;
+        }
       }
 
       let finalScale = morph.scale;
@@ -2180,11 +2073,18 @@ export class PhotosScene {
         finalBend *= 1 - f;
       }
 
-      // Сглаживание позиции и расчёт реальной локальной скорости для изгиба и призматического motion-blur
+      // Сглаживание позиции (мгновенное при prefers-reduced-motion) и расчёт скорости для сгиба/motion-blur
       card.prevPos.copy(card.pos);
-      card.pos.lerp(this.posTarget, 1 - Math.exp(-18 * dt));
-      card.quat.slerp(this.quatTarget, 1 - Math.exp(-18 * dt));
-      card.scale = damp(card.scale, finalScale, 18, dt);
+      if (this.reducedMotion) {
+        card.pos.copy(this.posTarget);
+        card.quat.copy(this.quatTarget);
+        card.scale = finalScale;
+      } else {
+        const follow = 1 - Math.exp(-18 * dt);
+        card.pos.lerp(this.posTarget, follow);
+        card.quat.slerp(this.quatTarget, follow);
+        card.scale = damp(card.scale, finalScale, 18, dt);
+      }
 
       this.tmpVec.copy(card.pos).sub(card.prevPos).divideScalar(dt);
       this.invQuat.copy(card.quat).invert();
@@ -2193,18 +2093,16 @@ export class PhotosScene {
       const worldCardW = Math.max(0.1, card.baseW * card.scale);
       const worldCardH = Math.max(0.1, card.baseH * card.scale);
 
-      // В полёте листы мягко гнутся от звуковой волны; motion-blur включается только при скролле или перелёте лайтбокса
       const flightWeight = (1 - morph.gridWeight) * (1 - clamp(card.focusProgress, 0, 1));
       const kickDir = card.index % 2 === 0 ? 1 : -1;
-      const scrollActivity = clamp((this.scrollSpeed - 0.015) * 4.5, 0, 1);
-      const focusFlight = Math.abs(card.focusVel) > 0.03 ? 1 : 0;
+      const scrollActivity = this.reducedMotion ? 0 : clamp((this.scrollSpeed - 0.015) * 4.5, 0, 1);
+      const focusFlight = !this.reducedMotion && Math.abs(card.focusVel) > 0.03 ? 1 : 0;
       const motionGate = Math.max(scrollActivity, focusFlight);
       const kickPrism =
         scrollActivity > 0.05 && this.bassKick > 0.25
           ? this.bassKick * 0.0035 * flightWeight * scrollActivity * kickDir
           : 0;
 
-      // Вектор призматического motion-blur в UV; в покое (без скролла и перелёта лайтбокса) строго обнуляется в 0.0
       const uvVx = clamp(((this.tmpVec.x / worldCardW) * 0.022 + kickPrism) * motionGate, -0.028, 0.028);
       const uvVy = clamp((this.tmpVec.y / worldCardH) * 0.022 * motionGate, -0.028, 0.028);
       const uvSpeed = Math.hypot(uvVx, uvVy);
@@ -2214,33 +2112,32 @@ export class PhotosScene {
         card.uniforms.uMotionVec.value.set(uvVx, uvVy);
       }
 
-      const audioFlexZ = (this.bassKick * 0.38 + this.smoothBass * 0.16) * flightWeight * kickDir;
+      const audioFlexZ = this.reducedMotion ? 0 : (this.bassKick * 0.28 + this.smoothBass * 0.12) * flightWeight * kickDir;
       card.uniforms.uVelLocal.value.set(
-        clamp(this.tmpVec.x * 0.045, -1.4, 1.4),
-        clamp(this.tmpVec.y * 0.045, -1.4, 1.4),
-        clamp(this.tmpVec.z * 0.045 + (this.rawScrollT - this.smoothT) * 2.2 + audioFlexZ, -1.6, 1.6)
+        clamp(this.tmpVec.x * 0.035, -1.2, 1.2),
+        clamp(this.tmpVec.y * 0.035, -1.2, 1.2),
+        clamp(this.tmpVec.z * 0.035 + (this.rawScrollT - this.smoothT) * 2.0 + audioFlexZ, -1.4, 1.4)
       );
 
-      // Плавная реакция бумаги на курсор и мягкая подсветка карточек из тороидального вихря
+      // Реакция бумаги на курсор и мягкая подсветка на фазе тора
       const allowHover = !viewerOpen || isSelected;
       const isHovered = allowHover && this.hoveredIndex === card.index;
       const hTarget = isHovered ? 1 : 0;
-      card.hoverStrength = damp(card.hoverStrength, hTarget, hTarget > 0 ? 14 : 7, dt);
-      card.hoverUV.lerp(card.targetHoverUV, 1 - Math.exp(-16 * dt));
-      card.cursorSpeed = damp(card.cursorSpeed, hTarget > 0 ? this.pointerSpeedNorm : 0, 10, dt);
+      card.hoverStrength = this.reducedMotion ? hTarget : damp(card.hoverStrength, hTarget, hTarget > 0 ? 14 : 7, dt);
+      card.hoverUV.lerp(card.targetHoverUV, this.reducedMotion ? 1 : 1 - Math.exp(-16 * dt));
+      card.cursorSpeed = this.reducedMotion ? 0 : damp(card.cursorSpeed, hTarget > 0 ? this.pointerSpeedNorm : 0, 10, dt);
 
-      const vortexGlowTarget = ringInteractive && morph.isVortex && isHovered ? 1 : 0;
-      card.vortexGlow = damp(card.vortexGlow, vortexGlowTarget, vortexGlowTarget > 0 ? 12 : 8, dt);
+      const glowTarget = torusInteractive && isHovered ? 1 : 0;
+      card.hoverGlow = this.reducedMotion ? glowTarget : damp(card.hoverGlow, glowTarget, glowTarget > 0 ? 12 : 8, dt);
 
       const alphaTarget = card.focusProgress > 0.02 ? 1 : morph.opacity;
-      card.vortexAlpha = damp(card.vortexAlpha, alphaTarget, 10, dt);
+      card.cardOpacity = this.reducedMotion ? alphaTarget : damp(card.cardOpacity, alphaTarget, 12, dt);
 
-      // Затемнение и расфокус остальных карточек в шейдере, когда открыт просмотрщик
       const dimTarget = viewerOpen && !isSelected ? 1 : 0;
-      card.viewerDim = damp(card.viewerDim, dimTarget, 9, dt);
+      card.viewerDim = this.reducedMotion ? dimTarget : damp(card.viewerDim, dimTarget, 9, dt);
 
-      card.uniforms.uOpacity.value = card.vortexAlpha;
-      card.uniforms.uVortexGlow.value = card.vortexGlow;
+      card.uniforms.uOpacity.value = card.cardOpacity;
+      card.uniforms.uVortexGlow.value = card.hoverGlow;
       card.uniforms.uArchBend.value = finalBend;
       card.uniforms.uHoverUV.value.copy(card.hoverUV);
       card.uniforms.uHoverStrength.value = card.hoverStrength;
@@ -2254,10 +2151,10 @@ export class PhotosScene {
       card.mesh.quaternion.copy(card.quat);
       card.mesh.scale.set(worldCardW, worldCardH, card.scale);
 
-      // Без depthWrite-артефактов: непрозрачное внешнее кольцо пишет depth (order 1), полупрозрачный вихрь рисуется следом без depthWrite (order 2)
-      const isTranslucentVortex = card.vortexAlpha < 0.96 && card.focusProgress <= 0.02;
-      card.mat.depthWrite = !isTranslucentVortex;
-      card.mesh.renderOrder = card.focusProgress > 0.02 ? 10 : isTranslucentVortex ? 2 : 1;
+      // Без depthWrite-артефактов: непрозрачные карточки пишут depth (order 1), полупрозрачные в горле тора — без depthWrite (order 2)
+      const isTranslucent = card.cardOpacity < 0.96 && card.focusProgress <= 0.02;
+      card.mat.depthWrite = !isTranslucent;
+      card.mesh.renderOrder = card.focusProgress > 0.02 ? 10 : isTranslucent ? 2 : 1;
       card.mat.depthTest = card.focusProgress <= 0.5;
       card.mesh.updateMatrixWorld(true);
 
@@ -2315,16 +2212,15 @@ export class PhotosScene {
   }
 
   private updateCursor(): void {
-    const gridClickable = this.getGridReadyProgress(this.smoothT) >= 0.78 || this.rawScrollT >= 0.85;
-    const ringClickable = !gridClickable && this.getRingPhaseWeight(this.smoothT) >= 0.35;
+    const inTorus = this.getGridMorphProgress(this.smoothT) < 0.72;
     let next = '';
     if (this.selectedIndex >= 0) {
       next = this.hoveredIndex === this.selectedIndex ? 'default' : 'zoom-out';
-    } else if (this.isDraggingRing) {
+    } else if (this.isDraggingTorus) {
       next = 'grabbing';
-    } else if ((gridClickable || ringClickable) && this.hoveredIndex >= 0) {
+    } else if (this.hoveredIndex >= 0) {
       next = 'pointer';
-    } else if (ringClickable) {
+    } else if (inTorus) {
       next = 'grab';
     }
     if (next !== this.cursor) {
@@ -2463,13 +2359,13 @@ export class PhotosScene {
     this.downClientX = e.clientX;
     this.downClientY = e.clientY;
     this.dragLastClientX = e.clientX;
+    this.dragLastClientY = e.clientY;
     this.dragLastMs = performance.now();
-    this.isDraggingRing = false;
+    this.isDraggingTorus = false;
   };
 
   private readonly onPointerMove = (e: PointerEvent): void => {
     if (e.pointerType !== 'mouse') return;
-    this.vortexActive = true;
     if (this.lastMouseClientX >= 0) {
       const distPx = Math.hypot(e.clientX - this.lastMouseClientX, e.clientY - this.lastMouseClientY);
       this.pointerSpeedNorm = clamp(this.pointerSpeedNorm + distPx * 0.025, 0, 1.3);
@@ -2479,23 +2375,27 @@ export class PhotosScene {
     this.mouseClientX = e.clientX;
     this.mouseClientY = e.clientY;
 
-    // Драг мышкой по 3D-кольцу с плавной инерцией вращения
+    // Ручной драг 3D-тора мышкой (горизонтальный + мягкий наклон) с инерцией камеры
     if (
       this.downPointerId === e.pointerId &&
       this.selectedIndex < 0 &&
-      this.getRingPhaseWeight(this.smoothT) >= 0.35 &&
-      this.getGridReadyProgress(this.smoothT) < 0.78
+      this.getGridMorphProgress(this.smoothT) < 0.72
     ) {
       const totalMoved = Math.hypot(e.clientX - this.downClientX, e.clientY - this.downClientY);
-      if (this.isDraggingRing || totalMoved > 6) {
-        this.isDraggingRing = true;
+      if (this.isDraggingTorus || totalMoved > 6) {
+        this.isDraggingTorus = true;
         const now = performance.now();
         const dtSec = Math.max(0.004, (now - this.dragLastMs) / 1000);
         const dx = e.clientX - this.dragLastClientX;
-        const dAngle = dx * 0.0062;
-        this.ringDragOffset += dAngle;
-        this.ringDragVel = clamp(dAngle / dtSec, -7.5, 7.5);
+        const dy = e.clientY - this.dragLastClientY;
+        const dYaw = dx * 0.0062;
+        const dPitch = dy * 0.0038;
+        this.torusYawOffset += dYaw;
+        this.torusYawVel = clamp(dYaw / dtSec, -7.5, 7.5);
+        this.torusPitchOffset = clamp(this.torusPitchOffset + dPitch, -0.5, 0.5);
+        this.torusPitchVel = clamp(dPitch / dtSec, -3.5, 3.5);
         this.dragLastClientX = e.clientX;
+        this.dragLastClientY = e.clientY;
         this.dragLastMs = now;
         this.hoveredIndex = -1;
         return;
@@ -2507,9 +2407,9 @@ export class PhotosScene {
 
   private readonly onPointerUp = (e: PointerEvent): void => {
     if (e.pointerId !== this.downPointerId) return;
-    const wasDragging = this.isDraggingRing;
+    const wasDragging = this.isDraggingTorus;
     this.downPointerId = -1;
-    this.isDraggingRing = false;
+    this.isDraggingTorus = false;
 
     const moved = Math.hypot(e.clientX - this.downClientX, e.clientY - this.downClientY);
     const slop = e.pointerType === 'mouse' ? 7 : 13;
@@ -2525,30 +2425,26 @@ export class PhotosScene {
       return;
     }
 
-    // Клик по любой фотокарточке (внешнее кольцо, внутренний вихрь или сетка) сразу открывает просмотр
-    const gridClickable = this.getGridReadyProgress(this.smoothT) >= 0.78 || this.rawScrollT >= 0.85;
-    const ringClickable = this.getRingPhaseWeight(this.smoothT) >= 0.35;
-    if ((gridClickable || ringClickable) && hit.index >= 0) {
+    // Прямой клик по любой фотокарточке (внешняя/внутренняя сторона тора или сетка) сразу открывает просмотр
+    if (hit.index >= 0) {
       this.openViewer(hit.index);
     }
   };
 
-  private readonly onPointerEnter = (e: PointerEvent): void => {
-    if (e.pointerType !== 'mouse') return;
-    this.vortexActive = true;
+  private readonly onPointerEnter = (_e: PointerEvent): void => {
+    // Поток тора зависит от фазы морфа и reduced-motion, без резких рывков при входе курсора
   };
 
   private readonly onPointerCancel = (e: PointerEvent): void => {
     if (e.pointerId === this.downPointerId) {
       this.downPointerId = -1;
-      this.isDraggingRing = false;
+      this.isDraggingTorus = false;
     }
   };
 
   private readonly onWindowBlur = (): void => {
     this.downPointerId = -1;
-    this.isDraggingRing = false;
-    this.vortexActive = false;
+    this.isDraggingTorus = false;
     this.touchActive = false;
     this.hoverDirty = false;
     this.hoveredIndex = -1;
@@ -2560,26 +2456,25 @@ export class PhotosScene {
 
   private readonly onCanvasKeyDown = (e: KeyboardEvent): void => {
     if (this.selectedIndex >= 0) return;
-    if (this.getRingPhaseWeight(this.smoothT) < 0.35 || this.getGridReadyProgress(this.smoothT) >= 0.78) return;
+    if (this.getGridMorphProgress(this.smoothT) >= 0.72) return;
 
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       const dir = e.key === 'ArrowRight' ? 1 : -1;
       e.preventDefault();
       e.stopPropagation();
-      this.ringDragVel = dir * 2.2;
+      this.torusYawVel = dir * 2.2;
     }
   };
 
   private readonly onReducedMotionChange = (e: MediaQueryListEvent): void => {
     this.reducedMotion = e.matches;
     if (this.reducedMotion) {
-      this.vortexSpeed = 0;
+      this.poloidalSpeed = 0;
     }
   };
 
   private readonly onPointerLeave = (e: PointerEvent): void => {
     if (e.pointerType !== 'mouse') return;
-    this.vortexActive = false;
     this.mouseClientX = -1;
     this.mouseClientY = -1;
     this.lastMouseClientX = -1;
@@ -2592,7 +2487,6 @@ export class PhotosScene {
     if (!touch) return;
     if (this.selectedIndex >= 0) this.wakeViewerHud();
     this.touchActive = true;
-    this.vortexActive = true;
     this.touchStartClientX = touch.clientX;
     this.touchStartClientY = touch.clientY;
     this.touchDragLastX = touch.clientX;
@@ -2612,17 +2506,12 @@ export class PhotosScene {
     const touch = e.touches[0];
     if (!touch) return;
     this.touchActive = true;
-    this.vortexActive = true;
     if (this.lastMouseClientX >= 0) {
       const distPx = Math.hypot(touch.clientX - this.lastMouseClientX, touch.clientY - this.lastMouseClientY);
       this.pointerSpeedNorm = clamp(this.pointerSpeedNorm + distPx * 0.032, 0, 1.3);
     }
-    // Горизонтальный тач-драг в фазе 3D-кольца передаёт мягкую инерцию вращения
-    if (
-      this.selectedIndex < 0 &&
-      this.getRingPhaseWeight(this.smoothT) >= 0.35 &&
-      this.getGridReadyProgress(this.smoothT) < 0.78
-    ) {
+    // Горизонтальный тач-драг в фазе тора передаёт мягкую инерцию вращения
+    if (this.selectedIndex < 0 && this.getGridMorphProgress(this.smoothT) < 0.72) {
       const totalDx = Math.abs(touch.clientX - this.touchStartClientX);
       const totalDy = Math.abs(touch.clientY - this.touchStartClientY);
       if (totalDx > 10 && totalDx > totalDy * 1.15) {
@@ -2630,8 +2519,8 @@ export class PhotosScene {
         const dtSec = Math.max(0.004, (now - this.touchDragLastMs) / 1000);
         const dx = touch.clientX - this.touchDragLastX;
         const dAngle = dx * 0.0055;
-        this.ringDragOffset += dAngle;
-        this.ringDragVel = clamp(dAngle / dtSec, -6.5, 6.5);
+        this.torusYawOffset += dAngle;
+        this.torusYawVel = clamp(dAngle / dtSec, -6.5, 6.5);
         this.touchDragLastX = touch.clientX;
         this.touchDragLastMs = now;
       }
