@@ -589,7 +589,17 @@ class FswapButtonMatrix {
   private readonly ctx: CanvasRenderingContext2D | null;
 
   private hovered = false;
+  private pointerActive = false;
   private strength = 0;
+  private pointerEnergy = 0;
+  private targetPtrX = 0.5;
+  private targetPtrY = 0.5;
+  private smoothPtrX = 0.5;
+  private smoothPtrY = 0.5;
+  private magX = 0;
+  private magY = 0;
+  private tiltX = 0;
+  private tiltY = 0;
   private rafId = 0;
   private lastMs = 0;
   private cssW = 0;
@@ -599,8 +609,8 @@ class FswapButtonMatrix {
   private rowsCount = 5;
   private disposed = false;
 
-  private static readonly COL_W = 7.5;
-  private static readonly ROW_H = 7.5;
+  private static readonly COL_W = 8.0;
+  private static readonly ROW_H = 8.0;
 
   constructor(btnEl: HTMLButtonElement, canvas: HTMLCanvasElement) {
     this.btnEl = btnEl;
@@ -608,18 +618,50 @@ class FswapButtonMatrix {
     this.ctx = canvas.getContext('2d', { alpha: true });
   }
 
-  public start(): void {
+  public start(nx = 0.5, ny = 0.5, fromPointer = false): void {
     if (this.disposed || prefersReducedMotion()) return;
+    const cx = Math.max(0.02, Math.min(0.98, nx));
+    const cy = Math.max(0.05, Math.min(0.95, ny));
+    if (!this.hovered && this.strength < 0.02) {
+      this.smoothPtrX = cx;
+      this.smoothPtrY = cy;
+    }
     this.hovered = true;
+    this.pointerActive = fromPointer;
+    this.targetPtrX = cx;
+    this.targetPtrY = cy;
+    if (fromPointer) {
+      this.pointerEnergy = Math.min(1, this.pointerEnergy + 0.45);
+    }
+    this.syncCssPointerVars(cx, cy);
     this.btnEl.classList.add('is-fswap-matrix');
     this.canvas.classList.add('is-active');
     this.ensureLoop();
   }
 
+  public updatePointer(nx: number, ny: number): void {
+    if (this.disposed || prefersReducedMotion()) return;
+    const cx = Math.max(0.02, Math.min(0.98, nx));
+    const cy = Math.max(0.05, Math.min(0.95, ny));
+    const moveDist = Math.hypot(cx - this.targetPtrX, cy - this.targetPtrY);
+    this.targetPtrX = cx;
+    this.targetPtrY = cy;
+    this.pointerActive = true;
+    this.pointerEnergy = Math.min(1, this.pointerEnergy + Math.min(0.55, moveDist * 3.8 + 0.1));
+    this.syncCssPointerVars(cx, cy);
+    if (!this.hovered) {
+      this.hovered = true;
+      this.btnEl.classList.add('is-fswap-matrix');
+      this.canvas.classList.add('is-active');
+    }
+    this.ensureLoop();
+  }
+
   public stop(): void {
     this.hovered = false;
+    this.pointerActive = false;
     this.btnEl.classList.remove('is-fswap-matrix');
-    if (this.strength > 0.005) {
+    if (this.strength > 0.005 || Math.abs(this.magX) > 0.04 || Math.abs(this.magY) > 0.04) {
       this.ensureLoop();
     } else {
       this.reset();
@@ -629,9 +671,20 @@ class FswapButtonMatrix {
   public reset(): void {
     this.stopLoop();
     this.hovered = false;
+    this.pointerActive = false;
     this.strength = 0;
+    this.pointerEnergy = 0;
+    this.smoothPtrX = 0.5;
+    this.smoothPtrY = 0.5;
+    this.targetPtrX = 0.5;
+    this.targetPtrY = 0.5;
+    this.magX = 0;
+    this.magY = 0;
+    this.tiltX = 0;
+    this.tiltY = 0;
     this.btnEl.classList.remove('is-fswap-matrix');
     this.canvas.classList.remove('is-active');
+    this.clearCssMotionVars();
     if (this.ctx) {
       this.ctx.setTransform(1, 0, 0, 1, 0, 0);
       this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
@@ -641,6 +694,27 @@ class FswapButtonMatrix {
   public dispose(): void {
     this.disposed = true;
     this.reset();
+  }
+
+  private syncCssPointerVars(nx: number, ny: number): void {
+    this.btnEl.style.setProperty('--mx', `${(nx * 100).toFixed(1)}%`);
+    this.btnEl.style.setProperty('--my', `${(ny * 100).toFixed(1)}%`);
+  }
+
+  private syncCssMotionVars(): void {
+    this.btnEl.style.setProperty('--fswap-tx', `${this.magX.toFixed(2)}px`);
+    this.btnEl.style.setProperty('--fswap-ty', `${this.magY.toFixed(2)}px`);
+    this.btnEl.style.setProperty('--fswap-rx', `${this.tiltX.toFixed(2)}deg`);
+    this.btnEl.style.setProperty('--fswap-ry', `${this.tiltY.toFixed(2)}deg`);
+  }
+
+  private clearCssMotionVars(): void {
+    this.btnEl.style.removeProperty('--mx');
+    this.btnEl.style.removeProperty('--my');
+    this.btnEl.style.removeProperty('--fswap-tx');
+    this.btnEl.style.removeProperty('--fswap-ty');
+    this.btnEl.style.removeProperty('--fswap-rx');
+    this.btnEl.style.removeProperty('--fswap-ry');
   }
 
   private randomGlyph(): string {
@@ -681,7 +755,7 @@ class FswapButtonMatrix {
   }
 
   private initColumns(w: number, h: number): void {
-    const colCount = Math.max(8, Math.floor(w / FswapButtonMatrix.COL_W));
+    const colCount = Math.max(9, Math.floor(w / FswapButtonMatrix.COL_W));
     const rows = Math.max(4, Math.ceil(h / FswapButtonMatrix.ROW_H) + 1);
     this.rowsCount = rows;
     this.cols = [];
@@ -692,8 +766,8 @@ class FswapButtonMatrix {
         chars.push(this.randomGlyph());
       }
       this.cols.push({
-        y: Math.random() * (rows + 1.6),
-        speed: 4.4 + Math.random() * 3.6,
+        y: Math.random() * (rows + 1.4),
+        speed: 4.8 + Math.random() * 3.8,
         trail,
         lastRow: -999,
         chars,
@@ -719,16 +793,30 @@ class FswapButtonMatrix {
     const rowH = FswapButtonMatrix.ROW_H;
     const rows = this.rowsCount;
 
-    ctx.font = '600 7.5px "JetBrains Mono", ui-monospace, SFMono-Regular, monospace';
+    const mx = w * this.smoothPtrX;
+    const my = h * this.smoothPtrY;
+    const ptrInfluence = this.pointerActive ? s : s * 0.25;
+    const sigmaX = Math.max(22, w * 0.2);
+    const invTwoSigmaX2 = 1 / (2 * sigmaX * sigmaX);
+    const sigmaR = Math.max(24, w * 0.22);
+    const invTwoSigmaR2 = 1 / (2 * sigmaR * sigmaR);
+
+    ctx.font = '700 8.5px "JetBrains Mono", ui-monospace, SFMono-Regular, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
     for (let c = 0; c < colCount; c++) {
       const col = this.cols[c]!;
-      col.y += col.speed * dt;
-      if (col.y - col.trail > rows + 0.2) {
-        col.y = -0.2 - Math.random() * 1.4;
-        col.speed = 4.4 + Math.random() * 3.6;
+      const x = (c + 0.5) * stepX;
+      const dx = x - mx;
+      const colProx = ptrInfluence * Math.exp(-(dx * dx) * invTwoSigmaX2);
+
+      // Столбцы рядом с курсором ускоряются — живая волна возмущения от мыши
+      const speedMul = 1 + colProx * (1.55 + this.pointerEnergy * 0.95);
+      col.y += col.speed * speedMul * dt;
+      if (col.y - col.trail > rows + 0.3) {
+        col.y = -0.25 - Math.random() * 1.35;
+        col.speed = 4.8 + Math.random() * 3.8;
         col.trail = 3 + Math.floor(Math.random() * 3);
       }
 
@@ -739,41 +827,66 @@ class FswapButtonMatrix {
         col.chars[slot] = this.randomGlyph();
       }
 
-      const x = (c + 0.5) * stepX;
-
       for (let t = 0; t <= col.trail; t++) {
         const r = headRow - t;
         if (r < 0 || r >= rows) continue;
         const py = (r + 0.5) * rowH;
         if (py > h + 4) continue;
 
+        const dy = py - my;
+        const cellProx = ptrInfluence * Math.exp(-(dx * dx + dy * dy) * invTwoSigmaR2);
+
         const slot = ((r % col.chars.length) + col.chars.length) % col.chars.length;
-        if (t > 0 && Math.random() < 0.03) {
+        if (t > 0 && Math.random() < 0.035 + cellProx * 0.14) {
           col.chars[slot] = this.randomGlyph();
         }
         const ch = col.chars[slot] ?? '0';
 
         if (t === 0) {
-          // Ведущий символ с деликатной низкой альфой, без заливки фона канваса
+          // Яркая голова потока + мягкий размытый glow-шлейф
+          const headBoost = cellProx * (0.14 + this.pointerEnergy * 0.1);
           if (isDark) {
-            const headAlpha = 0.34 * s;
-            ctx.fillStyle = `rgba(142, 255, 224, ${headAlpha.toFixed(3)})`;
+            const headAlpha = Math.min(0.98, (0.86 + headBoost) * s);
+            ctx.shadowColor = `rgba(88, 255, 212, ${(0.72 + cellProx * 0.25).toFixed(3)})`;
+            ctx.shadowBlur = 5.5 + cellProx * 4.5;
+            ctx.fillStyle = cellProx > 0.35
+              ? `rgba(218, 255, 246, ${headAlpha.toFixed(3)})`
+              : `rgba(164, 255, 228, ${headAlpha.toFixed(3)})`;
           } else {
-            const headAlpha = 0.3 * s;
-            ctx.fillStyle = `rgba(14, 54, 42, ${headAlpha.toFixed(3)})`;
+            const headAlpha = Math.min(0.96, (0.84 + headBoost) * s);
+            ctx.shadowColor = `rgba(12, 132, 86, ${(0.56 + cellProx * 0.28).toFixed(3)})`;
+            ctx.shadowBlur = 4.5 + cellProx * 4;
+            ctx.fillStyle = cellProx > 0.35
+              ? `rgba(4, 114, 72, ${headAlpha.toFixed(3)})`
+              : `rgba(8, 72, 50, ${headAlpha.toFixed(3)})`;
           }
         } else {
-          // Мягко затухающий полупрозрачный хвост (Dark: неон/циан, Light: глубокий графит/изумруд)
-          const fade = Math.max(0, 1 - t / (col.trail + 0.55));
-          const tailAlpha = fade * fade * (isDark ? 0.25 : 0.22) * s;
-          if (tailAlpha < 0.015) continue;
-          ctx.fillStyle = isDark
-            ? `rgba(74, 234, 184, ${tailAlpha.toFixed(3)})`
-            : `rgba(15, 28, 24, ${tailAlpha.toFixed(3)})`;
+          // Читаемый хвост (alpha ~ 0.42–0.75) с мягким размытым glow-слоем поверх градиента
+          const fade = Math.max(0, 1 - t / (col.trail + 0.65));
+          const baseTail = 0.42 + 0.33 * fade;
+          const tailAlpha = Math.min(0.9, baseTail * Math.pow(fade, 0.55) * (1 + cellProx * 0.38) * s);
+          if (tailAlpha < 0.04) continue;
+
+          if (isDark) {
+            ctx.shadowColor = `rgba(48, 232, 174, ${(0.34 + cellProx * 0.34).toFixed(3)})`;
+            ctx.shadowBlur = 3.5 + cellProx * 3.5;
+            ctx.fillStyle = cellProx > 0.38
+              ? `rgba(116, 255, 216, ${tailAlpha.toFixed(3)})`
+              : `rgba(68, 236, 184, ${tailAlpha.toFixed(3)})`;
+          } else {
+            ctx.shadowColor = `rgba(10, 88, 58, ${(0.28 + cellProx * 0.3).toFixed(3)})`;
+            ctx.shadowBlur = 3 + cellProx * 3;
+            ctx.fillStyle = cellProx > 0.38
+              ? `rgba(6, 94, 62, ${tailAlpha.toFixed(3)})`
+              : `rgba(11, 38, 29, ${tailAlpha.toFixed(3)})`;
+          }
         }
         ctx.fillText(ch, x, py);
       }
     }
+
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'transparent';
   }
 
   private readonly tick = (now: number): void => {
@@ -786,8 +899,31 @@ class FswapButtonMatrix {
     const target = this.hovered ? 1 : 0;
     const rate = this.hovered ? 12 : 7.5;
     this.strength += (target - this.strength) * (1 - Math.exp(-rate * dt));
+    this.pointerEnergy *= Math.exp(-3.6 * dt);
+    if (this.pointerEnergy < 0.004) this.pointerEnergy = 0;
 
-    if (!this.hovered && this.strength < 0.006) {
+    const ptrAlpha = 1 - Math.exp(-15 * dt);
+    this.smoothPtrX += (this.targetPtrX - this.smoothPtrX) * ptrAlpha;
+    this.smoothPtrY += (this.targetPtrY - this.smoothPtrY) * ptrAlpha;
+
+    // Лёгкий магнитный микро-сдвиг и наклон за курсором с мягким затуханием к нулю
+    const targetMagX = this.hovered && this.pointerActive ? (this.smoothPtrX - 0.5) * 5.6 : 0;
+    const targetMagY = this.hovered && this.pointerActive ? (this.smoothPtrY - 0.5) * 3.4 : 0;
+    const targetTiltY = this.hovered && this.pointerActive ? (this.smoothPtrX - 0.5) * 7.5 : 0;
+    const targetTiltX = this.hovered && this.pointerActive ? -(this.smoothPtrY - 0.5) * 5.5 : 0;
+    const motionAlpha = 1 - Math.exp(-(this.hovered ? 14 : 9.5) * dt);
+    this.magX += (targetMagX - this.magX) * motionAlpha;
+    this.magY += (targetMagY - this.magY) * motionAlpha;
+    this.tiltX += (targetTiltX - this.tiltX) * motionAlpha;
+    this.tiltY += (targetTiltY - this.tiltY) * motionAlpha;
+    this.syncCssMotionVars();
+
+    const motionSettled =
+      Math.abs(this.magX) < 0.03 &&
+      Math.abs(this.magY) < 0.03 &&
+      Math.abs(this.tiltX) < 0.03 &&
+      Math.abs(this.tiltY) < 0.03;
+    if (!this.hovered && this.strength < 0.006 && motionSettled) {
       this.reset();
       return;
     }
@@ -1298,10 +1434,21 @@ export class ProjectsView {
       const matrixFx = new FswapButtonMatrix(openBtn, matrixCanvas);
       this.hoverEffects.push(matrixFx);
 
-      openBtn.addEventListener('pointerenter', () => matrixFx.start());
+      openBtn.addEventListener('pointerenter', (e: PointerEvent) => {
+        const r = openBtn.getBoundingClientRect();
+        const nx = r.width > 0 ? (e.clientX - r.left) / r.width : 0.5;
+        const ny = r.height > 0 ? (e.clientY - r.top) / r.height : 0.5;
+        matrixFx.start(nx, ny, e.pointerType === 'mouse');
+      });
+      openBtn.addEventListener('pointermove', (e: PointerEvent) => {
+        if (e.pointerType !== 'mouse') return;
+        const r = openBtn.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return;
+        matrixFx.updatePointer((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+      });
       openBtn.addEventListener('pointerleave', () => matrixFx.stop());
       openBtn.addEventListener('focus', () => {
-        if (!this.suppressFocusHover && openBtn.matches(':focus-visible')) matrixFx.start();
+        if (!this.suppressFocusHover && openBtn.matches(':focus-visible')) matrixFx.start(0.5, 0.5, false);
       });
       openBtn.addEventListener('blur', () => matrixFx.stop());
     } else {

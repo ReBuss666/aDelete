@@ -5436,7 +5436,25 @@ html.is-modal-open .me-hud {
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
 }
 
-/* ── 2. fswap: прозрачный стеклянный ASCII / cmatrix-дождь на <canvas> без тёмной подложки ── */
+/* ── 2. fswap: видимый прозрачный cmatrix-дождь + мягкое стекло blur(6px) + отклик на мышь ── */
+.project-open-btn--fswap {
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  transform:
+    perspective(420px)
+    translate3d(var(--fswap-tx, 0px), var(--fswap-ty, 0px), 0)
+    rotateX(var(--fswap-rx, 0deg))
+    rotateY(var(--fswap-ry, 0deg));
+  will-change: transform;
+}
+
+.project-open-btn--fswap:active {
+  transform:
+    perspective(420px)
+    translate3d(var(--fswap-tx, 0px), var(--fswap-ty, 0px), 0)
+    scale(0.97);
+}
+
 .fswap-btn-matrix {
   position: absolute;
   inset: 0;
@@ -5452,8 +5470,25 @@ html.is-modal-open .me-hud {
   opacity: 1;
 }
 
+/* Деликатный стеклянный блик за курсором (--mx / --my) без глухой подложки */
 .project-open-btn--fswap::before {
-  display: none;
+  background:
+    radial-gradient(
+      96px circle at var(--mx, 50%) var(--my, 50%),
+      rgba(255, 255, 255, 0.34) 0%,
+      rgba(16, 148, 96, 0.14) 48%,
+      transparent 82%
+    );
+}
+
+[data-theme="dark"] .project-open-btn--fswap::before {
+  background:
+    radial-gradient(
+      96px circle at var(--mx, 50%) var(--my, 50%),
+      rgba(156, 255, 224, 0.24) 0%,
+      rgba(56, 226, 168, 0.11) 48%,
+      transparent 82%
+    );
 }
 
 .project-open-btn--fswap .project-open-btn-dot,
@@ -5464,30 +5499,36 @@ html.is-modal-open .me-hud {
 
 .project-open-btn.project-open-btn--fswap:hover,
 .project-open-btn.project-open-btn--fswap:focus-visible {
-  border-color: rgba(16, 134, 86, 0.54);
-  background: color-mix(in srgb, rgba(16, 134, 86, 0.14) 45%, var(--glass-bg));
-  color: var(--ink);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border-color: rgba(14, 134, 86, 0.66);
+  background: color-mix(in srgb, rgba(255, 255, 255, 0.22) 55%, var(--glass-bg));
+  color: #0b1914;
   text-shadow:
-    0 0 8px rgba(246, 244, 240, 0.96),
-    0 0 3px rgba(246, 244, 240, 0.92);
+    0 0 10px rgba(246, 250, 246, 0.98),
+    0 0 5px rgba(246, 250, 246, 0.96),
+    0 1px 2px rgba(255, 255, 255, 0.92);
   box-shadow:
-    inset 0 1px 0 var(--glass-rim-top),
-    inset 0 0 14px rgba(16, 134, 86, 0.1),
-    0 0 18px rgba(16, 134, 86, 0.18);
+    inset 0 1px 0 rgba(255, 255, 255, 0.62),
+    inset 0 0 14px rgba(16, 138, 88, 0.14),
+    0 0 20px rgba(16, 138, 88, 0.24);
 }
 
 [data-theme="dark"] .project-open-btn.project-open-btn--fswap:hover,
 [data-theme="dark"] .project-open-btn.project-open-btn--fswap:focus-visible {
-  border-color: rgba(86, 228, 164, 0.58);
-  background: color-mix(in srgb, rgba(74, 222, 154, 0.14) 45%, var(--glass-bg));
-  color: var(--ink);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border-color: rgba(92, 240, 178, 0.68);
+  background: color-mix(in srgb, rgba(58, 220, 158, 0.12) 48%, var(--glass-bg));
+  color: #effef8;
   text-shadow:
-    0 0 9px rgba(8, 14, 16, 0.92),
-    0 1px 3px rgba(6, 10, 12, 0.85);
+    0 0 11px rgba(4, 14, 12, 0.98),
+    0 0 5px rgba(4, 14, 12, 0.95),
+    0 1px 3px rgba(0, 0, 0, 0.92);
   box-shadow:
-    inset 0 1px 0 rgba(190, 255, 228, 0.24),
-    inset 0 0 14px rgba(74, 222, 154, 0.12),
-    0 0 20px rgba(74, 222, 154, 0.22);
+    inset 0 1px 0 rgba(196, 255, 232, 0.34),
+    inset 0 0 16px rgba(72, 234, 168, 0.16),
+    0 0 24px rgba(72, 234, 168, 0.28);
 }
 
 /* ── 3. BlackHole: синяя гравитационная сетка внутри кнопки (без точки и линзы) ── */
