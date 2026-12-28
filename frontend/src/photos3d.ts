@@ -1991,8 +1991,8 @@ export class PhotosScene {
     const driftY = Math.cos(at * s.driftFreq * 0.83 + s.driftPhase * 1.3) * s.driftAy * amp;
     const driftZ = Math.sin(at * s.driftFreq * 0.6 + s.driftPhase * 0.7) * 0.25 * amp;
     const parallaxMul = THREE.MathUtils.lerp(0.35, 1.0, clamp((s.depth + 0.52) / 0.62, 0, 1));
-    const hx = s.cloudX * halfVisW * depthSpan + driftX - this.smoothNX * 0.35 * parallaxMul * amp;
-    const hy = centerShiftY + s.cloudY * safeHalfH * depthSpan + driftY + this.smoothNY * 0.25 * parallaxMul * amp;
+    const hx = s.cloudX * halfVisW * depthSpan + driftX + this.smoothNX * 0.42 * parallaxMul * amp;
+    const hy = centerShiftY + s.cloudY * safeHalfH * depthSpan + driftY + this.smoothNY * 0.28 * parallaxMul * amp;
 
     this.posHero.set(hx, hy, hz + driftZ);
     this.tmpEuler.set(
@@ -2027,12 +2027,16 @@ export class PhotosScene {
     const localZ = radial * sinU;
     const localY = r * sinV;
 
+    // Живой наклон тора за курсором по X, Y и Z (гаснет в 0 при переходе в grid или reduced-motion)
+    const cursorTiltX = -this.smoothNY * 0.22 * torusPhaseW * amp;
+    const cursorTiltY = this.smoothNX * 0.16 * torusPhaseW * amp;
+    const cursorTiltZ = -this.smoothNX * 0.15 * torusPhaseW * amp;
     const baseTiltX =
       THREE.MathUtils.degToRad(28) +
-      (this.torusPitchOffset + this.torusScrollTiltX) * torusPhaseW -
-      this.smoothNY * 0.06 * amp;
-    const baseTiltZ = THREE.MathUtils.degToRad(-5.5) - this.smoothNX * 0.045 * amp;
-    this.tmpEuler.set(baseTiltX, 0, baseTiltZ, 'XYZ');
+      (this.torusPitchOffset + this.torusScrollTiltX) * torusPhaseW +
+      cursorTiltX;
+    const baseTiltZ = THREE.MathUtils.degToRad(-5.5) + cursorTiltZ;
+    this.tmpEuler.set(baseTiltX, cursorTiltY, baseTiltZ, 'XYZ');
     this.torusAxisQuat.setFromEuler(this.tmpEuler);
 
     this.posTorus.set(localX, localY, localZ);
@@ -2603,7 +2607,8 @@ export class PhotosScene {
         const dtSec = Math.max(0.004, (now - this.dragLastMs) / 1000);
         const dx = e.clientX - this.dragLastClientX;
         const dy = e.clientY - this.dragLastClientY;
-        const dYaw = dx * 0.0062;
+        // Передняя сторона тора (u = π/2) имеет ∂x/∂u < 0, поэтому минус даёт естественное вращение за рукой
+        const dYaw = -dx * 0.0062;
         const dPitch = dy * 0.0038;
         this.torusYawOffset += dYaw;
         this.torusYawVel = clamp(dYaw / dtSec, -7.5, 7.5);
@@ -2677,7 +2682,7 @@ export class PhotosScene {
       const dir = e.key === 'ArrowRight' ? 1 : -1;
       e.preventDefault();
       e.stopPropagation();
-      this.torusYawVel = dir * 2.2;
+      this.torusYawVel = -dir * 2.2;
     }
   };
 
@@ -2736,7 +2741,7 @@ export class PhotosScene {
         const now = performance.now();
         const dtSec = Math.max(0.004, (now - this.touchDragLastMs) / 1000);
         const dx = touch.clientX - this.touchDragLastX;
-        const dAngle = dx * 0.0055;
+        const dAngle = -dx * 0.0055;
         this.torusYawOffset += dAngle;
         this.torusYawVel = clamp(dAngle / dtSec, -6.5, 6.5);
         this.touchDragLastX = touch.clientX;
