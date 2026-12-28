@@ -545,15 +545,17 @@
       <div id="me-stage" class="me-stage"></div>
     </section>
 
-    <!-- 03 // DEV -->
-    <section class="panel" data-page="3">
-      <div class="panel-shell">
-        <header class="section-head ed-reveal" style="--stagger: 0">
-          <h2 class="panel-title" data-i18n="dev.title">Dev</h2>
+    <!-- 03 // DEV (2-Column Glass Projects Grid) -->
+    <section id="panel-dev" class="panel panel-dev" data-page="3" aria-label="Projects">
+      <div class="dev-shell">
+        <header class="dev-head ed-reveal" style="--stagger: 0">
+          <div class="dev-head-titles">
+            <h2 class="panel-title" data-i18n="dev.title">Dev</h2>
+            <p class="dev-subtitle" data-i18n="dev.subtitle">C++, graphics &amp; Linux systems</p>
+          </div>
         </header>
 
-        <!-- TODO: add .ed-list > a.ed-row.ed-link items -->
-        <div class="ed-empty ed-reveal" style="--stagger: 1"></div>
+        <div id="dev-stage" class="dev-stage ed-reveal" style="--stagger: 1"></div>
       </div>
     </section>
 
@@ -600,6 +602,8 @@
   </div>
 
   <div id="edge-scrubber" class="edge-scrubber is-compact" aria-hidden="true"></div>
+
+  <dialog id="project-modal" class="project-dialog" closedby="any" aria-labelledby="project-modal-title"></dialog>
 
   <script type="module" src="dist/app.js"></script>
 </body>
