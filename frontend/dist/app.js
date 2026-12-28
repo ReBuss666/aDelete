@@ -7,6 +7,7 @@ import { applyPearlPalette, generatePearlPalette, updateAccentByPhase } from './
 import { PagerScene } from './pager3d.js';
 import { PhotosScene } from './photos3d.js';
 import { Playlist } from './playlist.js';
+import { ProjectsView } from './projects.js';
 import { TextScramble } from './scramble.js';
 import './types.js';
 const VELOCITY_SCALE = 0.00018;
@@ -128,6 +129,7 @@ function bootstrap() {
     let activePalette = generatePearlPalette(isDark);
     let cassetteScene = null;
     let aboutMeView = null;
+    let projectsView = null;
     let photosScene = null;
     let contactPager = null;
     let headerNav = null;
@@ -148,6 +150,7 @@ function bootstrap() {
         cassetteScene?.setTheme(isDark, activePalette.cssBg);
         cassetteScene?.setAccent(activePalette.cssAccent);
         aboutMeView?.setTheme(isDark);
+        projectsView?.setTheme(isDark);
         photosScene?.setTheme(isDark);
         contactPager?.setTheme(isDark);
         contactPager?.setAccent(activePalette.cssAccent);
@@ -190,6 +193,7 @@ function bootstrap() {
     const HOME_PAGE_INDEX = 0;
     const MUSIC_PAGE_INDEX = 1;
     const ME_PAGE_INDEX = 2;
+    const DEV_PAGE_INDEX = 3;
     const PHOTOS_PAGE_INDEX = 4;
     const CONTACT_PAGE_INDEX = 5;
     const deck = document.getElementById('deck');
@@ -478,6 +482,27 @@ function bootstrap() {
             aboutMeView = null;
         }
     }
+    const devPanel = document.getElementById('panel-dev');
+    const devStage = document.getElementById('dev-stage');
+    const projectModal = document.getElementById('project-modal');
+    if (devPanel && devStage && projectModal) {
+        try {
+            projectsView = new ProjectsView({
+                panel: devPanel,
+                host: devStage,
+                dialog: projectModal,
+                audio,
+                lang: currentLang,
+                isDark,
+                onModalChange: (open) => {
+                    setModalFocus(open);
+                },
+            });
+        }
+        catch {
+            projectsView = null;
+        }
+    }
     const photosPanel = document.getElementById('panel-photos');
     const photosTrack = document.getElementById('photos-scroll-track');
     const photosStage = document.getElementById('photos-stage');
@@ -510,6 +535,7 @@ function bootstrap() {
                 },
             });
             photosScene.setTheme(isDark);
+            photosScene.setLang(currentLang);
         }
         catch {
             photosScene = null;
@@ -604,6 +630,9 @@ function bootstrap() {
         if (meActive !== lastMeActive) {
             lastMeActive = meActive;
             aboutMeView?.setActive(meActive);
+        }
+        if (projectsView?.isModalOpen() && Math.abs(pageProgress - DEV_PAGE_INDEX) > 0.6) {
+            projectsView.closeModal();
         }
         photosScene?.setPageDelta(PHOTOS_PAGE_INDEX - pageProgress);
         const photosVisible = photosDist < 0.995 || (isDeckMoving && photosDist <= 1.15);
@@ -982,6 +1011,10 @@ function bootstrap() {
         if (e.key === 'Escape') {
             if (photosScene?.isViewerOpen()) {
                 photosScene.closeViewer();
+            }
+            else if (projectsView?.isModalOpen()) {
+                // Нативный <dialog> сам обрабатывает Escape (включая сброс зума и закрытие)
+                return;
             }
             else if (isModalFocused) {
                 setModalFocus(false);
@@ -1564,6 +1597,8 @@ function bootstrap() {
         syncHeaderAudioUI(audio.getState());
         renderMusicShelves(playlist.getTracks());
         aboutMeView?.setLang(currentLang);
+        projectsView?.setLang(currentLang);
+        photosScene?.setLang(currentLang);
         contactPager?.setLang(currentLang);
         if (getActivePageIndex() === HOME_PAGE_INDEX) {
             homeScramble?.replayAll(true);
