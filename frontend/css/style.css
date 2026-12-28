@@ -5436,50 +5436,87 @@ html.is-modal-open .me-hud {
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
 }
 
-/* ── 2. fswap: зацикленный терминальный шифр/печать без скачков ширины ── */
-.fswap-btn-stack {
-  position: relative;
-  z-index: 2;
-  display: inline-grid;
-  align-items: center;
-}
-
-.fswap-btn-sizer,
-.fswap-btn-live {
-  grid-area: 1 / 1;
-  white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-}
-
-.fswap-btn-sizer {
-  visibility: hidden;
+/* ── 2. fswap: ASCII / cmatrix-дождь на <canvas> за контрастной подписью ── */
+.fswap-btn-matrix {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
   pointer-events: none;
-  user-select: none;
-}
-
-.fswap-btn-cursor {
-  display: inline-block;
-  margin-left: 1px;
-  color: var(--proj-dot);
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity 180ms ease;
 }
 
-.project-open-btn--fswap.is-fswap-cycling .fswap-btn-cursor {
+.fswap-btn-matrix.is-active {
   opacity: 1;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .project-open-btn--fswap.is-fswap-cycling .fswap-btn-cursor {
-    animation: fswap-btn-blink 0.65s steps(1) infinite;
-  }
+.project-open-btn--fswap::before {
+  display: none;
 }
 
-@keyframes fswap-btn-blink {
-  50% {
-    opacity: 0.12;
-  }
+/* Мягкий контрастный подбой между канвасом дождя и текстом кнопки */
+.project-open-btn--fswap::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    ellipse 60% 58% at 54% 50%,
+    rgba(10, 24, 19, 0.72) 0%,
+    rgba(10, 24, 19, 0.34) 62%,
+    transparent 100%
+  );
+  transition: opacity 200ms ease;
+}
+
+[data-theme="dark"] .project-open-btn--fswap::after {
+  background: radial-gradient(
+    ellipse 60% 58% at 54% 50%,
+    rgba(5, 13, 10, 0.52) 0%,
+    rgba(5, 13, 10, 0.2) 64%,
+    transparent 100%
+  );
+}
+
+.project-open-btn--fswap .project-open-btn-dot,
+.project-open-btn--fswap .fswap-btn-label {
+  position: relative;
+  z-index: 3;
+}
+
+.project-open-btn.project-open-btn--fswap:hover,
+.project-open-btn.project-open-btn--fswap:focus-visible {
+  border-color: rgba(24, 158, 104, 0.72);
+  background: rgba(14, 29, 23, 0.92);
+  color: #f3fff8;
+  text-shadow:
+    0 0 8px rgba(6, 16, 12, 0.96),
+    0 1px 3px rgba(0, 0, 0, 0.88);
+  box-shadow:
+    inset 0 1px 0 rgba(164, 246, 206, 0.24),
+    inset 0 0 16px rgba(32, 186, 120, 0.16),
+    0 0 20px rgba(24, 158, 102, 0.3);
+}
+
+.project-open-btn.project-open-btn--fswap:hover::after,
+.project-open-btn.project-open-btn--fswap:focus-visible::after {
+  opacity: 1;
+}
+
+[data-theme="dark"] .project-open-btn.project-open-btn--fswap:hover,
+[data-theme="dark"] .project-open-btn.project-open-btn--fswap:focus-visible {
+  border-color: rgba(84, 230, 164, 0.64);
+  background: rgba(7, 17, 13, 0.86);
+  color: #effef6;
+  box-shadow:
+    inset 0 1px 0 rgba(180, 255, 218, 0.26),
+    inset 0 0 16px rgba(74, 222, 154, 0.18),
+    0 0 22px rgba(74, 222, 154, 0.34);
 }
 
 /* ── 3. BlackHole: синяя гравитационная сетка внутри кнопки (без точки и линзы) ── */
@@ -6269,7 +6306,7 @@ html.is-modal-open .me-hud {
 
   .voxet-btn-fire,
   .bh-btn-grid,
-  .fswap-btn-cursor {
+  .fswap-btn-matrix {
     animation: none !important;
     opacity: 0 !important;
   }
