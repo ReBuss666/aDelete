@@ -650,17 +650,25 @@ class FswapButtonMatrix {
                 }
                 const ch = col.chars[slot] ?? '0';
                 if (t === 0) {
-                    // Более яркий ведущий символ капли
-                    const headAlpha = (isDark ? 0.98 : 0.96) * s;
-                    ctx.fillStyle = `rgba(224, 255, 240, ${headAlpha.toFixed(3)})`;
+                    // Ведущий символ с деликатной низкой альфой, без заливки фона канваса
+                    if (isDark) {
+                        const headAlpha = 0.34 * s;
+                        ctx.fillStyle = `rgba(142, 255, 224, ${headAlpha.toFixed(3)})`;
+                    }
+                    else {
+                        const headAlpha = 0.3 * s;
+                        ctx.fillStyle = `rgba(14, 54, 42, ${headAlpha.toFixed(3)})`;
+                    }
                 }
                 else {
-                    // Мягко затухающий изумрудный хвост
+                    // Мягко затухающий полупрозрачный хвост (Dark: неон/циан, Light: глубокий графит/изумруд)
                     const fade = Math.max(0, 1 - t / (col.trail + 0.55));
-                    const tailAlpha = fade * fade * (isDark ? 0.84 : 0.82) * s;
-                    if (tailAlpha < 0.02)
+                    const tailAlpha = fade * fade * (isDark ? 0.25 : 0.22) * s;
+                    if (tailAlpha < 0.015)
                         continue;
-                    ctx.fillStyle = `rgba(74, 232, 158, ${tailAlpha.toFixed(3)})`;
+                    ctx.fillStyle = isDark
+                        ? `rgba(74, 234, 184, ${tailAlpha.toFixed(3)})`
+                        : `rgba(15, 28, 24, ${tailAlpha.toFixed(3)})`;
                 }
                 ctx.fillText(ch, x, py);
             }
