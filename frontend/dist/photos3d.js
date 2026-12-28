@@ -193,7 +193,8 @@ const GRID_MICRO_TILT = PAPER_GRID_MICRO_TILT;
 const VIEWER_TILT_MAX = THREE.MathUtils.degToRad(3.6);
 const CARD_VERTEX_SHADER = /* glsl */ `
   uniform vec2 uCardSize;
-  uniform float uArchBend;
+  uniform vec4 uTorusBend;
+  uniform vec3 uWorldScale;
   uniform vec3 uVelLocal;
   uniform vec2 uHoverUV;
   uniform float uHoverStrength;
@@ -208,11 +209,64 @@ const CARD_VERTEX_SHADER = /* glsl */ `
 
   void main() {
     vUv = uv;
-    PaperBendResult bent = evalPaperBend(
+
+    // Точный двухосный прогиб вершин об невидимый тор по u и v (выпуклый снаружи, седлообразный в горле)
+    vec3 basePos = position;
+    vec3 baseNormal = vec3(0.0, 0.0, 1.0);
+    float tWeight = clamp(uTorusBend.x, 0.0, 1.0);
+
+    if (tWeight > 0.0005) {
+      float R = max(0.5, uTorusBend.y);
+      float r = max(0.2, uTorusBend.z);
+      float v0 = uTorusBend.w;
+      float cosV0 = cos(v0);
+      float sinV0 = sin(v0);
+      float rho0 = max(0.25, R + r * cosV0);
+
+      float worldW = max(0.001, uWorldScale.x);
+      float worldH = max(0.001, uWorldScale.y);
+      float worldS = max(0.001, uWorldScale.z);
+
+      float dxWorld = position.x * worldW;
+      float dyWorld = position.y * worldH;
+
+      // Угловые шаги вдоль обеих осей тора: v (полоидальный поток по Y) и u (окружность кольца)
+      float dv = clamp(dyWorld / r, -1.15, 1.15);
+      float v = v0 + dv;
+      float cosV = cos(v);
+      float sinV = sin(v);
+      float rho = max(0.25, R + r * cosV);
+      float du = clamp(-dxWorld / mix(rho0, rho, 0.35), -1.05, 1.05);
+      float cosDu = cos(du);
+      float sinDu = sin(du);
+
+      float dRad = rho * cosDu - rho0;
+      float dAlt = r * (sinV - sinV0);
+      float dTan = rho * sinDu;
+
+      // Проекция в локальный ортонормированный базис карточки (e_x, e_y, e_z)
+      vec3 torusPos = vec3(
+        (-dTan) / worldW,
+        (-dRad * sinV0 + dAlt * cosV0) / worldH,
+        (dRad * cosV0 + dAlt * sinV0) / worldS
+      );
+
+      vec3 torusNormal = normalize(vec3(
+        -cosV * sinDu,
+        -cosV * cosDu * sinV0 + sinV * cosV0,
+        cosV * cosDu * cosV0 + sinV * sinV0
+      ));
+
+      basePos = mix(position, torusPos, tWeight);
+      baseNormal = normalize(mix(baseNormal, torusNormal, tWeight));
+    }
+
+    // Упругий прогиб фотобумаги (жёсткий цилиндрический archBend обнулён — в grid/hero листы ровные)
+    PaperBendResult paper = evalPaperBend(
       position,
       uv,
       uCardSize,
-      uArchBend,
+      0.0,
       uVelLocal,
       uHoverUV,
       uHoverStrength,
@@ -221,8 +275,11 @@ const CARD_VERTEX_SHADER = /* glsl */ `
       uTime
     );
 
-    vec4 mvPos = modelViewMatrix * vec4(bent.pos, 1.0);
-    vNormalView = normalize(normalMatrix * bent.normal);
+    vec3 finalPos = basePos + baseNormal * (paper.pos.z - position.z);
+    vec3 finalNormal = normalize(baseNormal + vec3(paper.normal.x, paper.normal.y, 0.0));
+
+    vec4 mvPos = modelViewMatrix * vec4(finalPos, 1.0);
+    vNormalView = normalize(normalMatrix * finalNormal);
     vViewPos = -mvPos.xyz;
     gl_Position = projectionMatrix * mvPos;
   }
@@ -685,7 +742,10 @@ export class PhotosScene {
     invQuat = new THREE.Quaternion();
     morphOut = {
         scale: 1,
-        archBend: 0,
+        torusBendWeight: 0,
+        torusR: 3.6,
+        torusTubeR: 1.6,
+        torusV: 0,
         gridWeight: 0,
         torusWeight: 0,
         opacity: 1,
@@ -949,7 +1009,8 @@ export class PhotosScene {
                 uCardSize: { value: new THREE.Vector2(dims.w, dims.h) },
                 uCornerRadius: { value: 0.16 },
                 uOpacity: { value: 1 },
-                uArchBend: { value: 0 },
+                uTorusBend: { value: new THREE.Vector4(0, 3.6, 1.6, 0) },
+                uWorldScale: { value: new THREE.Vector3(dims.w, dims.h, 1) },
                 uVelLocal: { value: new THREE.Vector3() },
                 uHoverUV: { value: new THREE.Vector2(0.5, 0.5) },
                 uHoverStrength: { value: 0 },
@@ -985,17 +1046,57 @@ export class PhotosScene {
             const mesh = new THREE.Mesh(this.sharedGeo, mat);
             mesh.frustumCulled = false;
             this.scene.add(mesh);
-            // Распределение для Фазы 0 (орбитальный дрейф вокруг заголовка с чистым центральным коридором)
-            const rnd = mulberry32((index + 1) * 4099);
+            // Свободное 3D-облако для Фазы 0 (без кольцевой группировки, с чистым коридором под заголовок)
+            const rnd = mulberry32((index + 1) * 7919);
+            // Квазислучайная последовательность Halton(2, 3) даёт равномерное заполнение без колец и сгустков
+            const halton = (idx, base) => {
+                let f = 1;
+                let r = 0;
+                let n = idx + 1;
+                while (n > 0) {
+                    f /= base;
+                    r += f * (n % base);
+                    n = Math.floor(n / base);
+                }
+                return r;
+            };
+            let cloudX = (halton(index, 2) * 2 - 1) * 1.04 + (rnd() - 0.5) * 0.14;
+            let cloudY = (halton(index, 3) * 2 - 1) * 0.94 + (rnd() - 0.5) * 0.14;
+            // Выталкиваем карточки из центральной полосы заголовка в свободные поля/края без образования овала
+            const inTitleX = Math.abs(cloudX) < 0.68;
+            const inTitleY = Math.abs(cloudY) < 0.36;
+            if (inTitleX && inTitleY) {
+                const zone = index % 4;
+                if (zone === 0) {
+                    cloudY = 0.44 + rnd() * 0.48;
+                    cloudX = (rnd() * 2 - 1) * 1.02;
+                }
+                else if (zone === 1) {
+                    cloudY = -(0.44 + rnd() * 0.48);
+                    cloudX = (rnd() * 2 - 1) * 1.02;
+                }
+                else if (zone === 2) {
+                    cloudX = -(0.76 + rnd() * 0.3);
+                    cloudY = (rnd() * 2 - 1) * 0.88;
+                }
+                else {
+                    cloudX = 0.76 + rnd() * 0.3;
+                    cloudY = (rnd() * 2 - 1) * 0.88;
+                }
+            }
+            const depth = THREE.MathUtils.lerp(-0.48, 0.12, halton(index, 5));
             const seed = {
-                ringAngle: (index / Math.max(1, total)) * Math.PI * 2 + (rnd() - 0.5) * 0.24,
-                radialT: rnd(),
-                depthLayer: total > 1 ? ((index * 7) % total) / (total - 1) : 0.5,
-                bobFreq: 0.36 + rnd() * 0.3,
-                bobPhase: rnd() * Math.PI * 2,
-                rx: (rnd() - 0.5) * 0.36,
+                cloudX: clamp(cloudX, -1.08, 1.08),
+                cloudY: clamp(cloudY, -0.96, 0.96),
+                depth,
+                scaleJitter: 0.88 + rnd() * 0.24,
+                driftFreq: 0.24 + rnd() * 0.26,
+                driftPhase: rnd() * Math.PI * 2,
+                driftAx: 0.18 + rnd() * 0.22,
+                driftAy: 0.16 + rnd() * 0.2,
+                rx: (rnd() - 0.5) * 0.34,
                 ry: (rnd() - 0.5) * 0.42,
-                rz: (rnd() - 0.5) * 0.34,
+                rz: (rnd() - 0.5) * 0.28,
             };
             // Равномерное шахматное распределение всех фото по единому параметрическому тору (u, v) без шума
             const lane = index % this.torusRows;
@@ -1600,26 +1701,30 @@ export class PhotosScene {
         const halfVisH = this.viewH * this.worldPerPx * 0.5;
         const centerShiftY = -((this.topReservePx - this.bottomReservePx) * 0.5) * this.worldPerPx;
         const safeHalfH = Math.max(2.2, (this.viewH - this.topReservePx - this.bottomReservePx) * this.worldPerPx * 0.5);
-        // ── Фаза 0: Лёгкий разлёт/орбитальный дрейф вокруг заголовка с чистым коридором по центру ──
+        // ── Фаза 0: Свободное 3D-облако по краям и глубине с мягким дрейфом и чистым коридором под заголовок ──
         const s = card.seed;
-        const heroAngle = s.ringAngle + at * (0.045 + s.bobFreq * 0.03) * amp;
-        const cosH = Math.cos(heroAngle);
-        const sinH = Math.sin(heroAngle);
-        // Овальный периметр вокруг центрального заголовка — строго вне зоны текста
-        const ringBand = 0.72 + s.radialT * 0.27;
-        const bobX = Math.sin(at * s.bobFreq + s.bobPhase) * 0.24 * amp;
-        const bobY = Math.cos(at * s.bobFreq * 0.85 + s.bobPhase) * 0.22 * amp;
-        const hx = cosH * halfVisW * ringBand + bobX;
-        const hy = centerShiftY + sinH * safeHalfH * (0.66 + s.radialT * 0.26) + bobY;
-        const hz = THREE.MathUtils.lerp(-0.32, 0.06, s.depthLayer) * this.camDist;
-        this.posHero.set(hx, hy, hz);
-        this.tmpEuler.set(s.rx + Math.sin(at * 0.48 + s.bobPhase) * 0.12 * amp - this.smoothNY * 0.05 * amp, s.ry + Math.cos(at * 0.42 + i) * 0.15 * amp + this.smoothNX * 0.05 * amp, s.rz + Math.sin(at * 0.36 + i * 0.7) * 0.09 * amp, 'XYZ');
+        const hz = s.depth * this.camDist;
+        // Учитываем перспективный масштаб на глубине hz, чтобы облако равномерно заполняло края экрана
+        const depthSpan = (this.camDist - hz) / Math.max(1, this.camDist);
+        const driftX = Math.sin(at * s.driftFreq + s.driftPhase) * s.driftAx * amp;
+        const driftY = Math.cos(at * s.driftFreq * 0.83 + s.driftPhase * 1.3) * s.driftAy * amp;
+        const driftZ = Math.sin(at * s.driftFreq * 0.6 + s.driftPhase * 0.7) * 0.25 * amp;
+        const parallaxMul = THREE.MathUtils.lerp(0.35, 1.0, clamp((s.depth + 0.48) / 0.6, 0, 1));
+        const hx = s.cloudX * halfVisW * depthSpan + driftX - this.smoothNX * 0.35 * parallaxMul * amp;
+        const hy = centerShiftY + s.cloudY * safeHalfH * depthSpan + driftY + this.smoothNY * 0.25 * parallaxMul * amp;
+        this.posHero.set(hx, hy, hz + driftZ);
+        this.tmpEuler.set(s.rx + Math.sin(at * 0.38 + s.driftPhase) * 0.09 * amp - this.smoothNY * 0.05 * amp, s.ry + Math.cos(at * 0.34 + i) * 0.11 * amp + this.smoothNX * 0.05 * amp, s.rz + Math.sin(at * 0.28 + i * 0.7) * 0.07 * amp, 'XYZ');
         this.quatHero.setFromEuler(this.tmpEuler);
-        const scaleHero = clamp(Math.min(halfVisW, halfVisH) * 0.11, 0.36, 0.64) * (1 + card.hoverGlow * 0.1 * heroPhaseW);
-        // Если карточка случайно приближается к центру заголовка на узких экранах — мягко приглушаем её альфу
-        const titleDist = Math.hypot(hx / Math.max(1, halfVisW * 0.62), (hy - centerShiftY) / Math.max(1, safeHalfH * 0.44));
-        const heroAlpha = clamp(smootherstep(0.68, 1.18, titleDist), 0.22, 0.94);
-        // ── Фаза 1: Плотный параметрический тор (пончик) со строгой формулой без шума ──
+        const scaleHero = clamp(Math.min(halfVisW, halfVisH) * 0.108, 0.36, 0.62) *
+            s.scaleJitter *
+            (1 + card.hoverGlow * 0.1 * heroPhaseW);
+        // Плавное приглушение только если край карточки случайно приближается к центру заголовка на узких экранах
+        const projX = hx / Math.max(0.5, depthSpan);
+        const projY = (hy - centerShiftY) / Math.max(0.5, depthSpan);
+        const titleBoxDist = Math.max(Math.abs(projX) / Math.max(1, halfVisW * 0.62), Math.abs(projY) / Math.max(1, safeHalfH * 0.34));
+        const depthFade = THREE.MathUtils.lerp(0.68, 0.96, clamp((s.depth + 0.48) / 0.6, 0, 1));
+        const heroAlpha = clamp(smootherstep(0.74, 1.16, titleBoxDist), 0.18, 1.0) * depthFade;
+        // ── Фаза 1: Плотный параметрический тор (пончик) с двухосным изгибом (u, v) без шума ──
         const R = clamp(Math.min(halfVisW * 0.46, halfVisH * 0.56), 2.8, 5.4) +
             (this.smoothBass * 0.12 + this.bassKick * 0.08) * amp;
         const r = R * 0.44; // явное отверстие в центре (R - r = 0.56·R)
@@ -1660,13 +1765,12 @@ export class PhotosScene {
         const outer01 = (cosV + 1) * 0.5; // 0 в горле (v = π), 1 на внешней дуге (v = 0)
         const outerSlotArc = (Math.PI * 2 * (R + r)) / Math.max(this.torusCols, 4);
         const tubeSlotArc = (Math.PI * 2 * r) / Math.max(this.torusRows, 2);
-        const baseTorusScale = clamp((Math.min(outerSlotArc, tubeSlotArc) * 0.78) / BASE_CARD_LONG_EDGE, 0.38, 0.68);
+        const baseTorusScale = clamp((Math.min(outerSlotArc, tubeSlotArc) * 0.8) / BASE_CARD_LONG_EDGE, 0.4, 0.7);
         const throatScale = THREE.MathUtils.lerp(0.62, 1.0, outer01);
         const scaleTorus = baseTorusScale * throatScale * (1 + card.hoverGlow * 0.1 * torusPhaseW);
-        const torusBend = THREE.MathUtils.lerp(0.32, 0.52, outer01) + clamp(this.scrollSpeed * 0.28, 0, 0.32);
-        const baseTorusAlpha = THREE.MathUtils.lerp(0.64, 1.0, Math.pow(outer01, 0.68));
+        const baseTorusAlpha = THREE.MathUtils.lerp(0.66, 1.0, Math.pow(outer01, 0.68));
         const targetTorusAlpha = THREE.MathUtils.lerp(baseTorusAlpha, 1.0, card.hoverGlow);
-        // ── Фаза 2: Ровная ортогональная сетка (вертикальный поток по Y остановлен) ──
+        // ── Фаза 2: Ровная ортогональная сетка (вертикальный поток по Y остановлен, изгиб выпрямлен в 0) ──
         const slot = this.grid.slots[i];
         const gridPanT = hasOverflow ? smootherstep(this.isMobile ? 0.74 : 0.8, 0.995, t) : 0;
         const gridScrollY = gridPanT * this.grid.overflowWorld;
@@ -1683,15 +1787,17 @@ export class PhotosScene {
         this.posTarget.lerpVectors(this.posHero, this.posTorus, wTorus);
         this.quatTarget.slerpQuaternions(this.quatHero, this.quatTorus, wTorus);
         let scale = THREE.MathUtils.lerp(scaleHero, scaleTorus, wTorus);
-        let archBend = THREE.MathUtils.lerp(0.1, torusBend, wTorus);
         let opacity = THREE.MathUtils.lerp(heroAlpha, targetTorusAlpha, wTorus);
         this.posTarget.lerp(this.posGrid, wGrid);
         this.quatTarget.slerp(this.quatGrid, wGrid);
         scale = THREE.MathUtils.lerp(scale, scaleGrid, wGrid);
-        archBend = THREE.MathUtils.lerp(archBend, 0, wGrid);
         opacity = THREE.MathUtils.lerp(opacity, 1, wGrid);
         this.morphOut.scale = scale;
-        this.morphOut.archBend = archBend;
+        // Двухосный изгиб активен строго на фазе тора и плавно обнуляется в Hero и при переходе в Grid
+        this.morphOut.torusBendWeight = torusPhaseW;
+        this.morphOut.torusR = R;
+        this.morphOut.torusTubeR = r;
+        this.morphOut.torusV = v;
         this.morphOut.gridWeight = wGrid;
         this.morphOut.torusWeight = torusPhaseW;
         this.morphOut.opacity = opacity;
@@ -1790,7 +1896,7 @@ export class PhotosScene {
                 }
             }
             let finalScale = morph.scale;
-            let finalBend = morph.archBend;
+            let finalTorusBendWeight = morph.torusBendWeight;
             if (card.focusProgress > 0.0005) {
                 // Позиция просмотра в центре экрана с запасом под крестик × и нижнюю подпись Shot on ...
                 const padW = clamp(this.viewW * 0.14, 36, 150);
@@ -1812,7 +1918,7 @@ export class PhotosScene {
                 this.posTarget.lerp(this.posViewer, f);
                 this.quatTarget.slerp(this.quatViewer, f);
                 finalScale = THREE.MathUtils.lerp(finalScale, viewerScale, card.focusProgress);
-                finalBend *= 1 - f;
+                finalTorusBendWeight *= 1 - f;
             }
             // Сглаживание позиции (мгновенное при prefers-reduced-motion) и расчёт скорости для сгиба/motion-blur
             card.prevPos.copy(card.pos);
@@ -1866,7 +1972,8 @@ export class PhotosScene {
             card.viewerDim = this.reducedMotion ? dimTarget : damp(card.viewerDim, dimTarget, 9, dt);
             card.uniforms.uOpacity.value = card.cardOpacity;
             card.uniforms.uVortexGlow.value = card.hoverGlow;
-            card.uniforms.uArchBend.value = finalBend;
+            card.uniforms.uTorusBend.value.set(finalTorusBendWeight, morph.torusR, morph.torusTubeR, morph.torusV);
+            card.uniforms.uWorldScale.value.set(worldCardW, worldCardH, card.scale);
             card.uniforms.uHoverUV.value.copy(card.hoverUV);
             card.uniforms.uHoverStrength.value = card.hoverStrength;
             card.uniforms.uCursorSpeed.value = card.cursorSpeed;
