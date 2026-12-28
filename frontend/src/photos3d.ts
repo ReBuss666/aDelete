@@ -897,6 +897,9 @@ export class PhotosScene {
   private torusYawVel = 0;
   private torusPitchOffset = 0;
   private torusPitchVel = 0;
+  private torusAutoSpinY = 0;
+  private torusScrollTiltX = 0;
+  private torusScrollTiltXVel = 0;
   private poloidalPhase = 0;
   private poloidalSpeed = 1;
   private touchStartClientX = 0;
@@ -1274,9 +1277,9 @@ export class PhotosScene {
       mesh.frustumCulled = false;
       this.scene.add(mesh);
 
-      // Свободное 3D-облако для Фазы 0 (без кольцевой группировки, с чистым коридором под заголовок)
+      // Свободное 3D-облако для Фазы 0 по всему объёму (включая центр, без выталкивания)
       const rnd = mulberry32((index + 1) * 7919);
-      // Квазислучайная последовательность Halton(2, 3) даёт равномерное заполнение без колец и сгустков
+      // Квазислучайная последовательность Halton(2, 3, 5) равномерно распределяет карточки по X, Y и глубине Z
       const halton = (idx: number, base: number): number => {
         let f = 1;
         let r = 0;
@@ -1288,33 +1291,12 @@ export class PhotosScene {
         }
         return r;
       };
-      let cloudX = (halton(index, 2) * 2 - 1) * 1.04 + (rnd() - 0.5) * 0.14;
-      let cloudY = (halton(index, 3) * 2 - 1) * 0.94 + (rnd() - 0.5) * 0.14;
-
-      // Выталкиваем карточки из центральной полосы заголовка в свободные поля/края без образования овала
-      const inTitleX = Math.abs(cloudX) < 0.68;
-      const inTitleY = Math.abs(cloudY) < 0.36;
-      if (inTitleX && inTitleY) {
-        const zone = index % 4;
-        if (zone === 0) {
-          cloudY = 0.44 + rnd() * 0.48;
-          cloudX = (rnd() * 2 - 1) * 1.02;
-        } else if (zone === 1) {
-          cloudY = -(0.44 + rnd() * 0.48);
-          cloudX = (rnd() * 2 - 1) * 1.02;
-        } else if (zone === 2) {
-          cloudX = -(0.76 + rnd() * 0.3);
-          cloudY = (rnd() * 2 - 1) * 0.88;
-        } else {
-          cloudX = 0.76 + rnd() * 0.3;
-          cloudY = (rnd() * 2 - 1) * 0.88;
-        }
-      }
-
-      const depth = THREE.MathUtils.lerp(-0.48, 0.12, halton(index, 5));
+      const cloudX = (halton(index, 2) * 2 - 1) * 0.96 + (rnd() - 0.5) * 0.12;
+      const cloudY = (halton(index, 3) * 2 - 1) * 0.88 + (rnd() - 0.5) * 0.12;
+      const depth = THREE.MathUtils.lerp(-0.52, 0.1, halton(index, 5));
       const seed: HeroSeed = {
-        cloudX: clamp(cloudX, -1.08, 1.08),
-        cloudY: clamp(cloudY, -0.96, 0.96),
+        cloudX: clamp(cloudX, -1.04, 1.04),
+        cloudY: clamp(cloudY, -0.94, 0.94),
         depth,
         scaleJitter: 0.88 + rnd() * 0.24,
         driftFreq: 0.24 + rnd() * 0.26,
@@ -2000,15 +1982,15 @@ export class PhotosScene {
       (this.viewH - this.topReservePx - this.bottomReservePx) * this.worldPerPx * 0.5
     );
 
-    // ── Фаза 0: Свободное 3D-облако по краям и глубине с мягким дрейфом и чистым коридором под заголовок ──
+    // ── Фаза 0: Свободное 3D-облако по всему объёму (включая центр для инверсии заголовка) ──
     const s = card.seed;
     const hz = s.depth * this.camDist;
-    // Учитываем перспективный масштаб на глубине hz, чтобы облако равномерно заполняло края экрана
+    // Учитываем перспективный масштаб на глубине hz, чтобы облако равномерно заполняло весь объём экрана
     const depthSpan = (this.camDist - hz) / Math.max(1, this.camDist);
     const driftX = Math.sin(at * s.driftFreq + s.driftPhase) * s.driftAx * amp;
     const driftY = Math.cos(at * s.driftFreq * 0.83 + s.driftPhase * 1.3) * s.driftAy * amp;
     const driftZ = Math.sin(at * s.driftFreq * 0.6 + s.driftPhase * 0.7) * 0.25 * amp;
-    const parallaxMul = THREE.MathUtils.lerp(0.35, 1.0, clamp((s.depth + 0.48) / 0.6, 0, 1));
+    const parallaxMul = THREE.MathUtils.lerp(0.35, 1.0, clamp((s.depth + 0.52) / 0.62, 0, 1));
     const hx = s.cloudX * halfVisW * depthSpan + driftX - this.smoothNX * 0.35 * parallaxMul * amp;
     const hy = centerShiftY + s.cloudY * safeHalfH * depthSpan + driftY + this.smoothNY * 0.25 * parallaxMul * amp;
 
@@ -2024,15 +2006,7 @@ export class PhotosScene {
       clamp(Math.min(halfVisW, halfVisH) * 0.108, 0.36, 0.62) *
       s.scaleJitter *
       (1 + card.hoverGlow * 0.1 * heroPhaseW);
-    // Плавное приглушение только если край карточки случайно приближается к центру заголовка на узких экранах
-    const projX = hx / Math.max(0.5, depthSpan);
-    const projY = (hy - centerShiftY) / Math.max(0.5, depthSpan);
-    const titleBoxDist = Math.max(
-      Math.abs(projX) / Math.max(1, halfVisW * 0.62),
-      Math.abs(projY) / Math.max(1, safeHalfH * 0.34)
-    );
-    const depthFade = THREE.MathUtils.lerp(0.68, 0.96, clamp((s.depth + 0.48) / 0.6, 0, 1));
-    const heroAlpha = clamp(smootherstep(0.74, 1.16, titleBoxDist), 0.18, 1.0) * depthFade;
+    const heroAlpha = THREE.MathUtils.lerp(0.78, 1.0, clamp((s.depth + 0.52) / 0.62, 0, 1));
 
     // ── Фаза 1: Плотный параметрический тор (пончик) с двухосным изгибом (u, v) без шума ──
     const R =
@@ -2053,7 +2027,10 @@ export class PhotosScene {
     const localZ = radial * sinU;
     const localY = r * sinV;
 
-    const baseTiltX = THREE.MathUtils.degToRad(28) + this.torusPitchOffset - this.smoothNY * 0.06 * amp;
+    const baseTiltX =
+      THREE.MathUtils.degToRad(28) +
+      (this.torusPitchOffset + this.torusScrollTiltX) * torusPhaseW -
+      this.smoothNY * 0.06 * amp;
     const baseTiltZ = THREE.MathUtils.degToRad(-5.5) - this.smoothNX * 0.045 * amp;
     this.tmpEuler.set(baseTiltX, 0, baseTiltZ, 'XYZ');
     this.torusAxisQuat.setFromEuler(this.tmpEuler);
@@ -2156,7 +2133,8 @@ export class PhotosScene {
     // Демпфированный прогресс скролла (при prefers-reduced-motion — мгновенный переход)
     const prevT = this.smoothT;
     this.smoothT = this.reducedMotion ? this.rawScrollT : damp(this.smoothT, this.rawScrollT, 8.5, dt);
-    const instantSpeed = Math.abs(this.smoothT - prevT) / dt;
+    const scrollDelta = this.smoothT - prevT;
+    const instantSpeed = Math.abs(scrollDelta) / dt;
     this.scrollSpeed = this.reducedMotion ? 0 : damp(this.scrollSpeed, instantSpeed, 10, dt);
 
     const gridMorphNow = this.getGridMorphProgress(this.smoothT);
@@ -2174,7 +2152,38 @@ export class PhotosScene {
       this.poloidalPhase += dt * (0.48 + this.smoothBass * 0.16) * this.poloidalSpeed;
     }
 
-    // Инерция ручного драга тора мышкой/тачем (без авто-вращения по u)
+    // Постоянное мягкое вращение тора вокруг оси Y на фазе тора (плавно гаснет до 0 в grid / viewer / reduced-motion)
+    const autoSpinTarget =
+      !this.reducedMotion && !viewerOpen && !this.isDraggingTorus ? torusPhaseNow : 0;
+    this.torusAutoSpinY = this.reducedMotion
+      ? 0
+      : damp(this.torusAutoSpinY, autoSpinTarget, autoSpinTarget > 0.05 ? 4.8 : 7.5, dt);
+    if (this.torusAutoSpinY < 0.0005 && autoSpinTarget < 0.001) this.torusAutoSpinY = 0;
+    if (this.torusAutoSpinY > 0) {
+      this.torusYawOffset += dt * (0.34 + this.smoothBass * 0.1) * this.torusAutoSpinY;
+    }
+
+    // Вращение/перекат тора по оси X от пролистывания (с плавным затуханием инерции и обнулением в grid)
+    if (this.reducedMotion || viewerOpen) {
+      this.torusScrollTiltX = 0;
+      this.torusScrollTiltXVel = 0;
+    } else {
+      if (Math.abs(scrollDelta) > 1e-6 && torusPhaseNow > 0.02) {
+        const impulse = clamp(scrollDelta * 16.0 * torusPhaseNow, -2.0, 2.0);
+        this.torusScrollTiltXVel = clamp(this.torusScrollTiltXVel + impulse, -4.5, 4.5);
+        this.poloidalPhase += scrollDelta * 9.0 * torusPhaseNow;
+      }
+      this.torusScrollTiltX = clamp(this.torusScrollTiltX + this.torusScrollTiltXVel * dt, -0.78, 0.78);
+      this.torusScrollTiltXVel *= Math.exp(-3.4 * dt);
+      const returnRate = torusPhaseNow < 0.15 ? 8.5 : 1.9;
+      this.torusScrollTiltX = damp(this.torusScrollTiltX, 0, returnRate, dt);
+      if (Math.abs(this.torusScrollTiltX) < 0.0005 && Math.abs(this.torusScrollTiltXVel) < 0.001) {
+        this.torusScrollTiltX = 0;
+        this.torusScrollTiltXVel = 0;
+      }
+    }
+
+    // Инерция ручного драга тора мышкой/тачем
     if (!this.isDraggingTorus) {
       if (Math.abs(this.torusYawVel) > 1e-4) {
         this.torusYawOffset += this.torusYawVel * dt;
@@ -2676,6 +2685,9 @@ export class PhotosScene {
     this.reducedMotion = e.matches;
     if (this.reducedMotion) {
       this.poloidalSpeed = 0;
+      this.torusAutoSpinY = 0;
+      this.torusScrollTiltX = 0;
+      this.torusScrollTiltXVel = 0;
     }
   };
 
