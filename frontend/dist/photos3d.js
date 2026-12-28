@@ -649,9 +649,8 @@ export class PhotosScene {
     touchActive = false;
     lastHoverRaycastMs = -1e9;
     cursor = '';
-    // Просмотр открытой фотографии + интерактивное вращение кольца и обмен слотов с вихрем
+    // Просмотр открытой фотографии + интерактивное вращение кольца и тороидального вихря
     selectedIndex = -1;
-    focusedVortexIndex = -1;
     downClientX = 0;
     downClientY = 0;
     downPointerId = -1;
@@ -660,18 +659,14 @@ export class PhotosScene {
     dragLastMs = 0;
     ringDragOffset = 0;
     ringDragVel = 0;
-    vortexPhase = 0;
-    lastRingSpin = 0;
+    vortexSwirlPhase = 0;
+    vortexFlowPhase = 0;
+    vortexSpeed = 1;
+    vortexActive = true;
     touchStartClientX = 0;
     touchStartClientY = 0;
     touchDragLastX = 0;
     touchDragLastMs = 0;
-    vortexHintEl;
-    vortexHintTitleEl;
-    vortexHintActionEl;
-    lastHintCardIdx = -1;
-    lastHintX = Number.NaN;
-    lastHintY = Number.NaN;
     resizeObserver;
     // Временные векторы и кватернионы без аллокаций в кадре
     raycaster = new THREE.Raycaster();
@@ -744,6 +739,7 @@ export class PhotosScene {
         this.onViewerChange = options.onViewerChange;
         this.reducedMotionMql = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? null;
         this.reducedMotion = this.reducedMotionMql?.matches ?? false;
+        this.vortexSpeed = this.reducedMotion ? 0 : 1;
         this.reducedMotionMql?.addEventListener('change', this.onReducedMotionChange);
         this.isMobile = detectMobileProfile();
         this.renderer = new THREE.WebGLRenderer({
@@ -760,20 +756,6 @@ export class PhotosScene {
         this.canvas.tabIndex = 0;
         this.canvas.setAttribute('aria-label', t(this.lang, 'photos.label'));
         this.stage.prepend(this.canvas);
-        this.vortexHintEl = document.createElement('div');
-        this.vortexHintEl.className = 'photos-vortex-hint';
-        this.vortexHintEl.setAttribute('aria-live', 'polite');
-        this.vortexHintTitleEl = document.createElement('span');
-        this.vortexHintTitleEl.className = 'photos-vortex-hint-title';
-        const sep = document.createElement('span');
-        sep.className = 'photos-vortex-hint-sep';
-        sep.textContent = '·';
-        sep.setAttribute('aria-hidden', 'true');
-        this.vortexHintActionEl = document.createElement('span');
-        this.vortexHintActionEl.className = 'photos-vortex-hint-action';
-        this.vortexHintActionEl.textContent = t(this.lang, 'photos.vortexHint');
-        this.vortexHintEl.append(this.vortexHintTitleEl, sep, this.vortexHintActionEl);
-        this.stage.appendChild(this.vortexHintEl);
         this.captionAtlasCanvas.width = 4;
         this.captionAtlasCanvas.height = 4;
         this.captionAtlasTex = new THREE.CanvasTexture(this.captionAtlasCanvas);
@@ -794,9 +776,9 @@ export class PhotosScene {
         this.canvas.addEventListener('pointermove', this.onPointerMove);
         this.canvas.addEventListener('pointerup', this.onPointerUp);
         this.canvas.addEventListener('pointercancel', this.onPointerCancel);
+        this.canvas.addEventListener('pointerenter', this.onPointerEnter);
         this.canvas.addEventListener('pointerleave', this.onPointerLeave);
         this.canvas.addEventListener('keydown', this.onCanvasKeyDown);
-        this.canvas.addEventListener('blur', this.onCanvasBlur);
         this.canvas.addEventListener('touchstart', this.onTouchStart, { passive: true });
         this.canvas.addEventListener('touchmove', this.onTouchMove, { passive: true });
         this.canvas.addEventListener('touchend', this.onTouchEnd, { passive: true });
@@ -837,7 +819,13 @@ export class PhotosScene {
     setLang(lang) {
         this.lang = lang;
         this.canvas.setAttribute('aria-label', t(lang, 'photos.label'));
-        this.vortexHintActionEl.textContent = t(lang, 'photos.vortexHint');
+    }
+    stepViewer(delta) {
+        if (this.selectedIndex < 0 || this.cards.length === 0)
+            return;
+        const total = this.cards.length;
+        const nextIdx = (this.selectedIndex + delta + total) % total;
+        this.openViewer(nextIdx);
     }
     setTheme(isDark) {
         this.isDark = isDark;
@@ -902,10 +890,9 @@ export class PhotosScene {
         this.canvas.removeEventListener('pointermove', this.onPointerMove);
         this.canvas.removeEventListener('pointerup', this.onPointerUp);
         this.canvas.removeEventListener('pointercancel', this.onPointerCancel);
+        this.canvas.removeEventListener('pointerenter', this.onPointerEnter);
         this.canvas.removeEventListener('pointerleave', this.onPointerLeave);
         this.canvas.removeEventListener('keydown', this.onCanvasKeyDown);
-        this.canvas.removeEventListener('blur', this.onCanvasBlur);
-        this.vortexHintEl.remove();
         this.canvas.removeEventListener('touchstart', this.onTouchStart);
         this.canvas.removeEventListener('touchmove', this.onTouchMove);
         this.canvas.removeEventListener('touchend', this.onTouchEnd);
@@ -942,7 +929,6 @@ export class PhotosScene {
         const total = items.length;
         this.outerCount = Math.min(total, OUTER_RING_CAP);
         this.vortexCount = Math.max(0, total - this.outerCount);
-        this.focusedVortexIndex = -1;
         this.stage.dataset.totalPhotos = String(total);
         this.stage.dataset.outerCount = String(this.outerCount);
         this.stage.dataset.vortexCount = String(this.vortexCount);
@@ -1574,42 +1560,6 @@ export class PhotosScene {
         const wGrid = smootherstep(mobileOverflow ? 0.52 : hasOverflow ? 0.58 : 0.65, mobileOverflow ? 0.71 : hasOverflow ? 0.82 : 0.92, t);
         return wRing * (1 - wGrid);
     }
-    findActiveOuterCard() {
-        const outerN = Math.max(1, this.outerCount);
-        let bestCard = null;
-        let bestCos = -2;
-        for (let k = 0; k < this.cards.length; k++) {
-            const c = this.cards[k];
-            if (c.ringRole !== 'outer')
-                continue;
-            const theta = (c.orbitSlot / outerN) * Math.PI * 2 + this.lastRingSpin;
-            const frontness = Math.cos(theta);
-            if (frontness > bestCos) {
-                bestCos = frontness;
-                bestCard = c;
-            }
-        }
-        return bestCard;
-    }
-    swapVortexWithActiveOuter(vortexCard) {
-        if (vortexCard.ringRole !== 'vortex')
-            return;
-        const activeOuter = this.findActiveOuterCard();
-        if (!activeOuter)
-            return;
-        const targetOuterSlot = activeOuter.orbitSlot;
-        const targetVortexSlot = vortexCard.orbitSlot;
-        vortexCard.ringRole = 'outer';
-        vortexCard.orbitSlot = targetOuterSlot;
-        activeOuter.ringRole = 'vortex';
-        activeOuter.orbitSlot = targetVortexSlot;
-        if (this.focusedVortexIndex === vortexCard.index) {
-            this.focusedVortexIndex = activeOuter.index;
-        }
-        this.hoveredIndex = -1;
-        this.hoverDirty = true;
-        this.hideVortexHint();
-    }
     syncHeroTitleDOM() {
         const el = this.heroTitle;
         if (!el)
@@ -1680,7 +1630,6 @@ export class PhotosScene {
         const ringRadius = Math.max(fitRadius, Math.min(minRadiusForGap, fitRadius * 1.16)) +
             (this.smoothBass * 0.22 + this.bassKick * 0.14) * amp;
         const ringSpin = (t - 0.24) * Math.PI * 2.65 + this.ringDragOffset + Math.sin(at * 0.42) * 0.035 * amp;
-        this.lastRingSpin = ringSpin;
         const ringTiltX = THREE.MathUtils.degToRad(11) + Math.sin(t * Math.PI * 2) * 0.06 + -this.smoothNY * 0.05;
         const ringTiltZ = THREE.MathUtils.degToRad(-6.5) + Math.cos(t * Math.PI * 1.5) * 0.04 + -this.smoothNX * 0.04;
         this.tmpEuler.set(ringTiltX, 0, ringTiltZ, 'XYZ');
@@ -1703,35 +1652,40 @@ export class PhotosScene {
             ringBend = 0.62 + clamp(this.scrollSpeed * 0.45 + this.bassKick * 0.14 * amp, 0, 0.55);
         }
         else {
-            // Замкнутая тороидальная орбита внутри центра кольца (меньший scale, мягкая альфа, фазовый сдвиг по y/z и углу)
+            // Параметрический магнитный тор с перетяжкой в центре (песочные часы / воронка):
+            // u — вращение вокруг оси, v — циркуляция сверху (π/2) → внутрь/в горло (π) → вниз (3π/2) → наружу (2π)
             const vN = Math.max(1, this.vortexCount);
             const frac = card.orbitSlot / vN;
-            const majorR = ringRadius * 0.44;
-            const minorR = ringRadius * 0.16;
-            const poloidalTurns = vN >= 10 ? 3 : 2;
-            const vPhase = this.reducedMotion ? 0 : this.vortexPhase;
-            const u = frac * Math.PI * 2 - vPhase + this.ringDragOffset * 0.42;
-            const v = frac * Math.PI * 2 * poloidalTurns + vPhase * 1.35;
-            const rho = majorR + minorR * Math.cos(v);
+            const majorR = ringRadius * 0.43;
+            const minorR = ringRadius * 0.35; // горло rho = 0.08*R, внешняя дуга rho = 0.78*R
+            // Равномерное заполнение поверхности тора без слипания (золотой шаг по фазе v)
+            const poloidalStride = vN >= 7 ? Math.max(3, Math.round(vN * 0.382)) : 2;
+            const u = frac * Math.PI * 2 + this.vortexSwirlPhase + this.ringDragOffset * 0.48;
+            const v = ((card.orbitSlot * poloidalStride) / vN) * Math.PI * 2 + this.vortexFlowPhase;
+            const cosV = Math.cos(v);
+            const sinV = Math.sin(v);
+            const rho = majorR + minorR * cosV;
             const localX = Math.sin(u) * rho;
-            const localY = minorR * Math.sin(v) * 0.86 + card.vortexGlow * 0.14;
-            const localZ = Math.cos(u) * rho - ringRadius * 0.14 + card.vortexGlow * 0.48;
+            const localY = minorR * 1.24 * sinV + card.vortexGlow * 0.12;
+            const localZ = Math.cos(u) * rho - ringRadius * 0.06 + card.vortexGlow * 0.42;
             this.posRing.set(localX, localY, localZ);
             this.posRing.applyQuaternion(this.ringAxisQuat);
             this.posRing.z -= ringRadius * 0.38;
-            // Касательная ориентация по тору с лёгким креном; при наведении карточка мягко поворачивается к зрителю
+            // Ориентация вдоль силовых линий магнитного тора: наклон в горло и раскрытие на внешней дуге
             this.cardRingLocalQuat.setFromAxisAngle(Y_AXIS, u);
-            this.tmpEuler.set(Math.sin(v) * 0.18, 0, Math.cos(v) * 0.14, 'XYZ');
+            this.tmpEuler.set(cosV * 0.42, 0, sinV * 0.16, 'XYZ');
             this.quatVortexBank.setFromEuler(this.tmpEuler);
             this.quatRing.multiplyQuaternions(this.ringAxisQuat, this.cardRingLocalQuat).multiply(this.quatVortexBank);
             if (card.vortexGlow > 0.001) {
                 this.quatVortexFace.identity();
                 this.quatRing.slerp(this.quatVortexFace, card.vortexGlow * 0.65);
             }
-            const depth01 = clamp(Math.cos(u) * 0.5 + 0.5, 0, 1);
-            scaleRing = scaleOuter * (0.43 + depth01 * 0.09) * (1 + card.vortexGlow * 0.18);
-            ringBend = 0.28 + clamp(this.scrollSpeed * 0.22, 0, 0.26);
-            const baseVortexAlpha = THREE.MathUtils.lerp(0.38, 0.68, depth01);
+            // Сжатие у горла/центра (~0.35) и раскрытие к внешней дуге (~0.58)
+            const outerFactor = (cosV + 1) * 0.5;
+            const frontFactor = clamp(Math.cos(u) * 0.5 + 0.5, 0, 1);
+            scaleRing = scaleOuter * THREE.MathUtils.lerp(0.35, 0.58, outerFactor) * (1 + card.vortexGlow * 0.16);
+            ringBend = THREE.MathUtils.lerp(0.42, 0.22, outerFactor) + clamp(this.scrollSpeed * 0.2, 0, 0.22);
+            const baseVortexAlpha = THREE.MathUtils.lerp(0.36, 0.72, outerFactor * 0.65 + frontFactor * 0.35);
             targetRingOpacity = THREE.MathUtils.lerp(baseVortexAlpha, 0.96, card.vortexGlow);
         }
         // ── Фаза 3: Ровная ортогональная сетка (едва заметное покачивание под музыку) ──
@@ -1785,9 +1739,14 @@ export class PhotosScene {
         this.bassKick = damp(this.bassKick, kickTarget, 9.5, dt);
         // Мягкое «дыхание» темпа под музыку без дёрганья фазы
         this.audioTime += dt * (1 + this.smoothBass * 0.75 + this.smoothMid * 0.35);
-        // Вращение внутреннего тороидального вихря (отключается при prefers-reduced-motion: reduce)
-        if (!this.reducedMotion && this.vortexCount > 0) {
-            this.vortexPhase += dt * (0.24 + this.smoothBass * 0.14);
+        // Вращение и циркуляция магнитного тора: плавно затухают до 0 на pointerleave / prefers-reduced-motion без рывков
+        const vortexTargetSpeed = !this.reducedMotion && this.vortexActive && this.vortexCount > 0 ? 1 : 0;
+        this.vortexSpeed = damp(this.vortexSpeed, vortexTargetSpeed, vortexTargetSpeed > 0 ? 5.5 : 4.5, dt);
+        if (this.vortexSpeed < 0.0008 && vortexTargetSpeed === 0)
+            this.vortexSpeed = 0;
+        if (this.vortexSpeed > 0) {
+            this.vortexSwirlPhase += dt * (0.22 + this.smoothBass * 0.12) * this.vortexSpeed;
+            this.vortexFlowPhase += dt * (0.48 + this.smoothBass * 0.22) * this.vortexSpeed;
         }
         // Инерция ручного вращения кольца после драга мышкой/тачем
         if (!this.isDraggingRing && Math.abs(this.ringDragVel) > 1e-4) {
@@ -1827,7 +1786,6 @@ export class PhotosScene {
         const ringPhaseNow = this.getRingPhaseWeight(this.smoothT);
         const ringInteractive = !viewerOpen && ringPhaseNow >= 0.35 && this.getGridReadyProgress(this.smoothT) < 0.78;
         let activeViewerCard = null;
-        let activeVortexHintCard = null;
         for (const card of this.cards) {
             const morph = this.evaluateCardMorph(card, this.smoothT, this.time);
             const isSelected = card.index === this.selectedIndex;
@@ -1897,16 +1855,14 @@ export class PhotosScene {
             }
             const audioFlexZ = (this.bassKick * 0.38 + this.smoothBass * 0.16) * flightWeight * kickDir;
             card.uniforms.uVelLocal.value.set(clamp(this.tmpVec.x * 0.045, -1.4, 1.4), clamp(this.tmpVec.y * 0.045, -1.4, 1.4), clamp(this.tmpVec.z * 0.045 + (this.rawScrollT - this.smoothT) * 2.2 + audioFlexZ, -1.6, 1.6));
-            // Плавная реакция бумаги на курсор и подсветка карточек из тороидального вихря
+            // Плавная реакция бумаги на курсор и мягкая подсветка карточек из тороидального вихря
             const allowHover = !viewerOpen || isSelected;
-            const isHoveredOrFocused = allowHover &&
-                (this.hoveredIndex === card.index ||
-                    (ringInteractive && morph.isVortex && this.focusedVortexIndex === card.index));
-            const hTarget = isHoveredOrFocused ? 1 : 0;
+            const isHovered = allowHover && this.hoveredIndex === card.index;
+            const hTarget = isHovered ? 1 : 0;
             card.hoverStrength = damp(card.hoverStrength, hTarget, hTarget > 0 ? 14 : 7, dt);
             card.hoverUV.lerp(card.targetHoverUV, 1 - Math.exp(-16 * dt));
             card.cursorSpeed = damp(card.cursorSpeed, hTarget > 0 ? this.pointerSpeedNorm : 0, 10, dt);
-            const vortexGlowTarget = ringInteractive && morph.isVortex && isHoveredOrFocused ? 1 : 0;
+            const vortexGlowTarget = ringInteractive && morph.isVortex && isHovered ? 1 : 0;
             card.vortexGlow = damp(card.vortexGlow, vortexGlowTarget, vortexGlowTarget > 0 ? 12 : 8, dt);
             const alphaTarget = card.focusProgress > 0.02 ? 1 : morph.opacity;
             card.vortexAlpha = damp(card.vortexAlpha, alphaTarget, 10, dt);
@@ -1935,45 +1891,11 @@ export class PhotosScene {
             if (isSelected || (activeViewerCard === null && card.focusProgress > 0.15)) {
                 activeViewerCard = card;
             }
-            if (vortexGlowTarget > 0) {
-                activeVortexHintCard = card;
-            }
         }
         this.updateViewerHUDPosition(activeViewerCard);
-        this.updateVortexHint(activeVortexHintCard);
         this.updateCursor();
         this.renderer.render(this.scene, this.camera);
     };
-    hideVortexHint() {
-        if (this.lastHintCardIdx !== -1) {
-            this.lastHintCardIdx = -1;
-            this.lastHintX = Number.NaN;
-            this.lastHintY = Number.NaN;
-            this.vortexHintEl.classList.remove('is-visible');
-        }
-    }
-    updateVortexHint(card) {
-        if (!card || this.selectedIndex >= 0) {
-            this.hideVortexHint();
-            return;
-        }
-        if (this.lastHintCardIdx !== card.index) {
-            this.lastHintCardIdx = card.index;
-            this.vortexHintTitleEl.textContent = card.item.title;
-            this.vortexHintEl.classList.add('is-visible');
-        }
-        this.tmpVec.set(0, 0.52, 0).applyMatrix4(card.mesh.matrixWorld).project(this.camera);
-        const sx = clamp((this.tmpVec.x * 0.5 + 0.5) * this.viewW, 120, Math.max(120, this.viewW - 120));
-        const sy = clamp((-this.tmpVec.y * 0.5 + 0.5) * this.viewH - 12, this.topReservePx + 24, this.viewH - 28);
-        if (!Number.isFinite(this.lastHintX) ||
-            !Number.isFinite(this.lastHintY) ||
-            Math.abs(sx - this.lastHintX) >= 0.25 ||
-            Math.abs(sy - this.lastHintY) >= 0.25) {
-            this.lastHintX = sx;
-            this.lastHintY = sy;
-            this.vortexHintEl.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -100%)`;
-        }
-    }
     /** Проецирует углы открытого 3D-листа в экранные координаты для крестика × и плашки Shot on ... */
     updateViewerHUDPosition(card) {
         const hud = this.viewerHud;
@@ -2154,6 +2076,7 @@ export class PhotosScene {
     onPointerMove = (e) => {
         if (e.pointerType !== 'mouse')
             return;
+        this.vortexActive = true;
         if (this.lastMouseClientX >= 0) {
             const distPx = Math.hypot(e.clientX - this.lastMouseClientX, e.clientY - this.lastMouseClientY);
             this.pointerSpeedNorm = clamp(this.pointerSpeedNorm + distPx * 0.025, 0, 1.3);
@@ -2202,23 +2125,17 @@ export class PhotosScene {
             }
             return;
         }
+        // Клик по любой фотокарточке (внешнее кольцо, внутренний вихрь или сетка) сразу открывает просмотр
         const gridClickable = this.getGridReadyProgress(this.smoothT) >= 0.78 || this.rawScrollT >= 0.85;
-        if (gridClickable && hit.index >= 0) {
-            this.openViewer(hit.index);
-            return;
-        }
         const ringClickable = this.getRingPhaseWeight(this.smoothT) >= 0.35;
-        if (ringClickable && hit.index >= 0) {
-            const card = this.cards[hit.index];
-            if (!card)
-                return;
-            if (card.ringRole === 'vortex') {
-                this.swapVortexWithActiveOuter(card);
-            }
-            else {
-                this.openViewer(hit.index);
-            }
+        if ((gridClickable || ringClickable) && hit.index >= 0) {
+            this.openViewer(hit.index);
         }
+    };
+    onPointerEnter = (e) => {
+        if (e.pointerType !== 'mouse')
+            return;
+        this.vortexActive = true;
     };
     onPointerCancel = (e) => {
         if (e.pointerId === this.downPointerId) {
@@ -2229,20 +2146,14 @@ export class PhotosScene {
     onWindowBlur = () => {
         this.downPointerId = -1;
         this.isDraggingRing = false;
+        this.vortexActive = false;
         this.touchActive = false;
         this.hoverDirty = false;
         this.hoveredIndex = -1;
-        this.focusedVortexIndex = -1;
         this.mouseClientX = -1;
         this.mouseClientY = -1;
         this.lastMouseClientX = -1;
         this.lastMouseClientY = -1;
-        this.hideVortexHint();
-    };
-    onCanvasBlur = () => {
-        this.focusedVortexIndex = -1;
-        if (this.hoveredIndex < 0)
-            this.hideVortexHint();
     };
     onCanvasKeyDown = (e) => {
         if (this.selectedIndex >= 0)
@@ -2251,52 +2162,21 @@ export class PhotosScene {
             return;
         if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
             const dir = e.key === 'ArrowRight' ? 1 : -1;
-            if (e.shiftKey && this.vortexCount > 0) {
-                e.preventDefault();
-                e.stopPropagation();
-                // Перебираем карточки внутреннего вихря клавиатурой с фокусом и подсказкой
-                let nextSlot = 0;
-                if (this.focusedVortexIndex >= 0) {
-                    const cur = this.cards[this.focusedVortexIndex];
-                    if (cur && cur.ringRole === 'vortex') {
-                        nextSlot = (cur.orbitSlot + dir + this.vortexCount) % this.vortexCount;
-                    }
-                }
-                for (let k = 0; k < this.cards.length; k++) {
-                    const c = this.cards[k];
-                    if (c.ringRole === 'vortex' && c.orbitSlot === nextSlot) {
-                        this.focusedVortexIndex = c.index;
-                        break;
-                    }
-                }
-            }
-            else {
-                e.preventDefault();
-                e.stopPropagation();
-                this.ringDragVel = dir * 2.2;
-            }
-        }
-        else if ((e.key === 'Enter' || e.key === ' ') && this.focusedVortexIndex >= 0) {
-            const card = this.cards[this.focusedVortexIndex];
-            if (card && card.ringRole === 'vortex') {
-                e.preventDefault();
-                e.stopPropagation();
-                this.swapVortexWithActiveOuter(card);
-            }
-        }
-        else if (e.key === 'Escape' && this.focusedVortexIndex >= 0) {
             e.preventDefault();
             e.stopPropagation();
-            this.focusedVortexIndex = -1;
-            this.hideVortexHint();
+            this.ringDragVel = dir * 2.2;
         }
     };
     onReducedMotionChange = (e) => {
         this.reducedMotion = e.matches;
+        if (this.reducedMotion) {
+            this.vortexSpeed = 0;
+        }
     };
     onPointerLeave = (e) => {
         if (e.pointerType !== 'mouse')
             return;
+        this.vortexActive = false;
         this.mouseClientX = -1;
         this.mouseClientY = -1;
         this.lastMouseClientX = -1;
@@ -2310,6 +2190,7 @@ export class PhotosScene {
         if (this.selectedIndex >= 0)
             this.wakeViewerHud();
         this.touchActive = true;
+        this.vortexActive = true;
         this.touchStartClientX = touch.clientX;
         this.touchStartClientY = touch.clientY;
         this.touchDragLastX = touch.clientX;
@@ -2329,6 +2210,7 @@ export class PhotosScene {
         if (!touch)
             return;
         this.touchActive = true;
+        this.vortexActive = true;
         if (this.lastMouseClientX >= 0) {
             const distPx = Math.hypot(touch.clientX - this.lastMouseClientX, touch.clientY - this.lastMouseClientY);
             this.pointerSpeedNorm = clamp(this.pointerSpeedNorm + distPx * 0.032, 0, 1.3);

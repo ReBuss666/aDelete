@@ -1131,7 +1131,14 @@ function bootstrap(): void {
       return;
     }
 
-    if (!deck || photosScene?.isViewerOpen()) return;
+    if (photosScene?.isViewerOpen()) {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        photosScene.stepViewer(e.key === 'ArrowRight' ? 1 : -1);
+      }
+      return;
+    }
+    if (!deck) return;
 
     if (
       e.key === 'PageDown' ||

@@ -56,7 +56,6 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     'photos.title': 'Photos',
     'photos.heroTitle': 'Photos I want to share',
     'photos.closeAria': 'Close photo',
-    'photos.vortexHint': 'Click to bring to ring',
 
     'contact.label': 'Contact',
     'contact.title': 'Contact',
@@ -141,7 +140,6 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     'photos.title': 'Фото',
     'photos.heroTitle': 'Фотки, которыми хочу поделиться',
     'photos.closeAria': 'Закрыть фото',
-    'photos.vortexHint': 'Клик — вынести в кольцо',
 
     'contact.label': 'Контакты',
     'contact.title': 'Контакты',
