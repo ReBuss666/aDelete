@@ -596,10 +596,6 @@ class FswapButtonMatrix {
   private targetPtrY = 0.5;
   private smoothPtrX = 0.5;
   private smoothPtrY = 0.5;
-  private magX = 0;
-  private magY = 0;
-  private tiltX = 0;
-  private tiltY = 0;
   private rafId = 0;
   private lastMs = 0;
   private cssW = 0;
@@ -661,7 +657,7 @@ class FswapButtonMatrix {
     this.hovered = false;
     this.pointerActive = false;
     this.btnEl.classList.remove('is-fswap-matrix');
-    if (this.strength > 0.005 || Math.abs(this.magX) > 0.04 || Math.abs(this.magY) > 0.04) {
+    if (this.strength > 0.005) {
       this.ensureLoop();
     } else {
       this.reset();
@@ -678,13 +674,9 @@ class FswapButtonMatrix {
     this.smoothPtrY = 0.5;
     this.targetPtrX = 0.5;
     this.targetPtrY = 0.5;
-    this.magX = 0;
-    this.magY = 0;
-    this.tiltX = 0;
-    this.tiltY = 0;
     this.btnEl.classList.remove('is-fswap-matrix');
     this.canvas.classList.remove('is-active');
-    this.clearCssMotionVars();
+    this.clearCssPointerVars();
     if (this.ctx) {
       this.ctx.setTransform(1, 0, 0, 1, 0, 0);
       this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
@@ -701,20 +693,9 @@ class FswapButtonMatrix {
     this.btnEl.style.setProperty('--my', `${(ny * 100).toFixed(1)}%`);
   }
 
-  private syncCssMotionVars(): void {
-    this.btnEl.style.setProperty('--fswap-tx', `${this.magX.toFixed(2)}px`);
-    this.btnEl.style.setProperty('--fswap-ty', `${this.magY.toFixed(2)}px`);
-    this.btnEl.style.setProperty('--fswap-rx', `${this.tiltX.toFixed(2)}deg`);
-    this.btnEl.style.setProperty('--fswap-ry', `${this.tiltY.toFixed(2)}deg`);
-  }
-
-  private clearCssMotionVars(): void {
+  private clearCssPointerVars(): void {
     this.btnEl.style.removeProperty('--mx');
     this.btnEl.style.removeProperty('--my');
-    this.btnEl.style.removeProperty('--fswap-tx');
-    this.btnEl.style.removeProperty('--fswap-ty');
-    this.btnEl.style.removeProperty('--fswap-rx');
-    this.btnEl.style.removeProperty('--fswap-ry');
   }
 
   private randomGlyph(): string {
@@ -911,24 +892,7 @@ class FswapButtonMatrix {
     this.smoothPtrX += (this.targetPtrX - this.smoothPtrX) * ptrAlpha;
     this.smoothPtrY += (this.targetPtrY - this.smoothPtrY) * ptrAlpha;
 
-    // Лёгкий магнитный микро-сдвиг и наклон за курсором с мягким затуханием к нулю
-    const targetMagX = this.hovered && this.pointerActive ? (this.smoothPtrX - 0.5) * 5.6 : 0;
-    const targetMagY = this.hovered && this.pointerActive ? (this.smoothPtrY - 0.5) * 3.4 : 0;
-    const targetTiltY = this.hovered && this.pointerActive ? (this.smoothPtrX - 0.5) * 7.5 : 0;
-    const targetTiltX = this.hovered && this.pointerActive ? -(this.smoothPtrY - 0.5) * 5.5 : 0;
-    const motionAlpha = 1 - Math.exp(-(this.hovered ? 14 : 9.5) * dt);
-    this.magX += (targetMagX - this.magX) * motionAlpha;
-    this.magY += (targetMagY - this.magY) * motionAlpha;
-    this.tiltX += (targetTiltX - this.tiltX) * motionAlpha;
-    this.tiltY += (targetTiltY - this.tiltY) * motionAlpha;
-    this.syncCssMotionVars();
-
-    const motionSettled =
-      Math.abs(this.magX) < 0.03 &&
-      Math.abs(this.magY) < 0.03 &&
-      Math.abs(this.tiltX) < 0.03 &&
-      Math.abs(this.tiltY) < 0.03;
-    if (!this.hovered && this.strength < 0.006 && motionSettled) {
+    if (!this.hovered && this.strength < 0.006) {
       this.reset();
       return;
     }

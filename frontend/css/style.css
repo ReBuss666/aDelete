@@ -5436,25 +5436,12 @@ html.is-modal-open .me-hud {
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
 }
 
-/* ── 2. fswap: видимый прозрачный cmatrix-дождь + мягкое стекло blur(6px) + отклик на мышь ── */
+/* ── 2. fswap: видимый прозрачный cmatrix-дождь + мягкое стекло (та же геометрия, что и у остальных кнопок) ── */
 .project-open-btn--fswap {
   backdrop-filter: blur(7px);
   -webkit-backdrop-filter: blur(7px);
   text-shadow: none;
   filter: none;
-  transform:
-    perspective(420px)
-    translate3d(var(--fswap-tx, 0px), var(--fswap-ty, 0px), 0)
-    rotateX(var(--fswap-rx, 0deg))
-    rotateY(var(--fswap-ry, 0deg));
-  will-change: transform;
-}
-
-.project-open-btn--fswap:active {
-  transform:
-    perspective(420px)
-    translate3d(var(--fswap-tx, 0px), var(--fswap-ty, 0px), 0)
-    scale(0.97);
 }
 
 .fswap-btn-matrix {
