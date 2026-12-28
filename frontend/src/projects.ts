@@ -573,106 +573,221 @@ class VoxetButtonFire {
   }
 }
 
-// ───────────────────────────── Hover 2: fswap (зацикленный терминальный шифр внутри кнопки) ─────────────────────────────
+// ───────────────────────────── Hover 2: fswap (ASCII / cmatrix-дождь на <canvas> внутри кнопки) ─────────────────────────────
 
-class FswapButtonLoop {
+interface MatrixColumn {
+  y: number;
+  speed: number;
+  trail: number;
+  lastRow: number;
+  chars: string[];
+}
+
+class FswapButtonMatrix {
   private readonly btnEl: HTMLButtonElement;
-  private readonly textEl: HTMLElement;
-  private readonly label: string;
-  private readonly chars: string[];
+  private readonly canvas: HTMLCanvasElement;
+  private readonly ctx: CanvasRenderingContext2D | null;
 
-  private active = false;
-  private timerId = 0;
+  private hovered = false;
+  private strength = 0;
+  private rafId = 0;
+  private lastMs = 0;
+  private cssW = 0;
+  private cssH = 0;
+  private dpr = 1;
+  private cols: MatrixColumn[] = [];
+  private rowsCount = 5;
   private disposed = false;
 
-  constructor(btnEl: HTMLButtonElement, textEl: HTMLElement, label: string) {
+  private static readonly COL_W = 7.5;
+  private static readonly ROW_H = 7.5;
+
+  constructor(btnEl: HTMLButtonElement, canvas: HTMLCanvasElement) {
     this.btnEl = btnEl;
-    this.textEl = textEl;
-    this.label = label;
-    this.chars = Array.from(label);
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d', { alpha: true });
   }
 
   public start(): void {
-    if (this.disposed || this.active || prefersReducedMotion()) return;
-    this.active = true;
-    this.btnEl.classList.add('is-fswap-cycling');
-    this.runCycle();
+    if (this.disposed || prefersReducedMotion()) return;
+    this.hovered = true;
+    this.btnEl.classList.add('is-fswap-matrix');
+    this.canvas.classList.add('is-active');
+    this.ensureLoop();
   }
 
   public stop(): void {
-    this.active = false;
-    window.clearTimeout(this.timerId);
-    this.timerId = 0;
-    this.btnEl.classList.remove('is-fswap-cycling');
-    this.textEl.textContent = this.label;
+    this.hovered = false;
+    this.btnEl.classList.remove('is-fswap-matrix');
+    if (this.strength > 0.005) {
+      this.ensureLoop();
+    } else {
+      this.reset();
+    }
+  }
+
+  public reset(): void {
+    this.stopLoop();
+    this.hovered = false;
+    this.strength = 0;
+    this.btnEl.classList.remove('is-fswap-matrix');
+    this.canvas.classList.remove('is-active');
+    if (this.ctx) {
+      this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    }
   }
 
   public dispose(): void {
     this.disposed = true;
-    this.stop();
+    this.reset();
   }
 
   private randomGlyph(): string {
     return FSWAP_GLYPHS[Math.floor(Math.random() * FSWAP_GLYPHS.length)] ?? '0';
   }
 
-  private runCycle(): void {
-    if (!this.active || this.disposed) return;
-
-    const total = this.chars.length;
-    // Фаза 1: короткий прогон шифра и посимвольная расшифровка в слово (~450ms)
-    const decryptSteps = total + 4;
-    let step = 0;
-
-    const tickDecrypt = (): void => {
-      if (!this.active || this.disposed) return;
-      step++;
-      const resolvedCount = Math.max(0, step - 3);
-
-      let out = '';
-      for (let i = 0; i < total; i++) {
-        const ch = this.chars[i] ?? '';
-        if (ch === ' ') {
-          out += ' ';
-        } else if (i < resolvedCount) {
-          out += ch;
-        } else {
-          out += this.randomGlyph();
-        }
-      }
-      this.textEl.textContent = out;
-
-      if (step < decryptSteps) {
-        this.timerId = window.setTimeout(tickDecrypt, 42);
-      } else {
-        this.textEl.textContent = this.label;
-        // Фаза 2: держим чистую подпись с мигающим терминальным курсором ▌
-        this.timerId = window.setTimeout(() => {
-          if (!this.active || this.disposed) return;
-          // Фаза 3: быстрая вспышка hex/01 перед следующим витком цикла
-          let glitchFrame = 0;
-          const tickReencode = (): void => {
-            if (!this.active || this.disposed) return;
-            glitchFrame++;
-            let scrambled = '';
-            for (let i = 0; i < total; i++) {
-              const ch = this.chars[i] ?? '';
-              scrambled += ch === ' ' ? ' ' : Math.random() < 0.72 ? this.randomGlyph() : ch;
-            }
-            this.textEl.textContent = scrambled;
-            if (glitchFrame < 3) {
-              this.timerId = window.setTimeout(tickReencode, 45);
-            } else {
-              this.runCycle();
-            }
-          };
-          tickReencode();
-        }, 880);
-      }
-    };
-
-    tickDecrypt();
+  private ensureLoop(): void {
+    if (this.rafId !== 0 || this.disposed) return;
+    this.lastMs = performance.now();
+    this.rafId = requestAnimationFrame(this.tick);
   }
+
+  private stopLoop(): void {
+    if (this.rafId !== 0) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+  }
+
+  private syncSize(): boolean {
+    const r = this.btnEl.getBoundingClientRect();
+    const w = Math.round(r.width);
+    const h = Math.round(r.height);
+    if (w < 8 || h < 8) return false;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const needRebuild = w !== this.cssW || h !== this.cssH || this.cols.length === 0;
+    if (needRebuild || dpr !== this.dpr) {
+      this.cssW = w;
+      this.cssH = h;
+      this.dpr = dpr;
+      this.canvas.width = Math.round(w * dpr);
+      this.canvas.height = Math.round(h * dpr);
+      if (needRebuild) {
+        this.initColumns(w, h);
+      }
+    }
+    return true;
+  }
+
+  private initColumns(w: number, h: number): void {
+    const colCount = Math.max(8, Math.floor(w / FswapButtonMatrix.COL_W));
+    const rows = Math.max(4, Math.ceil(h / FswapButtonMatrix.ROW_H) + 1);
+    this.rowsCount = rows;
+    this.cols = [];
+    for (let i = 0; i < colCount; i++) {
+      const trail = 3 + Math.floor(Math.random() * 3);
+      const chars: string[] = [];
+      for (let k = 0; k < rows + 4; k++) {
+        chars.push(this.randomGlyph());
+      }
+      this.cols.push({
+        y: Math.random() * (rows + 1.6),
+        speed: 4.4 + Math.random() * 3.6,
+        trail,
+        lastRow: -999,
+        chars,
+      });
+    }
+  }
+
+  private draw(dt: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.syncSize()) return;
+
+    const w = this.cssW;
+    const h = this.cssH;
+    const s = this.strength;
+    const isDark = document.documentElement.dataset.theme === 'dark';
+
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    if (s <= 0.002) return;
+
+    const colCount = this.cols.length;
+    const stepX = w / Math.max(1, colCount);
+    const rowH = FswapButtonMatrix.ROW_H;
+    const rows = this.rowsCount;
+
+    ctx.font = '600 7.5px "JetBrains Mono", ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (let c = 0; c < colCount; c++) {
+      const col = this.cols[c]!;
+      col.y += col.speed * dt;
+      if (col.y - col.trail > rows + 0.2) {
+        col.y = -0.2 - Math.random() * 1.4;
+        col.speed = 4.4 + Math.random() * 3.6;
+        col.trail = 3 + Math.floor(Math.random() * 3);
+      }
+
+      const headRow = Math.floor(col.y);
+      if (headRow !== col.lastRow) {
+        col.lastRow = headRow;
+        const slot = ((headRow % col.chars.length) + col.chars.length) % col.chars.length;
+        col.chars[slot] = this.randomGlyph();
+      }
+
+      const x = (c + 0.5) * stepX;
+
+      for (let t = 0; t <= col.trail; t++) {
+        const r = headRow - t;
+        if (r < 0 || r >= rows) continue;
+        const py = (r + 0.5) * rowH;
+        if (py > h + 4) continue;
+
+        const slot = ((r % col.chars.length) + col.chars.length) % col.chars.length;
+        if (t > 0 && Math.random() < 0.03) {
+          col.chars[slot] = this.randomGlyph();
+        }
+        const ch = col.chars[slot] ?? '0';
+
+        if (t === 0) {
+          // Более яркий ведущий символ капли
+          const headAlpha = (isDark ? 0.98 : 0.96) * s;
+          ctx.fillStyle = `rgba(224, 255, 240, ${headAlpha.toFixed(3)})`;
+        } else {
+          // Мягко затухающий изумрудный хвост
+          const fade = Math.max(0, 1 - t / (col.trail + 0.55));
+          const tailAlpha = fade * fade * (isDark ? 0.84 : 0.82) * s;
+          if (tailAlpha < 0.02) continue;
+          ctx.fillStyle = `rgba(74, 232, 158, ${tailAlpha.toFixed(3)})`;
+        }
+        ctx.fillText(ch, x, py);
+      }
+    }
+  }
+
+  private readonly tick = (now: number): void => {
+    this.rafId = 0;
+    if (this.disposed) return;
+
+    const dt = Math.min(0.05, Math.max(0.004, (now - this.lastMs) / 1000));
+    this.lastMs = now;
+
+    const target = this.hovered ? 1 : 0;
+    const rate = this.hovered ? 12 : 7.5;
+    this.strength += (target - this.strength) * (1 - Math.exp(-rate * dt));
+
+    if (!this.hovered && this.strength < 0.006) {
+      this.reset();
+      return;
+    }
+
+    this.draw(dt);
+    this.rafId = requestAnimationFrame(this.tick);
+  };
 }
 
 // ───────────────────────────── Hover 3: BlackHole (синяя гравитационная сетка внутри кнопки) ─────────────────────────────
@@ -1133,8 +1248,8 @@ export class ProjectsView {
     openBtn.type = 'button';
     openBtn.setAttribute('aria-haspopup', 'dialog');
 
-    if (spec.id === 'voxet' || spec.id === 'fswap') {
-      // Мягкий внутренний блик за курсором для кнопок VoxetGameEngine и fswap
+    if (spec.id === 'voxet') {
+      // Мягкий внутренний блик за курсором для кнопки VoxetGameEngine
       openBtn.addEventListener('pointermove', (e: PointerEvent) => {
         if (e.pointerType !== 'mouse' || prefersReducedMotion()) return;
         const r = openBtn.getBoundingClientRect();
@@ -1165,35 +1280,23 @@ export class ProjectsView {
       });
       openBtn.addEventListener('blur', () => fireFx.stop());
     } else if (spec.id === 'fswap') {
-      // 2) fswap: зацикленный терминальный шифр/печать без скачков ширины кнопки
+      // 2) fswap: ASCII / cmatrix-дождь на <canvas> за контрастным слоем подписи
+      const matrixCanvas = el('canvas', 'fswap-btn-matrix');
+      matrixCanvas.setAttribute('aria-hidden', 'true');
       const dot = el('span', 'project-open-btn-dot');
       dot.setAttribute('aria-hidden', 'true');
-      const stackWrap = el('span', 'fswap-btn-stack');
-      const sizer = el('span', 'fswap-btn-sizer', `${labelText}▌`);
-      sizer.setAttribute('aria-hidden', 'true');
+      const textSpan = el('span', 'project-open-btn-text fswap-btn-label', labelText);
+      openBtn.append(matrixCanvas, dot, textSpan);
 
-      const live = el('span', 'fswap-btn-live');
-      const textSpan = el('span', 'project-open-btn-text', labelText);
-      const cursor = el('span', 'fswap-btn-cursor', '▌');
-      cursor.setAttribute('aria-hidden', 'true');
-      live.append(textSpan, cursor);
+      const matrixFx = new FswapButtonMatrix(openBtn, matrixCanvas);
+      this.hoverEffects.push(matrixFx);
 
-      stackWrap.append(sizer, live);
-      openBtn.append(dot, stackWrap);
-
-      const cipherFx = new FswapButtonLoop(openBtn, textSpan, labelText);
-      this.hoverEffects.push({
-        stop: () => cipherFx.stop(),
-        reset: () => cipherFx.stop(),
-        dispose: () => cipherFx.dispose(),
-      });
-
-      openBtn.addEventListener('pointerenter', () => cipherFx.start());
-      openBtn.addEventListener('pointerleave', () => cipherFx.stop());
+      openBtn.addEventListener('pointerenter', () => matrixFx.start());
+      openBtn.addEventListener('pointerleave', () => matrixFx.stop());
       openBtn.addEventListener('focus', () => {
-        if (!this.suppressFocusHover && openBtn.matches(':focus-visible')) cipherFx.start();
+        if (!this.suppressFocusHover && openBtn.matches(':focus-visible')) matrixFx.start();
       });
-      openBtn.addEventListener('blur', () => cipherFx.stop());
+      openBtn.addEventListener('blur', () => matrixFx.stop());
     } else {
       // 3) BlackHole: чистая кнопка без точки/линзы + синяя гравитационная сетка при наведении
       const gridCanvas = el('canvas', 'bh-btn-grid');
